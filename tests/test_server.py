@@ -280,6 +280,59 @@ class Server(unittest.TestCase):
         item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
         self.assertIsNone(item["thought"])   # finished: no bubble
 
+    def test_agent_icon_follows_what_it_does(self):
+        """Tools take milliseconds and the model seconds: while the model works on an action the agent shows that
+        action, not the waiting dots; a long wait, or one before anything was done this turn, shows it thinking."""
+        from glance import agent
+        s = self.events.create({"title": "icon", "root": self.tmp.name})
+        s.emit("start")
+
+        class Runner:
+            busy, waiting_user = True, False
+            def workdir(self):
+                return self.tmp
+        agent.runners[s.id] = Runner()
+        act = lambda: {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]["action"]
+        try:
+            s.emit("wait-model", "start", id="m1", icon="wait-model")
+            self.assertEqual(act(), "think")   # nothing done yet this turn
+            s.emit("wait-model", "end", id="m1", exit=0)
+            s.emit("test", "start", id="t1", target="python3 -m unittest", icon="test")
+            self.assertEqual(act(), "test")   # running it
+            s.emit("test", "end", id="t1", exit=0)
+            s.emit("wait-model", "start", id="m2", icon="wait-model")
+            self.assertEqual(act(), "test")   # the model reads the test result
+            s.events[-1]["ts"] -= 9
+            s.emit("think", detail="hmm")      # (also a new event, so the overview is recomputed)
+            self.assertEqual(act(), "think")  # a long wait is thinking
+            s.emit("wait-model", "end", id="m2", exit=0)
+            s.emit("explore", "start", id="e1", target="a.py")
+            s.emit("explore", "end", id="e1", exit=0)
+            s.emit("wait-model", "start", id="m3", icon="wait-model")
+            self.assertEqual(act(), "explore")
+            s.emit("wait-model", "end", id="m3", exit=0)
+            s.emit("done")
+            s.emit("wait-model", "start", id="m4", icon="wait-model")   # the next turn
+            self.assertEqual(act(), "think")
+        finally:
+            agent.runners.pop(s.id, None)
+
+    def test_overview_survives_a_non_text_target(self):
+        """A weak model once passed the schema itself ({"type": "string"}) as a path: the overview went 500 and the
+        whole page stayed empty. Targets are stored as text, also when an old log has them otherwise."""
+        s = self.session()
+        s.emit("explore", "start", id="x1", target={"type": "string"})
+        s.emit("explore", "end", id="x1", exit=1)
+        self.assertIsInstance(s.events[-2]["target"], str)
+        with open(s.dir / "events.jsonl", "a") as f:   # as written by an older glance
+            f.write(json.dumps({"seq": len(s.events) + 1, "ts": 1.0, "session": s.id, "agent": "main", "kind": "explore",
+                                "phase": "start", "id": "x2", "icon": "explore", "target": {"type": "string"}}) + "\n")
+        self.events._sessions.clear()
+        st, body = self.req("GET", "/api/overview")
+        self.assertEqual(st, 200, body[:200])
+        self.assertIn(s.id, [x["id"] for x in json.loads(body)])
+        self.assertTrue(all(isinstance(e.get("target", ""), str) for e in self.events.get(s.id).events))
+
     def test_sizes_match_du(self):
         """Tiles are sized by disk usage; a folder's measured total equals du's."""
         import subprocess, time as _t

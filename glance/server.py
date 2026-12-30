@@ -582,11 +582,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 PATH_KINDS = {"explore", "write"}
+THINK_AFTER = 8   # seconds of waiting for the model after which the agent is drawn thinking, not doing its last action
 _overview_cache = {}
 
 
 def _abs(target, root):
-    if not target or any(c.isspace() for c in target) or "://" in target:
+    if not target or not isinstance(target, str) or any(c.isspace() for c in target) or "://" in target:
         return None
     p = target if target.startswith("/") else os.path.join(root or "/", target)
     return os.path.normpath(p)
@@ -706,7 +707,19 @@ def overview():
             elif held:
                 action = "wait-user"
             elif "wait-model" in open_kinds:
-                action = "wait-model"
+                # the model works on what the agent just did: keep showing that (a tool takes milliseconds, the
+                # model seconds, so the map would only ever show the agent waiting); a long wait, or one before
+                # anything was done this turn, is thinking
+                wm = next(e for e in reversed(evs) if e.get("kind") == "wait-model" and e.get("phase") == "start")
+                starts = {e.get("id"): e for e in evs if e.get("phase") == "start"}
+                prev = next((e for e in reversed(evs[:evs.index(wm)])
+                             if e.get("kind") not in ("wait-model", "think", "start", "access")), None)
+                if prev is not None and prev.get("phase") == "end":
+                    prev = starts.get(prev.get("id"), prev)
+                if prev is None or prev["kind"] == "done" or time.time() - wm["ts"] >= THINK_AFTER:
+                    action = "think"
+                else:
+                    action = prev.get("icon", prev["kind"])
             elif open_evs:
                 e = open_evs[-1]
                 action = "wait-command" if time.time() - e["ts"] >= 3 and e["kind"] not in ("review", "delegate") else e.get("icon", e["kind"])
