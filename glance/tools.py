@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-from glance.classify import classify_tool, one_way
+from glance.classify import classify_tool, one_way, programs
 from glance.rounds import ALONE
 
 MAX_RESULT = 30_000        # characters of tool output sent back to the model
@@ -191,16 +191,41 @@ def clip(text, n):
 
 
 def run(ctx, name, args):
+    from glance import repair
     if name not in SPEC_NAMES:
-        return "unknown tool %r. Tools: %s" % (name, ", ".join(sorted(SPEC_NAMES))), True
+        return repair.unknown_tool(name, SPEC_NAMES), True
+    spec = next(s for s in SPECS if s["name"] == name)
     if not isinstance(args, dict) or "_invalid_json" in args:
-        return "the arguments were not valid JSON; send an object matching the tool's schema", True
+        got = args.get("_invalid_json") if isinstance(args, dict) else args
+        return ("the arguments were not valid JSON (got: %s). Send one JSON object: %s, for example %s"
+                % (clip(str(got), 200), repair.signature(spec), repair.example(spec))), True
+    wrong = repair.problems(name, args, spec)
+    if wrong:   # told precisely, before anything runs (small models get a field wrong more often than not)
+        return wrong, True
     try:
         return globals()["t_" + name](ctx, args)
     except Queued as e:
         return str(e), False
     except ToolError as e:
         return str(e), True
+
+
+def _where(ctx, name, args):
+    """The absolute path a file tool works on (for the map; relative targets depend on a workdir that can change):
+    the file, the folder searched (glob: the part of the pattern before its first wildcard), else None."""
+    p = args.get("path") if isinstance(args.get("path"), str) else None
+    if name == "glob" and not p:
+        fixed = []
+        for part in str(args.get("pattern") or "").split("/"):
+            if any(c in part for c in "*?[{"):
+                break
+            fixed.append(part)
+        p = "/".join(fixed) or "."
+    if name in ("grep", "list") and not p:
+        p = "."
+    if name not in ("read", "write", "edit", "glob", "grep", "list", "look") or not p:
+        return None
+    return str((ctx.root / os.path.expanduser(p)).resolve())
 
 
 def _paired(ctx, name, args, fn, detail=None):
@@ -219,7 +244,7 @@ def _paired(ctx, name, args, fn, detail=None):
     if name == "grep":
         target = ctx.rel(ctx.path(args["path"])) if args.get("path") else None
     eid = ctx.session.new_id()
-    ctx.emit(kind, "start", id=eid, icon=icon, target=target, detail=detail)
+    ctx.emit(kind, "start", id=eid, icon=icon, target=target, detail=detail, path=_where(ctx, name, args))
     try:
         text, err, data = fn()
     except ToolError as e:
@@ -835,17 +860,45 @@ def test_counts(output):
     return None
 
 
+# which programs an agent may run, set by the user on the map like file access: meta["commands"] =
+# {"default": "allow"|"ask"|"deny", "programs": {"git": "allow"|"ask"|"deny", ...}}; nothing set = every program runs
+COMMAND_MODES = ("allow", "ask", "deny")
+
+
+def command_rule(meta, cmd):
+    """(mode, programs it applies to): the strictest rule over the programs the command runs."""
+    rules = meta.get("commands") or {}
+    default, progs = rules.get("default", "allow"), rules.get("programs") or {}
+    worst, which = "allow", []
+    for p in programs(cmd):
+        m = progs.get(p, default)
+        if COMMAND_MODES.index(m) > COMMAND_MODES.index(worst):
+            worst, which = m, [p]
+        elif m == worst and m != "allow":
+            which.append(p)
+    return worst, which
+
+
+def command_refusal(which):
+    return ("Not allowed: the user has not allowed you to run %s (they set which programs you may run on the map). Do not "
+            "try to get around it; do it another way, or ask the user." % ", ".join(which))
+
+
 def t_bash(ctx, a):
     cmd = a.get("command")
     if not isinstance(cmd, str) or not cmd.strip():
         raise ToolError("command is required")
+    rule, which = command_rule(ctx.session.meta, cmd)
+    if rule == "deny":
+        return command_refusal(which), True
     why = one_way(cmd)
     approved = False
-    if why:
-        answer = ask(ctx, "gate", {"target": cmd, "detail": why, "data": {"request": "command", "cwd": str(ctx.root)}})
+    if why or rule == "ask":
+        detail = why or "the user wants to be asked before %s runs" % ", ".join(which)
+        answer = ask(ctx, "gate", {"target": cmd, "detail": detail, "data": {"request": "command", "cwd": str(ctx.root)}})
         if answer.get("decision") != "approve":
-            return "The user denied this command (%s). Do not try to get around it; ask or continue without it." % why, True
-        approved = True
+            return "The user denied this command (%s). Do not try to get around it; ask or continue without it." % detail, True
+        approved = bool(why)   # only a one-way command runs outside the sandbox once approved
 
     def go():
         try:
@@ -944,8 +997,11 @@ def t_look(ctx, a):
 
     def go():
         cmd = ["mirage-look"]
+        shot = screenshot(ctx.session) if screen == "this" else None
         if path:
             cmd.append(str(ctx.path(path)))
+        elif shot:   # glance's own picture of the screen: the agent looks at it, the user sees the same picture
+            cmd.append(str(ctx.session.dir / "seen" / shot))
         else:
             cmd.append("--screen" if screen == "this" else "--remote-screen")
         if a.get("read"):
@@ -960,9 +1016,37 @@ def t_look(ctx, a):
         except subprocess.TimeoutExpired:
             raise ToolError("the vision model took too long")
         if r.returncode != 0:
-            return clip((r.stderr or r.stdout).strip() or "mirage-look failed", 2000), True, None
-        return clip(r.stdout, MAX_RESULT), False, {"output": clip(r.stdout, MAX_EVENT_OUTPUT)}
+            return clip((r.stderr or r.stdout).strip() or "mirage-look failed", 2000), True, {"seen": shot} if shot else None
+        data = {"output": clip(r.stdout, MAX_EVENT_OUTPUT)}
+        if shot:
+            data["seen"] = shot
+        if region:
+            data["region"] = region
+        return clip(r.stdout, MAX_RESULT), False, data
     return _paired(ctx, "look", a, go)
+
+
+SEEN_NAME = re.compile(r"^[0-9a-f]{4}-\d+\.png$")
+
+
+def screenshot(session):
+    """A picture of this PC's screen in the session's folder (seen/<name>.png), or None (no grim, no Wayland screen).
+    Only the newest 20 are kept."""
+    grim = shutil.which("grim")
+    if not grim or not os.environ.get("WAYLAND_DISPLAY"):
+        return None
+    folder = session.dir / "seen"
+    try:
+        folder.mkdir(exist_ok=True)
+        name = session.new_id() + ".png"
+        r = subprocess.run([grim, str(folder / name)], capture_output=True, timeout=15)
+        if r.returncode != 0 or not (folder / name).exists():
+            return None
+        for old in sorted(folder.glob("*.png"), key=lambda p: p.stat().st_mtime)[:-20]:
+            old.unlink()
+        return name
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 # ---------- plan / ask / subagent ----------

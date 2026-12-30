@@ -1,6 +1,6 @@
 import unittest
 
-from glance.classify import classify_command, classify_tool, file_ops, one_way
+from glance.classify import classify_command, classify_tool, file_ops, one_way, programs
 
 
 class CommandKinds(unittest.TestCase):
@@ -139,6 +139,24 @@ class ToolKinds(unittest.TestCase):
         self.assertEqual(classify_tool("spawn_subagent", {"role": "review", "task": "t"})[0], "review")
         self.assertEqual(classify_tool("spawn_subagent", {"task": "t"})[0], "delegate")
         self.assertEqual(classify_tool("ask_user", {})[1], "wait-user")
+
+
+class Programs(unittest.TestCase):
+    CASES = [
+        ("git status && pytest -q", ["git", "pytest"]),
+        ("sudo -u x rm -rf a", ["rm"]),
+        ("bash -c 'make && ./run.sh'", ["make", "run.sh"]),
+        ("FOO=1 python3 x.py | grep y", ["python3", "grep"]),
+        ("if test -f a; then echo hi; fi", []),
+        ("cd x && ls", ["ls"]),
+        ("for f in a b; do wc -l $f; done", ["wc"]),
+        ("/usr/bin/git log; git diff", ["git"]),
+    ]
+
+    def test_programs(self):
+        for cmd, progs in self.CASES:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(programs(cmd), progs)
 
 
 class FileOps(unittest.TestCase):

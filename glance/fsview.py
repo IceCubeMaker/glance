@@ -192,6 +192,8 @@ def list_dir(path, want=()):
             try:
                 if e.is_symlink():
                     item["link"] = True
+                    if os.path.isfile(full) and os.access(full, os.X_OK):   # bin/ folders are mostly links to programs
+                        item["exec"] = True
                 elif full in net:
                     item.update(dir=True, net=True)
                 elif e.is_dir(follow_symlinks=False):
@@ -216,6 +218,8 @@ def list_dir(path, want=()):
                     item["used"] = st.st_blocks * 512
                     if tools.is_hidden(pathlib.Path(full)):
                         item["protected"] = True
+                    elif st.st_mode & 0o111 and e.is_file(follow_symlinks=False):
+                        item["exec"] = True
             except OSError:
                 item["denied"] = True
             entries.append(item)

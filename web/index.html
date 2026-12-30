@@ -21,7 +21,9 @@
   <button id="menu" title="agents" aria-label="agents">☰<span id="menu-badge" hidden></span></button>
   <div id="status" title="what the agent is doing now"></div>
   <div id="who"></div>
-  <form id="sayform" hidden><input id="say" placeholder="tell the agent…" autocomplete="off"></form>
+  <form id="sayform" hidden><input id="say" placeholder="tell the agent…" autocomplete="off"><label class="astask"
+    title="on: it becomes a task the agent keeps working on until it is done (you review it). Off: it just runs it once and stops, no task"><input
+    type="checkbox" id="astask" checked> as a task</label></form>
   <button id="stop" hidden title="stop the agent">Stop</button>
   <div id="legend"></div>
 </header>
@@ -30,12 +32,13 @@
   <section id="map-wrap">
     <canvas id="map" tabindex="0"></canvas>
     <div id="map-tools">
-      <button id="map-world" title="everything: this PC, servers, devices, GitHub">World</button>
       <button id="map-fit" title="the whole PC">Whole PC</button>
+      <button id="dock-toggle" title="servers, devices on the network, Bluetooth, USB and GitHub repos">Devices</button>
       <button id="map-agent" title="the selected agent's folder">Agent</button>
       <button id="map-in" title="zoom in">+</button><button id="map-out" title="zoom out">−</button>
     </div>
     <div id="map-hint"><span class="desk">W A S D move · Q / E zoom · scroll to zoom · drag to move · double-click a folder · click to select</span><span class="touch">drag to move · pinch to zoom · tap to select · double-tap a folder</span></div>
+    <div id="dock" hidden></div>
     <div id="selpanel" hidden></div>
     <div id="map-start" hidden></div>
     <div id="flash" hidden></div>

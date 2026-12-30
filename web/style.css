@@ -18,12 +18,31 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 #agent-list li.agent:hover { background: var(--selection); }
 #agent-list li.agent.sel { background: var(--selection); border-color: var(--c); }
 #agent-list li.agent.old { opacity: .55; }
+/* a subagent hangs under its agent: indented, joined by a line in the agent's colour, thinner stripe */
+#agent-list li.sub { display: flex; align-items: center; gap: 7px; margin-left: 14px; padding: 4px 8px 4px 10px; font-size: 12px;
+  border-left: 2px dashed var(--c); }
+#agent-list li.sub .sw { width: 3px; }
+#agent-list li.sub.old { opacity: .45; }
 #agent-list .sw, #selpanel .sw { width: 5px; align-self: stretch; border-radius: 3px; background: var(--c); flex: none; }
 #selpanel .sw { width: 10px; height: 10px; border-radius: 50%; display: inline-block; align-self: center; }
 #agent-list .nm { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 #agent-list .nm b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #agent-list .nm small { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #agent-list .close { padding: 2px 7px; font-size: 11px; opacity: 0; }
+/* groups: a header that folds (with one dot per agent when folded), members indented under it */
+#agent-list li.ghd { display: flex; align-items: center; gap: 6px; padding: 8px 8px 4px; cursor: pointer; color: var(--sub); font-size: 12px; }
+#agent-list li.ghd:hover { color: var(--fg); }
+#agent-list li.ghd b { font-weight: 600; text-transform: uppercase; letter-spacing: .06em; font-size: 11px; }
+#agent-list li.ghd small { color: var(--dim); }
+#agent-list li.ghd .tw { width: 10px; }
+#agent-list .gdots { display: flex; gap: 3px; margin-left: auto; }
+#agent-list .gdots i { width: 7px; height: 7px; border-radius: 50%; background: var(--c); opacity: .35; }
+#agent-list .gdots i.on { opacity: 1; }
+#agent-list li.gbody > ul { list-style: none; margin: 0 0 4px 8px; padding: 0 0 0 4px; border-left: 1px solid var(--border); }
+/* asleep: a zZ beside the name */
+#agent-list .zz { color: var(--dim); font-weight: 700; font-size: 12px; font-style: italic; }
+#agent-list .zz sup { font-size: 9px; }
+#agent-list li.agent.asleep .nm b { color: var(--sub); }
 #agent-list li:hover .close, #agent-list .close.sure { opacity: 1; }
 #agent-list .close.sure { background: var(--error); color: var(--onAccent); border-color: var(--error); }
 #agent-list .grp { color: var(--dim); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; padding: 12px 8px 4px; }
@@ -56,6 +75,24 @@ main { grid-row: 2; grid-column: 2; min-height: 0; display: grid; grid-template-
 #map:active { cursor: grabbing; }
 #map-tools { position: absolute; top: 18px; right: 18px; display: flex; gap: 4px; }
 #map-tools button { padding: 4px 10px; background: color-mix(in srgb, var(--panel) 85%, transparent); }
+#map-tools button.on { border-color: var(--accent); color: var(--accent); }
+/* devices dock: what is around this PC, grouped chips with an online dot (not map areas: they hold no files here) */
+#dock { position: absolute; top: 54px; right: 18px; width: 230px; max-height: calc(100% - 120px); overflow: auto;
+  background: color-mix(in srgb, var(--panel) 92%, transparent); border: 1px solid var(--border); border-radius: 12px;
+  padding: 8px 10px; box-shadow: 0 8px 30px #0006; display: flex; flex-direction: column; gap: 8px; }
+#dock .gh { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--dim); margin-bottom: 4px; }
+#dock .gh small { letter-spacing: 0; text-transform: none; }
+#dock .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+#dock .chip { position: relative; display: flex; align-items: center; gap: 5px; max-width: 100%; padding: 3px 8px 3px 6px;
+  font-size: 12px; border-radius: 999px; color: var(--sub); opacity: .6; }
+#dock .chip.on { opacity: 1; color: var(--fg); }
+#dock .chip.sel { border-color: var(--accent); }
+#dock .chip .ic { width: 14px; height: 14px; flex: none; }
+#dock .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dock .chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
+#dock .chip.on::before { background: var(--ok); }
+#dock .chip em { font-style: normal; color: var(--accent); }
+#dock .hint { margin: 0; }
 #map-hint { position: absolute; bottom: 16px; right: 18px; color: var(--sub); font-size: 11px; pointer-events: none; background: color-mix(in srgb, var(--bg) 80%, transparent); padding: 2px 8px; border-radius: 6px; }
 #selpanel { position: absolute; left: 18px; bottom: 18px; width: min(420px, 60%); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; box-shadow: 0 8px 30px #0008; display: flex; flex-direction: column; gap: 8px; }
 #selpanel .hd { display: flex; align-items: center; gap: 8px; }
@@ -70,6 +107,27 @@ main { grid-row: 2; grid-column: 2; min-height: 0; display: grid; grid-template-
 #selpanel .seg button:last-child { border-radius: 0 8px 8px 0; }
 #selpanel .seg button.on { background: var(--c); color: var(--onAccent); border-color: var(--c); font-weight: 600; }
 #selpanel .seg button:disabled { opacity: .55; cursor: progress; }
+/* code references of the selected file: what it uses (blue, like its arrows) and what uses it (yellow) */
+#selpanel .refs { font-size: 12px; line-height: 1.5; color: var(--sub); }
+#selpanel .refs a { color: var(--fg); }
+#selpanel .refs .ru, #selpanel .refs .rb { font-weight: 600; margin-right: 4px; }
+#selpanel .refs .ru { color: #89b4fa; }
+#selpanel .refs .rb { color: #f9e2af; }
+/* file triggers on the selected file/folder: one row each, then a box to add one */
+#selpanel .acc.trig { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+#selpanel .acc.trig .who .ic { width: 14px; height: 14px; vertical-align: -2px; color: var(--c); }
+#selpanel .trow { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+#selpanel .trow span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#selpanel .trow.off span { opacity: .5; text-decoration: line-through; }
+#selpanel .tadd { display: flex; gap: 6px; }
+#selpanel .tadd input { flex: 1; min-width: 0; }
+/* a program's run rule, and the agent's default for programs not set (smaller, under it) */
+#selpanel .acc.run { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+#selpanel .acc.run .who .ic { width: 14px; height: 14px; vertical-align: -2px; }
+#selpanel .seg.small { align-items: center; font-size: 11px; color: var(--dim); }
+#selpanel .seg.small span { margin-right: 6px; white-space: nowrap; }
+#selpanel .seg.small button { padding: 3px 6px; font-size: 11px; }
+#selpanel .seg.small span + button { border-radius: 8px 0 0 8px; }
 #selpanel .seg button.wait { box-shadow: inset 0 0 0 2px var(--c); opacity: 1; }
 #selpanel .btns { display: flex; gap: 6px; }
 #selpanel .btns button { padding: 4px 10px; }
@@ -166,7 +224,10 @@ button .ic { width: 18px; height: 18px; }
 body.snap *, body.snap *::before, body.snap *::after { animation: none !important; transition: none !important; }
 
 /* controls */
-#sayform input { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; width: 280px; }
+#sayform { display: flex; align-items: center; gap: 8px; }
+#sayform .astask { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--dim); white-space: nowrap; cursor: pointer; }
+#sayform .astask input { width: auto; padding: 0; margin: 0; }
+#sayform input#say { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; width: 280px; }
 #new, #stop { padding: 5px 12px; }
 #stop { background: var(--error); color: var(--onAccent); border-color: var(--error); }
 #newdlg { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; width: min(560px, 92vw); }
@@ -193,6 +254,8 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
 #agent-panel .title { font-weight: 600; font-size: 14px; background: transparent; color: var(--fg); border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; }
 #agent-panel .title:hover, #agent-panel .title:focus { border-color: var(--border); }
 #agent-panel label { display: flex; flex-direction: column; gap: 4px; color: var(--dim); font-size: 12px; }
+#agent-panel .grouprow { flex-direction: row; align-items: center; gap: 8px; }
+#agent-panel .grouprow input { flex: 1; min-width: 0; }
 #agent-panel textarea, #agent-panel input { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font: inherit; resize: vertical; }
 #agent-panel .identity { resize: none; overflow: hidden; line-height: 1.35; }
 #agent-panel .tasks-hd { color: var(--dim); font-size: 12px; }
@@ -217,6 +280,11 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
 #agent-panel .add-row button { padding: 3px 12px; font-size: 12px; }
 #agent-panel .btns { display: flex; gap: 6px; justify-content: flex-end; }
 #agent-panel .btns button { padding: 5px 10px; }
+#agent-panel .btns select.for { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 4px 6px; }
+/* a time limit running: when it stops, how long is left, more time / no limit */
+#agent-panel .timeleft { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--sub); }
+#agent-panel .timeleft .ic { width: 14px; height: 14px; }
+#agent-panel .timeleft button:first-of-type { margin-left: auto; }
 #agent-panel button:disabled { opacity: .35; filter: grayscale(1); cursor: not-allowed; }
 #plan-wrap { display: flex; flex-direction: column; }
 #agent-panel .subs { list-style: none; margin: 2px 0 0; padding: 0 0 0 6px; border-left: 2px solid var(--border); font-size: 11.5px; color: var(--sub); }
@@ -297,7 +365,7 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
   #status .ic { width: 26px; height: 26px; }
   #who { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #sayform { order: 9; flex-basis: 100%; }
-  #sayform input { width: 100%; font-size: 16px; }   /* 16px: phones do not zoom into the field */
+  #sayform input#say { width: 100%; font-size: 16px; }   /* 16px: phones do not zoom into the field */
   main { grid-row: 2; grid-column: 1; grid-template-columns: minmax(0, 1fr);grid-template-rows: minmax(0, 1fr) auto 96px; }
   main:has(#tiles:empty) { grid-template-rows: minmax(0, 1fr) auto 0; }
   #map-wrap { grid-area: 1 / 1; padding: 6px; }
@@ -310,6 +378,7 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
   #map-hint .desk { display: none; } #map-hint .touch { display: inline; }
   #map-hint { bottom: 10px; right: 10px; left: 10px; text-align: center; }
   #selpanel { left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 55%; overflow: auto; }
+  #dock { top: 56px; right: 8px; left: 8px; width: auto; max-height: 45%; }
   #map-start { left: 8px; right: 8px; max-width: none; }
   #drawer { inset: 0; width: auto; right: 0; top: 0; bottom: 0; z-index: 9; }
   #attention { left: 50%; top: 56px; width: calc(100vw - 16px); max-width: calc(100vw - 16px); max-height: calc(100vh - 72px); max-height: calc(100dvh - 72px); }

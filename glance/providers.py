@@ -308,7 +308,8 @@ class OpenAIProvider:
 JSON_PROTOCOL = """You cannot call tools directly. Each turn, answer with exactly ONE JSON object and nothing else:
   {"tool": "<name>", "args": {...}}   to use a tool (you will get its result next turn), or
   {"final": "<short summary for the user>"}   when the task is finished.
-Tools:
+Example: {"tool": "read", "args": {"path": "README.md"}}
+Tools (* = required argument):
 """
 
 
@@ -346,8 +347,9 @@ def first_json_object(text):
 
 class JsonActionProvider(OpenAIProvider):
     def chat(self, messages, tools):
-        listing = "\n".join("- %s: %s  args schema: %s" % (t["name"], t["description"], json.dumps(t["parameters"]["properties"]))
-                            for t in tools)
+        from glance import repair
+        # compact signatures: fewer tokens than JSON schemas, and easier for a small model to copy
+        listing = "\n".join("- %s: %s" % (repair.signature(t), t["description"]) for t in tools)
         conv = []
         for m in messages:
             if m["role"] == "system":
@@ -362,10 +364,12 @@ class JsonActionProvider(OpenAIProvider):
         body.update(self.p.get("extra", {}))
         reply = from_openai(self._post(body))
         raw = reply.text or ""
-        obj = first_json_object(raw)
-        if obj and isinstance(obj.get("tool"), str):
-            args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
-            r = Reply(None, [{"id": "call_" + secrets.token_hex(4), "name": obj["tool"], "args": args}], stop="tool_calls")
+        obj = repair.repair_json(raw)   # (fences, single quotes, trailing commas, prose around it)
+        call = repair._as_call(obj, {t["name"] for t in tools}) if obj else None
+        if obj and call is None and isinstance(obj.get("tool"), str):   # an unknown tool: the tool result says so
+            call = {"name": obj["tool"], "args": obj.get("args") if isinstance(obj.get("args"), dict) else {}}
+        if call:
+            r = Reply(None, [dict(call, id="call_" + secrets.token_hex(4))], stop="tool_calls")
         elif obj and "final" in obj:
             r = Reply(str(obj["final"]), [], stop="stop")
         else:

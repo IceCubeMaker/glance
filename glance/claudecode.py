@@ -139,6 +139,7 @@ class ClaudeCodeRunner(agent.Runner):
         self.waiting = None           # open wait-model event id
         self.nreq = 0
         self.unboxed = {}             # tool_use_id -> the approved command that call may run outside the sandbox
+        self.approved = {}            # tool_use_id -> an approved command that still runs in the sandbox (asked for by the user's rules)
         self.limit = None             # usage limit hit in this round: unix time it ends, or True
 
     # ---------- the process ----------
@@ -238,6 +239,7 @@ class ClaudeCodeRunner(agent.Runner):
                 self.session.emit(kind, "end", agent=ag, id=eid, exit=1, data={"output": "stopped"})
             self.tools.clear()
             self.unboxed.clear()
+            self.approved.clear()
 
     def _run(self, text):
         self._send({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None,
@@ -326,6 +328,11 @@ class ClaudeCodeRunner(agent.Runner):
             self.subagents[tid] = sub
             kind = "review" if "review" in (args.get("subagent_type") or "").lower() else "delegate"
             icon, target = kind, args.get("description") or args.get("prompt", "")[:120]
+            eid = self.session.new_id()   # which agent the subagent is (its events carry this id), for the map
+            self.session.emit(kind, "start", agent=ag, id=eid, icon=icon, target=target,
+                              data={"agent": sub, "role": "review" if kind == "review" else "worker"})
+            self.tools[tid] = (eid, kind, ag)
+            return
         else:
             gname = NAMES.get(name, name)
             gargs = dict(args, path=args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("pattern"),
@@ -333,8 +340,14 @@ class ClaudeCodeRunner(agent.Runner):
             kind, icon, target = classify_tool(gname, gargs, exists=lambda p: not p or (pathlib.Path(self.root or "/") / p).exists())
             if target and (name in FILE_READ or name in FILE_WRITE):
                 target = self._rel(target)
+        # where on disk (for the map): the file, or the folder Glob / Grep search
+        where = args.get(FILE_WRITE.get(name) or FILE_READ.get(name) or "") or ("." if name in ("Glob", "Grep") else None)
+        try:
+            where = str((pathlib.Path(self.root or "/") / os.path.expanduser(where)).resolve()) if isinstance(where, str) else None
+        except (OSError, RuntimeError, ValueError):
+            where = None
         eid = self.session.new_id()
-        self.session.emit(kind, "start", agent=ag, id=eid, icon=icon, target=target)
+        self.session.emit(kind, "start", agent=ag, id=eid, icon=icon, target=target, path=where)
         self.tools[tid] = (eid, kind, ag)
         if name in FILE_WRITE:   # the file before, for the diff when the tool is done
             path = args.get(FILE_WRITE[name]) or ""
@@ -432,20 +445,24 @@ class ClaudeCodeRunner(agent.Runner):
                 ctx.claim(full)
             elif name == "Bash":
                 cmd = args.get("command") or ""
-                if tid and self.unboxed.get(tid) == cmd:
+                if tid and cmd in (self.unboxed.get(tid), self.approved.get(tid)):
                     return None   # approved a moment ago (Claude Code asks a second time for the same call)
                 if args.get("dangerouslyDisableSandbox"):
                     return "commands run in the sandbox; leave dangerouslyDisableSandbox out"
                 if narrowed(self.proc_grants or [], self.grants()):
                     return "your access changed; end your message now, commands work again right after"
+                rule, which = tools.command_rule(self.session.meta, cmd)
+                if rule == "deny":
+                    return tools.command_refusal(which)
                 why = one_way(cmd)
-                if why:
-                    ans = tools.ask(ctx, "gate", {"icon": classify_command(cmd), "target": cmd, "detail": why,
+                if why or rule == "ask":
+                    detail = why or "the user wants to be asked before %s runs" % ", ".join(which)
+                    ans = tools.ask(ctx, "gate", {"icon": classify_command(cmd), "target": cmd, "detail": detail,
                                                   "data": {"request": "command", "cwd": str(self.root)}})
                     if ans.get("decision") != "approve":
-                        return "the user denied this command (%s). Do not work around it" % why
-                    if tid:
-                        self.unboxed[tid] = cmd
+                        return "the user denied this command (%s). Do not work around it" % detail
+                    if tid:   # only a one-way command runs outside the sandbox once approved
+                        (self.unboxed if why else self.approved)[tid] = cmd
             elif name == "WebFetch":
                 url = str(args.get("url") or "")
                 if "\\" in url or "@" in url.split("?", 1)[0].split("#", 1)[0]:

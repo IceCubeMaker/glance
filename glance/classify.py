@@ -225,6 +225,29 @@ def file_icon(cmd):
     return "write-new" if progs == {"create"} else "move"
 
 
+# shell words that are not programs: keywords before a command, and builtins (nothing to allow or forbid)
+SHELL_LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "time"}
+SHELL_SKIP = {"for", "case", "esac", "done", "fi", "}", "in", "function", "select"}
+BUILTINS = {"echo", "printf", "test", "[", "[[", "]]", "true", "false", "export", "set", "unset", "read", "exit", "return",
+            "source", ".", "alias", "type", "shift", "wait", "trap", "local", "declare", "pwd", ":", "let", "eval", "hash",
+            "umask", "ulimit", "pushd", "popd", "dirs", "break", "continue", "readonly", "getopts", "command", "builtin"}
+
+
+def programs(cmd):
+    """The programs a shell line runs, by name (wrappers peeled off; builtins and keywords left out), in order."""
+    out = []
+    for seg in segments(cmd):
+        w = seg.split()
+        while w and w[0] in SHELL_LEAD:
+            w = w[1:]
+        if not w or w[0] in SHELL_SKIP or ENV_ASSIGN.match(w[0]) or w[0].startswith("$"):
+            continue
+        name = os.path.basename(w[0])
+        if name and name not in BUILTINS and name not in out:
+            out.append(name)
+    return out
+
+
 def one_way(cmd):
     for seg in segments(cmd):
         for pat, why in ONE_WAY:

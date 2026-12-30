@@ -23,12 +23,13 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from glance import classify, events
 
@@ -198,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"places": places, "indexing": indexing})
         if path == "/api/overview":
             return self.send(200, overview())
+        if path == "/api/refs":   # which code file references which, in the project of a file or folder (refs.py)
+            return self.refs(q.get("path") or "")
         if path == "/api/dirs":
             return self.dirs(q)
         if path == "/api/checkroot":
@@ -214,6 +217,13 @@ class Handler(BaseHTTPRequestHandler):
             if not after.isdigit():
                 return self.send(400, {"error": "after must be a number"})
             return self.send(200, s.events[int(after):])
+        if path == "/api/seen":   # a screenshot an agent looked at (tools.screenshot)
+            from glance import tools
+            name = q.get("name") or ""
+            f = s.dir / "seen" / name
+            if not tools.SEEN_NAME.match(name) or not f.is_file():
+                return self.send(404, {"error": "no such picture"})
+            return self.send_file(f.read_bytes(), "image/png")
         if path == "/api/tree":
             root = session_root(s)
             return self.send(200, {"root": root, "files": file_tree(root) if root else []})
@@ -234,6 +244,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+    def refs(self, p):
+        from glance import refs, tools
+        box = {}
+
+        def work():
+            try:
+                box["ok"] = refs.references(p)
+            except tools.ToolError as e:
+                box["err"] = (403, str(e))
+            except (OSError, ValueError) as e:
+                box["err"] = (400, str(e))
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(15)
+        if t.is_alive():
+            return self.send(504, {"error": "reading the project took too long"})
+        if "err" in box:
+            return self.send(box["err"][0], {"error": box["err"][1]})
+        return self.send(200, box["ok"])
 
     def preview(self, what, p):
         from glance import preview, tools
@@ -429,6 +459,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"grants": agent.set_grants(body.get("session"), body.get("grants"))})
             except ValueError as e:
                 return self.send(409, {"error": str(e)})
+        if path == "/api/deadline":   # work only so long: {session, minutes (0 = no limit), add}
+            from glance import agent
+            try:
+                return self.send(200, {"deadline": agent.set_deadline(body.get("session"), body.get("minutes"), body.get("add") is True)})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+        if path == "/api/group":   # which group an agent is listed under in the agents bar
+            from glance import agent
+            try:
+                return self.send(200, {"group": agent.set_group(body.get("session"), body.get("group"))})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
         if path == "/api/agent":
             from glance import agent
             try:
@@ -436,6 +478,19 @@ class Handler(BaseHTTPRequestHandler):
                                                       body.get("no_questions")))
             except ValueError as e:
                 return self.send(409, {"error": str(e)})
+        if path == "/api/triggers":
+            from glance import agent
+            try:
+                return self.send(200, {"triggers": agent.set_triggers(body.get("session"), body.get("triggers"))})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+        if path == "/api/commands":
+            from glance import agent
+            try:
+                return self.send(200, {"commands": agent.set_commands(body.get("session"), body.get("program"), body.get("mode"),
+                                                                      body.get("default"))})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
         if path == "/api/schedules":
             from glance import agent
             try:
@@ -520,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
         text = body.get("text")
         if not isinstance(text, str) or not text.strip():
             return self.send(400, {"error": "text is required"})
-        ok = r.say(text)
+        ok = r.say(text, free=body.get("free") is True)
         if ok is not True:
             return self.send(409, {"error": ok})
         self.send(200, {"ok": True})
@@ -538,6 +593,17 @@ def _abs(target, root):
 
 
 COMMAND_KINDS = {"run", "rebuild", "download", "test", "commit"}
+_which_cache = {}
+
+
+def _which(name):
+    """Where a program is (the PATH entry, links not followed: /run/current-system/sw/bin/git reads better than its
+    store path), or None."""
+    if name not in _which_cache:
+        if len(_which_cache) > 500:
+            _which_cache.clear()
+        _which_cache[name] = shutil.which(name)
+    return _which_cache[name]
 
 
 def _dest(src, dst, many, root):
@@ -579,6 +645,7 @@ def overview():
             continue
         run = agent.runners.get(s.id)
         key = (s.id, len(s.events), json.dumps(s.meta.get("grants")), json.dumps(s.meta.get("claims")), s.meta.get("title"),
+               json.dumps(s.meta.get("commands")), json.dumps(s.meta.get("triggers")), s.meta.get("group"), s.meta.get("deadline"),
                run and (run.busy, run.waiting_user),
                bool(s.meta.get("no_questions")), json.dumps(s.meta.get("schedules")),
                int(time.time() / 2) if s.events and s.events[-1].get("kind") != "done" else 0)
@@ -620,7 +687,8 @@ def overview():
                         touched.append({"path": to, "kind": "write", "ts": e["ts"], "agent": e.get("agent", "main"), "new": True})
                         cursor = to
                 elif e.get("kind") in PATH_KINDS and e.get("phase") == "start":
-                    pth = _abs(e.get("target"), root)
+                    # the absolute path recorded when it happened; older events: the target, relative to where it works
+                    pth = e.get("path") if isinstance(e.get("path"), str) and e["path"].startswith("/") else _abs(e.get("target"), root)
                     if pth:
                         end = next((x for x in evs[e["seq"]:] if x.get("id") == e.get("id") and x.get("phase") == "end"), None) \
                             if e["kind"] == "write" else None
@@ -645,6 +713,45 @@ def overview():
             else:
                 action = acts[-1].get("icon", acts[-1]["kind"]) if acts else "start"
             trail = [e.get("icon", e["kind"]) for e in acts[-6:]]
+            # its commands while they run (and a few seconds after): what runs, and where each program is on disk, for the map
+            commands = []
+            for e in evs:
+                if e.get("phase") != "start" or not e.get("target") or e.get("path") or not (
+                        e.get("kind") in COMMAND_KINDS or (e.get("kind") == "explore" and " " in e["target"])):
+                    continue
+                end = ends.get(e.get("id"))
+                if end and time.time() - end["ts"] > 6:
+                    continue
+                commands.append({"cmd": e["target"][:200], "icon": e.get("icon", e["kind"]), "ts": e["ts"], "agent": e.get("agent", "main"),
+                                 "end": end["ts"] if end else None, "exit": end.get("exit") if end else None,
+                                 "programs": [{"name": p, "path": _which(p)} for p in classify.programs(e["target"])[:4]]})
+            # what it looked at last: a picture file it opened, or a screen (glance's screenshot of it when there is one)
+            seeing = None
+            for e in evs:
+                if e.get("kind") != "explore" or e.get("phase") != "start":
+                    continue
+                tgt, pth = e.get("target") or "", e.get("path") if isinstance(e.get("path"), str) else ""
+                if tgt.startswith("screen: "):
+                    shot = ((ends.get(e.get("id")) or {}).get("data") or {}).get("seen")
+                    seeing = {"kind": "screen", "label": "this PC's screen" if tgt == "screen: this" else "the remote screen",
+                              "url": "/api/seen?session=%s&name=%s" % (s.id, shot) if shot else None, "ts": e["ts"], "agent": e.get("agent", "main")}
+                elif pth and os.path.splitext(pth)[1].lower() in RAW_TYPES:
+                    seeing = {"kind": "image", "label": os.path.basename(pth), "path": pth,
+                              "url": "/api/raw?path=" + quote(pth), "ts": e["ts"], "agent": e.get("agent", "main")}
+            # its subagents while they run (and a few seconds after): where each is and what it does, for the map
+            subagents = []
+            for e in evs:
+                sub = (e.get("data") or {}).get("agent") if e.get("kind") in ("delegate", "review") and e.get("phase") == "start" else None
+                if not sub:
+                    continue
+                end = ends.get(e.get("id"))
+                if end and time.time() - end["ts"] > 5:
+                    continue
+                mine = [x for x in evs if x.get("agent") == sub and x.get("phase") != "end"]
+                where = next((t["path"] for t in reversed(touched) if t.get("agent") == sub), None)
+                subagents.append({"id": sub, "role": (e.get("data") or {}).get("role") or "worker", "task": e.get("target"),
+                                  "path": where, "icon": mine[-1].get("icon", mine[-1]["kind"]) if mine else e["kind"],
+                                  "active": end is None})
             # what it is thinking now (its latest thinking, else its latest message): the bubble on the map
             last_thought = next((e for e in reversed(evs) if e.get("kind") in ("think", "say") and e.get("detail")), None)
             thought = last_thought and {"text": last_thought["detail"][:1200], "ts": last_thought["ts"], "kind": last_thought["kind"]}
@@ -695,11 +802,22 @@ def overview():
                     talks.append({"file": (e.get("data") or {}).get("file"), "to": [t["id"] for t in (e.get("data") or {}).get("to", [])],
                                   "ts": end["ts"] if end else e["ts"], "pending": end is None,
                                   "granted": bool(end and (end.get("data") or {}).get("granted"))})
+            # asleep: nothing to do (idle / done), or resting until a set time (usage limit, stuck, trying again)
+            rest = next((e for e in reversed(open_evs) if e.get("icon") == "wait-host" and (e.get("data") or {}).get("until")), None)
+            asleep = status in ("idle", "done") or rest is not None
             item = {"id": s.id, "title": s.meta.get("title"), "root": root, "provider": s.meta.get("provider"),
+                    "group": s.meta.get("group") or "", "asleep": asleep, "deadline": s.meta.get("deadline"),
+                    "sleep_until": (rest.get("data") or {}).get("until") if rest else None,
                     "model": s.meta.get("model"), "colour": s.meta.get("colour", 0), "created": s.meta.get("created"),
                     "grants": s.meta["grants"] if "grants" in s.meta else ([{"path": root, "mode": "rw"}] if root else []),
                     "active": r is not None, "closed": bool(s.meta.get("closed")),
-                    "status": status, "touched": touched[-400:], "action": action, "trail": trail,
+                    "status": status, "touched": touched[-400:], "action": action, "trail": trail, "subagents": subagents[-6:], "commands": commands[-4:], "seeing": seeing,
+                    # file triggers (triggers.py) and when they last fired, for the wires and sparks on the map
+                    "triggers": [{k: t.get(k) for k in ("id", "path", "text", "on")} for t in s.meta.get("triggers") or []],
+                    "fires": [{"path": e.get("target"), "ts": e["ts"], "by": (e.get("data") or {}).get("by"),
+                               "changed": ((e.get("data") or {}).get("changed") or [])[:5]}
+                              for e in evs if e.get("kind") == "trigger"][-5:],
+                    "command_rules": s.meta.get("commands") or {"default": "allow", "programs": {}},
                     "identity": s.meta.get("identity", ""), "tasks": tasks, "task_times": times, "current_task": current,
                     "task_changes": changes, "no_questions": bool(s.meta.get("no_questions")),
                     "schedules": s.meta.get("schedules") or [],
@@ -755,9 +873,11 @@ def main():
     srv.daemon_threads = True
     print("glance on http://%s:%d/" % (a.bind, a.port), flush=True)
     if not a.replay:
-        from glance import schedule
+        from glance import schedule, triggers
         agent.resume_all()
         schedule.run_forever()
+        triggers.run_forever()
+        agent.watch_deadlines()
     srv.serve_forever()
 
 

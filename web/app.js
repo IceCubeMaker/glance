@@ -9,7 +9,7 @@ const COMMAND_KINDS = new Set(["run", "rebuild", "download", "test", "commit"]);
 const AGENT_COLOURS = ["var(--accent)", "var(--teal)", "var(--link)", "var(--info)", "var(--peach)"];
 const LEGEND = ["explore", "write", "write-new", "move", "run", "rebuild", "download", "test", "review", "plan", "delegate",
   "commit", "say", "wait-model", "wait-command", "wait-user", "gate", "error", "loop", "done"];
-const NAMES = {"explore": "reading / searching", "write": "editing code", "write-new": "creating a file", "move": "moving / copying files",
+const NAMES = {"explore": "reading / searching", "write": "editing code", "write-new": "creating a file", "move": "moving / copying files", "trigger": "woken by a file change",
   "run": "running a command", "rebuild": "rebuilding", "download": "downloading", "test": "testing",
   "review": "reviewing", "plan": "planning", "delegate": "delegating to a subagent", "commit": "committing",
   "say": "model message", "wait-model": "waiting for the model", "wait-command": "waiting on a command",
@@ -125,36 +125,111 @@ function overlay() {
     const steps = s.touched.slice(-60).map(t => t.path);
     if (steps.length > 1 && (s.status === "working" || s.status === "waiting" || s.id === sessionId)) trails.push({colour: c, steps});
     const last = s.touched.length ? s.touched[s.touched.length - 1].path : null;
-    if (s.cursor) cursors.push({path: s.cursor, colour: c, icon: s.action, label: s.current_task ? "#" + s.current_task : "", thought: s.thought});
-    else if (last) cursors.push({path: last, colour: c, idle: true, icon: s.status === "done" ? "done" : s.status === "error" ? "error" : s.action || "start"});
+    if (s.cursor) cursors.push({id: s.id, asleep: s.asleep, path: s.cursor, colour: c, icon: s.action, label: s.current_task ? "#" + s.current_task : "", thought: s.thought,
+      subs: s.subagents || [], cmds: commandsOf(s), seeing: s.seeing});
+    else if (last) cursors.push({id: s.id, asleep: s.asleep, path: last, colour: c, idle: true, icon: s.status === "done" ? "done" : s.status === "error" ? "error" : s.action || "start"});
     pos[s.id] = s.cursor || (s.touched.length ? s.touched[s.touched.length - 1].path : null);
     for (const o of s.fileops || []) fileops.push(Object.assign({colour: c}, o, {ts: opSeen.get(s.id + o.ts + o.to) || o.ts}));
   }
   for (const s of agents) for (const k of s.talks || []) for (const to of k.to) {
     talks.push({file: k.file, fromPath: pos[s.id], toPath: pos[to], colour: colourOf(s), pending: k.pending, granted: k.granted, ts: k.ts});
   }
-  return {claims, anc, outlines, cursors, trails, talks, fileops};
+  // file triggers: a wire from the watched file to its agent; a spark along it when it fires (from the agent that
+  // changed the file, if one did), timed by this page's clock from when it first saw the firing
+  const wires = [], sparks = [], now = Date.now() / 1000;
+  for (const s of agents) {
+    const c = colourOf(s), at = pos[s.id] || s.root;
+    for (const t of s.triggers || []) wires.push({path: t.path, to: at, colour: c, on: t.on, text: t.text});
+    for (const f of s.fires || []) {
+      const key = s.id + f.ts;
+      if (!fireSeen.has(key)) fireSeen.set(key, overviewSeen ? now : 0);
+      const age = now - fireSeen.get(key);
+      if (age > 6) continue;
+      const by = f.by && OV.find(x => x.id === f.by);
+      sparks.push({path: f.path, file: (f.changed || [])[0] || f.path, to: at, colour: c, age,
+        from: by ? pos[by.id] : null, fromColour: by ? colourOf(by) : null});
+    }
+  }
+  // which programs the selected agent may run, for the marks on program tiles (bin/ folders)
+  const sel = current(), rules = sel && !sel.closed ? sel.command_rules || {} : {};
+  return {claims, anc, outlines, cursors, trails, talks, fileops, wires, sparks,
+    runRules: sel && !sel.closed ? {programs: rules.programs || {}, default: rules.default || "allow"} : null};
+}
+
+// an agent's commands for the map: running ones, and finished ones fading out over 5 s (timed by this page's clock,
+// from when it first saw them start / end)
+const cmdSeen = new Map(), fireSeen = new Map();
+function commandsOf(s) {
+  const now = Date.now() / 1000;
+  return (s.commands || []).map(k => {
+    const key = s.id + k.ts;
+    if (!cmdSeen.has(key)) cmdSeen.set(key, {start: now});
+    const seen = cmdSeen.get(key);
+    if (k.end && !seen.end) seen.end = now;
+    const gone = seen.end ? now - seen.end : 0;
+    if (gone > 5) return null;
+    return {cmd: k.cmd, icon: k.icon, running: !k.end, ok: k.exit === 0, fade: 1 - gone / 5, secs: now - seen.start,
+      progs: (k.programs || []).map(p => p.path).filter(Boolean)};
+  }).filter(Boolean);
 }
 
 // ---------- agents sidebar ----------
+function foldedGroups() {
+  try { return new Set(JSON.parse(localStorage.getItem("glance-folded") || "[]")); } catch (e) { return new Set(); }
+}
+// the camera goes to where the agent is: the folder of the file it works on now, or where it last stopped
+function lookAt(s) {
+  if (!s || !MAP) return;
+  const at = s.cursor || (s.touched && s.touched.length ? s.touched[s.touched.length - 1].path : null);
+  if (at && at !== s.root) MAP.zoomTo(at.slice(0, at.lastIndexOf("/")) || "/");
+  else if (s.root) MAP.zoomTo(s.root);
+  else if ((s.grants || []).length) MAP.zoomTo(s.grants[0].path);
+}
 // delete needs two clicks; which agent is waiting for the second click survives the sidebar's 2 s redraws
 let pendingDelete = null;
 const armed = id => pendingDelete && pendingDelete.id === id && Date.now() < pendingDelete.until;
 const STATUS_ICON = {working: "wait-model", waiting: "wait-user", done: "done", error: "error", idle: "start"};
 function renderSidebar() {
   const list = $("#agent-list");
-  const act = OV.filter(s => !s.closed), old = [];
-  const item = s => `<li class="agent${s.id === sessionId ? " sel" : ""}${s.active ? "" : " old"}" data-id="${esc(s.id)}" style="--c:${colourOf(s)}">
+  const act = OV.filter(s => !s.closed);
+  // asleep: nothing to do, or resting until a set time (usage limit): a zZ beside it, the time in its tooltip
+  const zz = s => s.asleep ? `<span class="zz" title="${esc(s.sleep_until ? "resting until " + fmtTime(s.sleep_until) : "asleep: nothing to do")}">z<sup>z</sup></span>` : "";
+  const item = s => `<li class="agent${s.id === sessionId ? " sel" : ""}${s.active ? "" : " old"}${s.asleep ? " asleep" : ""}" data-id="${esc(s.id)}" style="--c:${colourOf(s)}">
       <span class="sw"></span>${iconSvg(STATUS_ICON[s.status] || "start", "k-" + (STATUS_ICON[s.status] || "start"))}
       <span class="nm"><b>${esc(s.title || s.id)}</b><small>${s.current_task ? esc("on task " + s.current_task + ": " + (s.tasks[s.current_task - 1] || {}).text)
-        : esc([s.provider, s.model].filter(Boolean).join(" / "))}</small></span>
-      <button class="close${armed(s.id) ? " sure" : ""}" title="delete this agent: it stops and gives up its access and claims">${armed(s.id) ? "delete?" : "✕"}</button></li>`;
-  list.innerHTML = (act.length ? act.map(item).join("") : `<li class="none">no agents yet: + New</li>`) +
-    (old.length ? `<li class="grp">earlier</li>` + old.map(item).join("") : "");
+        : esc([s.provider, s.model].filter(Boolean).join(" / "))}</small></span>${zz(s)}
+      <button class="close${armed(s.id) ? " sure" : ""}" title="delete this agent: it stops and gives up its access and claims">${armed(s.id) ? "delete?" : "✕"}</button></li>` +
+    // its subagents, hung under it in its colour (the same dots on leashes on the map)
+    (s.subagents || []).map(sb => `<li class="sub${sb.active ? "" : " old"}" style="--c:${colourOf(s)}" title="${esc(sb.task || "")}">
+      <span class="sw"></span>${iconSvg(sb.icon || "delegate", "k-" + (sb.role === "review" ? "review" : "delegate"))}
+      <span class="nm"><b>${sb.role === "review" ? "reviewer" : "subagent"}</b><small>${esc(sb.task || "")}</small></span></li>`).join("");
+  // groups (set in the agent panel): agents without one first, then each group under a header that folds; a folded
+  // group still shows one dot per agent in its colour (bright = working)
+  const groups = new Map([["", []]]);
+  for (const s of act) { const k = s.group || ""; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(s); }
+  const folded = foldedGroups();
+  let html = "";
+  for (const [name, members] of groups) {
+    if (!name) { html += members.map(item).join(""); continue; }
+    const shut = folded.has(name), busy = members.filter(s => s.status === "working" || s.status === "waiting").length;
+    html += `<li class="ghd${shut ? " shut" : ""}" data-grp="${esc(name)}"><span class="tw">${shut ? "▸" : "▾"}</span><b>${esc(name)}</b>
+      <small>${members.length}${busy ? " · " + busy + " working" : ""}</small>
+      ${shut ? `<span class="gdots">${members.map(s => `<i style="--c:${colourOf(s)}" class="${s.asleep ? "" : "on"}"></i>`).join("")}</span>` : ""}</li>`;
+    if (!shut) html += `<li class="gbody"><ul>${members.map(item).join("")}</ul></li>`;
+  }
+  list.innerHTML = act.length ? html : `<li class="none">no agents yet: + New</li>`;
+  list.querySelectorAll("li.ghd").forEach(h => h.onclick = () => {
+    const f = foldedGroups(), k = h.dataset.grp;
+    f.has(k) ? f.delete(k) : f.add(k);
+    localStorage.setItem("glance-folded", JSON.stringify([...f]));
+    renderSidebar();
+  });
   list.querySelectorAll("li[data-id]").forEach(li => li.onclick = e => {
     if (e.target.closest(".close")) return;
     document.body.classList.remove("agents-open");   // phones: the drawer closes once an agent is picked
-    switchSession(li.dataset.id);
+    const id = li.dataset.id;
+    switchSession(id);
+    lookAt(OV.find(x => x.id === id));
   });
   list.querySelectorAll(".close").forEach(b => b.onclick = async e => {
     e.stopPropagation();
@@ -223,6 +298,7 @@ function switchSession(id) {
 
 // ---------- agent panel: name, identity, tasks (editable any time) ----------
 let brief = {id: null, dirty: false};
+const workFor = new Map();   // agent -> minutes picked next to "Work on tasks" (0 = no time limit)
 function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : ""; }
 function autosize(el) {
   if (!el) return;
@@ -239,7 +315,8 @@ function renderAgentPanel(force) {
   const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea");
   if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules]);
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group,
+    s.deadline, s.deadline && Math.round((s.deadline - Date.now() / 1000) / 60)]);   // (minutes left: redrawn each minute)
   if (!force && brief.id === s.id && brief.sig === sig) return;
   const openLists = new Set([...box.querySelectorAll("details.chg[open]")].map(d => d.closest("li").dataset.i));
   const oldAdd = box.querySelector(".add-task textarea"), draft = brief.id === s.id && oldAdd ? oldAdd.value : "";
@@ -247,7 +324,10 @@ function renderAgentPanel(force) {
   const T = s.task_times || [];
   const STATE = {todo: "to do", doing: "doing", review: "done? review it", accepted: "accepted", redo: "redo"};
   box.style.setProperty("--c", colourOf(s));
+  const groupNames = [...new Set(OV.filter(x => !x.closed && x.group).map(x => x.group))];
   box.innerHTML = `<input class="title" value="${esc(s.title)}" title="name">
+    <label class="grouprow">Group <input class="group" list="group-names" value="${esc(s.group || "")}" placeholder="none: type a name to group agents in the left bar" autocomplete="off">
+      <datalist id="group-names">${groupNames.map(g => `<option value="${esc(g)}">`).join("")}</datalist></label>
     <label>Identity <textarea class="identity" rows="3" placeholder="who this agent is and what it is for">${esc(s.identity || "")}</textarea></label>
     <div class="tasks-hd">Tasks${s.current_task ? ` <small>on #${s.current_task}</small>` : ""}</div>
     <ol class="tasks">${(s.tasks || []).map((t, i) => `<li class="t-${t.state}" data-i="${i}">
@@ -260,8 +340,30 @@ function renderAgentPanel(force) {
       ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input placeholder="what should change?"><button>Send back</button></form>` : ""}</span>
       <button class="del" title="remove">✕</button></li>`).join("")}</ol>
     <form class="add-task"><textarea rows="2" placeholder="New task… (Enter adds, Shift+Enter new line)"></textarea><div class="add-row"><button type="submit">Add</button></div></form>
-    <div class="btns"><button class="save" hidden>Save</button><button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>${settingsHtml(s)}`;
+    ${s.deadline ? `<div class="timeleft">${iconSvg("wait-command", "k-run")} stops at ${fmtTime(s.deadline)} · ${Math.max(0, Math.round((s.deadline - Date.now() / 1000) / 60))} min left
+      <button class="mini" data-more>+15 min</button><button class="mini" data-nolimit>no limit</button></div>` : ""}
+    <div class="btns"><button class="save" hidden>Save</button>
+      <select class="for" title="stop it automatically after this long"><option value="0">no time limit</option><option value="15">for 15 min</option>
+        <option value="30">for 30 min</option><option value="60">for 1 hour</option><option value="120">for 2 hours</option><option value="240">for 4 hours</option></select>
+      <button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>${settingsHtml(s)}`;
+  const forSel = box.querySelector(".for");
+  forSel.value = String(workFor.get(s.id) || 0);   // (the choice survives redraws)
+  forSel.onchange = () => workFor.set(s.id, +forSel.value);
+  const more = box.querySelector("[data-more]"), nolimit = box.querySelector("[data-nolimit]");
+  if (more) more.onclick = async () => { await post("/api/deadline", {session: s.id, minutes: 15, add: true}); await refreshOverview(); renderAgentPanel(true); };
+  if (nolimit) nolimit.onclick = async () => { await post("/api/deadline", {session: s.id, minutes: 0}); await refreshOverview(); renderAgentPanel(true); };
   wireSettings(box, s);
+  const grp = box.querySelector(".group");
+  const saveGroup = async () => {
+    if (grp.value.trim() === (s.group || "")) return;
+    const r = await post("/api/group", {session: s.id, group: grp.value});
+    if (!r.ok) { flash(r.data.error || "could not change the group"); return; }
+    s.group = r.data.group;
+    renderSidebar();
+    refreshSoon();
+  };
+  grp.onchange = saveGroup;
+  grp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); grp.blur(); } };
   box.querySelectorAll("details.chg").forEach(d => { if (openLists.has(d.closest("li").dataset.i)) d.open = true; });
   const tasks = () => [...box.querySelectorAll(".tasks > li")].map(li => {
     const t = (s.tasks || [])[+li.dataset.i] || {};
@@ -336,6 +438,11 @@ function renderAgentPanel(force) {
       flash("Add a task first — type it above and press Enter or Add");
       return;
     }
+    const mins = workFor.get(fresh.id) || 0;
+    if (mins) {   // only this long, then it is stopped
+      const d = await post("/api/deadline", {session: fresh.id, minutes: mins});
+      if (!d.ok) { flash(d.data.error || "could not set the time limit"); return; }
+    }
     const r = await post("/api/say", {session: fresh.id, text: "Work on your tasks."});
     if (!r.ok) flash(r.data.error || "could not start");
     refreshSoon();
@@ -369,6 +476,50 @@ function renderWorldPanel(box, n) {
   if (m) m.onclick = () => MAP.select(dv.detail.mount);
 }
 
+// ---------- devices dock: what is around this PC, as icons rather than map areas ----------
+// Servers, phones, the network, printers, Bluetooth, USB and GitHub repos hold no files on this PC (servers: over
+// ssh), so they are chips here, grouped, with an online dot, instead of tiles sized like folders. A chip opens its
+// facts in the selection panel; a server that answers over ssh opens its files on the map, beside This PC.
+const DOCK_GROUPS = [["Servers", "@/servers"], ["Phones & tailnet", "@/devices/tailnet"], ["Network", "@/devices/network"],
+  ["Printers", "@/devices/printers"], ["Bluetooth", "@/devices/bluetooth"], ["USB", "@/devices/usb"], ["GitHub", "@/github"]];
+let DOCK = null;   // [{title, path, items: [entry]}], null until loaded
+async function loadDock() {
+  const got = await Promise.all(DOCK_GROUPS.map(async ([title, path]) => {
+    try {
+      const r = await fetch("/api/fs?path=" + encodeURIComponent(path));
+      if (!r.ok) return null;
+      const d = await r.json();
+      return {title, path, items: (d.entries || []).filter(e => e.device)};
+    } catch (e) { return null; }
+  }));
+  DOCK = got.filter(g => g && g.items.length);
+  renderDock();
+}
+function renderDock() {
+  const box = $("#dock");
+  if (box.hidden) return;
+  if (!DOCK) { box.innerHTML = `<p class="hint">looking around…</p>`; return; }
+  if (!DOCK.length) { box.innerHTML = `<p class="hint">nothing found around this PC</p>`; return; }
+  box.innerHTML = DOCK.map((grp, gi) => `<div class="grp"><div class="gh">${esc(grp.title)} <small>${grp.items.filter(e => e.device.online).length}/${grp.items.length}</small></div>
+    <div class="chips">${grp.items.map((e, i) => `<button class="chip${e.device.online ? " on" : ""}${SEL && SEL.path === grp.path + "/" + e.name ? " sel" : ""}" data-g="${gi}" data-i="${i}"
+      title="${esc(e.name + (e.device.address ? " · " + e.device.address : "") + (e.device.online ? "" : " · offline"))}">${iconSvg((DEVICE_KIND[e.device.kind] || ["lan"])[0])}<span>${esc(e.name)}</span>${e.dir ? `<em title="has files: opens on the map">▸</em>` : ""}</button>`).join("")}</div></div>`).join("");
+  box.querySelectorAll(".chip").forEach(b => b.onclick = () => {
+    const grp = DOCK[+b.dataset.g], e = grp.items[+b.dataset.i], path = grp.path + "/" + e.name;
+    SEL = (MAP && MAP.nodeOf(path)) || {path, name: e.name, dir: !!e.dir, info: e, children: null};
+    if (e.dir && MAP) MAP.select(path);   // a server with files: its files on the map
+    renderSelPanel();
+    renderDock();
+  });
+}
+function setupDock() {
+  const box = $("#dock"), btn = $("#dock-toggle");
+  const show = on => { box.hidden = !on; btn.classList.toggle("on", on); localStorage.setItem("glance-dock", on ? "1" : "0"); if (on) renderDock(); };
+  btn.onclick = () => show(box.hidden);
+  show(localStorage.getItem("glance-dock") === "1" || (localStorage.getItem("glance-dock") === null && !matchMedia("(max-width: 700px)").matches));
+  loadDock();
+  setInterval(loadDock, 30000);   // devices come and go (phones, Bluetooth, USB)
+}
+
 // where a GitHub repo is cloned and referenced: listed in its panel and drawn as lines on the map
 const PLACES = new Map();   // repo -> {t, d}: the panel is redrawn every 2 s, the answer is reused for 30 s
 async function showRepoPlaces(box, n) {
@@ -395,16 +546,54 @@ async function showRepoPlaces(box, n) {
   if (d.indexing && !places.length) setTimeout(() => { if (SEL === n) { PLACES.delete(n.name); renderSelPanel(); } }, 5000);
 }
 
+// code references (glance/refs.py): a file's imports (it uses) and importers (used by) as arrows on the map and
+// names in the panel; a folder's references between its files as faint arrows
+const CODE_EXT = /\.(nix|lua|py|m?js|cjs|jsx|tsx?|c|h|cc|cpp|hpp|sh|bash|html?)$/i;
+const REFS = new Map();   // path -> {t, d}: the panel is redrawn every 2 s, the answer is reused for 10 s
+async function showRefs(box, n) {
+  if (!n.dir && !CODE_EXT.test(n.name)) { MAP.setRefs([]); return; }
+  let hit = REFS.get(n.path), d;
+  if (hit && Date.now() - hit.t < 10000) d = hit.d;
+  else {
+    try { const r = await fetch("/api/refs?path=" + encodeURIComponent(n.path)); d = r.ok ? await r.json() : null; } catch (e) { d = null; }
+    REFS.set(n.path, {t: Date.now(), d});
+    if (REFS.size > 50) REFS.delete(REFS.keys().next().value);
+  }
+  if (SEL !== n || !box.isConnected || !d) return;
+  const edges = d.edges || [], base = p => p.split("/").pop();
+  let html = "";
+  if (n.dir) {
+    const pre = n.path + "/", here = edges.filter(e => e[0].startsWith(pre) && e[1].startsWith(pre));
+    MAP.setRefs(here.slice(0, 600).map(e => ({from: e[0], to: e[1], dir: "all"})));
+    html = here.length ? `<small>${here.length} reference${here.length > 1 ? "s" : ""} between the code files here (arrows: who uses whom)</small>`
+      : d.note ? `<small>${esc(d.note)} to see which file uses which</small>` : "";
+  } else {
+    const out = edges.filter(e => e[0] === n.path), inn = edges.filter(e => e[1] === n.path);
+    MAP.setRefs(out.map(e => ({from: e[0], to: e[1], dir: "out"})).concat(inn.map(e => ({from: e[0], to: e[1], dir: "in"}))));
+    const list = (es, i) => es.map(e => `<a href="#" data-ref="${esc(e[i])}" title="${esc(e[i])}">${esc(base(e[i]))}</a>`).join(", ");
+    html = (out.length ? `<div><span class="ru">uses</span> ${list(out, 1)}</div>` : "") + (inn.length ? `<div><span class="rb">used by</span> ${list(inn, 0)}</div>` : "")
+      || `<small>no references to or from other files in ${esc(base(d.root))}</small>`;
+  }
+  let holder = box.querySelector(".refs");
+  if (!holder) { holder = document.createElement("div"); holder.className = "refs"; box.querySelector(".meta").after(holder); }
+  holder.innerHTML = html;
+  holder.querySelectorAll("[data-ref]").forEach(a => a.onclick = e => { e.preventDefault(); MAP.select(a.dataset.ref); });
+}
+
 let accessPending = null;
 let accessError = null;
 
 function renderSelPanel(msg) {
   if (MAP && !(SEL && SEL.info && SEL.info.device && SEL.info.device.kind === "repo")) MAP.setLinks([]);
   const box = $("#selpanel");
+  if (!SEL || SEL.path[0] === "@") { if (MAP) MAP.setRefs([]); }
   if (!SEL) { box.hidden = true; return; }
   box.hidden = false;
   if (SEL.path[0] === "@") return renderWorldPanel(box, SEL);
   const n = SEL, s = current(), info = n.info || {};
+  // a half-typed trigger survives the panel's redraws
+  const oldT = box.querySelector(".tadd input");
+  const tDraft = oldT && box.dataset.path === n.path ? oldT.value : "", tFocus = oldT && document.activeElement === oldT;
   const what = n.dir ? [info.used != null ? (info.measuring ? "≈ " : "") + fmtSize(info.used) + (info.measuring ? " (measuring)" : " on disk") : "",
       info.n != null ? info.n + (info.n >= 1000 ? "+" : "") + " entries" : ""].filter(Boolean).join(" · ") || "folder"
     : info.link ? "link" : fmtSize(info.size || 0) + (info.used != null && Math.abs(info.used - (info.size || 0)) > 8192 ? " (" + fmtSize(info.used) + " on disk)" : "");
@@ -423,6 +612,22 @@ function renderSelPanel(msg) {
     const note = busy ? `<small class="waitmsg">checking the folder…</small>` : wait ? `<small class="waitmsg">still checking ${esc(name)}…</small>` : from;
     accessHtml = `<div class="acc" style="--c:${colourOf(s)}"><span class="who"><span class="sw"></span>${esc(s.title || s.id)}</span>
       <div class="seg">${btn("none", "No access")}${btn("ro", "Read")}${btn("rw", "Read + write")}</div>${note}</div>`;
+    // file triggers: when this changes, the agent gets to work
+    const mine = (s.triggers || []).filter(t => t.path === n.path);
+    accessHtml += `<div class="acc trig" style="--c:${colourOf(s)}"><span class="who">${iconSvg("trigger", "k-run")} when this ${n.dir ? "folder" : "file"} changes</span>
+      ${mine.map(t => `<div class="trow${t.on ? "" : " off"}" data-tid="${esc(t.id)}"><span>${esc(t.text)}</span>
+        <button class="mini" data-ton>${t.on ? "on" : "off"}</button><button class="mini" data-tdel title="remove">✕</button></div>`).join("")}
+      <form class="tadd"><input placeholder="${esc(s.title || "the agent")} should… (e.g. update the docs)" autocomplete="off"><button>Add trigger</button></form></div>`;
+    if (!n.dir && info.exec) {   // a program: may this agent run it?
+      const rules = s.command_rules || {}, def = rules.default || "allow", own = (rules.programs || {})[n.name];
+      const eff = own || def;
+      const rb = (m, label) => `<button data-run="${m}" class="${eff === m ? "on" : ""}">${label}</button>`;
+      const db = (m, label) => `<button data-rundef="${m}" class="${def === m ? "on" : ""}">${label}</button>`;
+      accessHtml += `<div class="acc run" style="--c:${colourOf(s)}"><span class="who">${iconSvg("run", "k-run")} run <code>${esc(n.name)}</code></span>
+        <div class="seg">${rb("allow", "Allowed")}${rb("ask", "Ask first")}${rb("deny", "Never")}</div>
+        ${own ? `<small>set for ${esc(n.name)} · <a href="#" data-runreset>use the default</a></small>` : `<small>the default for programs not set</small>`}
+        <div class="seg small"><span>other programs:</span>${db("allow", "run")}${db("ask", "ask first")}${db("deny", "never")}</div></div>`;
+    }
   }
   const err = msg || (s && accessError && accessError.session === s.id && accessError.path === n.path ? accessError.error : "");
   box.innerHTML = `<div class="hd">${iconSvg(n.dir ? "folder" : "write", n.dir ? "k-download" : "k-explore")}<code title="${esc(n.path)}">${esc(n.path)}</code><button class="x" title="close">✕</button></div>
@@ -438,6 +643,24 @@ function renderSelPanel(msg) {
   const act = box.querySelector("[data-act]");
   if (act) act.onclick = () => openFile(n.path);
   box.querySelectorAll("[data-m]").forEach(b => b.onclick = () => setAccess(n.path, b.dataset.m));
+  if (info.protected || info.more) MAP.setRefs([]); else showRefs(box, n);
+  box.dataset.path = n.path;
+  const tadd = box.querySelector(".tadd");
+  if (tadd && tDraft) { tadd.querySelector("input").value = tDraft; if (tFocus) tadd.querySelector("input").focus(); }
+  if (tadd) tadd.onsubmit = e => {
+    e.preventDefault();
+    const text = tadd.querySelector("input").value.trim();
+    if (text) setTriggers(ts => ts.concat([{path: n.path, text, on: true}]));
+  };
+  box.querySelectorAll(".trow").forEach(row => {
+    const id = row.dataset.tid;
+    row.querySelector("[data-ton]").onclick = () => setTriggers(ts => ts.map(t => t.id === id ? Object.assign({}, t, {on: !t.on}) : t));
+    row.querySelector("[data-tdel]").onclick = () => setTriggers(ts => ts.filter(t => t.id !== id));
+  });
+  box.querySelectorAll("[data-run]").forEach(b => b.onclick = () => setRun({program: n.name, mode: b.dataset.run}));
+  box.querySelectorAll("[data-rundef]").forEach(b => b.onclick = () => setRun({default: b.dataset.rundef}));
+  const rr = box.querySelector("[data-runreset]");
+  if (rr) rr.onclick = e => { e.preventDefault(); setRun({program: n.name, mode: "inherit"}); };
   // files: new file / new folder in this folder, move to trash (restorable from the file manager's Trash)
   const form = box.querySelector(".newname");
   box.querySelectorAll("[data-new]").forEach(b => b.onclick = () => {
@@ -470,6 +693,33 @@ function flash(text) {
   const f = $("#flash");
   f.textContent = text; f.hidden = false;
   clearTimeout(flash.t); flash.t = setTimeout(() => { f.hidden = true; }, 6000);
+}
+
+// the selected agent's file triggers, changed as a whole (the server checks each: a path it may read, a text)
+async function setTriggers(change) {
+  const s = current();
+  if (!s) return;
+  const list = change((s.triggers || []).map(t => ({id: t.id, path: t.path, text: t.text, on: t.on})));
+  const r = await post("/api/triggers", {session: s.id, triggers: list});
+  if (!r.ok) { renderSelPanel(r.data.error || "could not change the triggers"); return; }
+  s.triggers = r.data.triggers;
+  const typed = document.querySelector("#selpanel .tadd input");
+  if (typed) typed.value = "";   // (added: not kept as a draft)
+  renderSelPanel();
+  MAP.redraw();
+  refreshSoon();
+}
+
+// which programs the selected agent may run (applies to its next command)
+async function setRun(change) {
+  const s = current();
+  if (!s) return;
+  const r = await post("/api/commands", Object.assign({session: s.id}, change));
+  if (!r.ok) { renderSelPanel(r.data.error || "could not change it"); return; }
+  s.command_rules = r.data.commands;
+  renderSelPanel();
+  MAP.redraw();
+  refreshSoon();
 }
 
 async function setAccess(path, mode) {
@@ -726,7 +976,7 @@ async function setupControls() {
     e.preventDefault();
     const inp = $("#say"), text = inp.value.trim();
     if (!text) return;
-    const r = await post("/api/say", {session: sessionId, text});
+    const r = await post("/api/say", {session: sessionId, text, free: !$("#astask").checked});
     if (r.ok) inp.value = "";
     else { inp.value = ""; inp.placeholder = r.data.error || "failed"; }
   };
@@ -808,8 +1058,8 @@ async function boot() {
     interesting: () => [info.home].concat(...OV.filter(s => s.active || s.id === sessionId).map(s => [s.root].concat(s.grants.map(g => g.path)))).filter(Boolean),
   });
   window.glanceMap = MAP;   // for the end-to-end tests
-  $("#map-world").onclick = () => MAP.fit();
-  $("#map-fit").onclick = () => MAP.fitPC();
+  $("#map-fit").onclick = () => MAP.fit();
+  setupDock();
   $("#map-agent").onclick = () => { const s = current(); if (s && s.root) MAP.zoomTo(s.root); };
   $("#map-in").onclick = () => MAP.zoomBy(1.6);
   $("#map-out").onclick = () => MAP.zoomBy(1 / 1.6);

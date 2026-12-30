@@ -144,6 +144,82 @@ class Server(unittest.TestCase):
         self.assertTrue(item["touched"][-1]["new"])
         self.assertEqual(self.req("POST", "/api/grants", {"session": s.id, "grants": []})[0], 409)   # not running here
 
+    def test_overview_uses_recorded_paths(self):
+        """An agent started from the map has no root: its footsteps come from the absolute path recorded at the time,
+        not from its relative target resolved against / (that put its dot and footsteps nowhere)."""
+        work = pathlib.Path(self.tmp.name, "work")
+        work.mkdir(exist_ok=True)
+        s = self.events.create({"title": "t", "root": None, "grants": []})
+        s.emit("start")
+        s.emit("explore", "start", id="r1", target="src/a.py", path=str(work / "src" / "a.py"))
+        s.emit("explore", "end", id="r1", exit=0)
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual(item["touched"][-1]["path"], str(work / "src" / "a.py"))
+
+    def test_overview_lists_running_subagents(self):
+        """A subagent shows where it works and what it does, so the map can hang it on its parent."""
+        work = pathlib.Path(self.tmp.name, "subs")
+        s = self.events.create({"title": "t", "root": str(work)})
+        s.emit("start")
+        s.emit("delegate", "start", id="d1", target="write the parser", data={"agent": "worker-d1", "role": "worker"})
+        s.emit("write", "start", id="w1", agent="worker-d1", icon="write", target="p.py", path=str(work / "p.py"))
+        s.emit("review", "start", id="d2", target="check it", data={"agent": "review-d2", "role": "review"})
+        s.emit("review", "end", id="d2", exit=0)
+        s.emit("delegate", "start", id="d3", target="old one", data={"agent": "worker-d3", "role": "worker"})
+        s.emit("delegate", "end", id="d3", exit=0)
+        s.events[-1]["ts"] -= 60   # reported back a minute ago: gone from the map
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        subs = {x["id"]: x for x in item["subagents"]}
+        self.assertEqual(set(subs), {"worker-d1", "review-d2"})
+        self.assertEqual((subs["worker-d1"]["path"], subs["worker-d1"]["icon"], subs["worker-d1"]["active"]), (str(work / "p.py"), "write", True))
+        self.assertEqual((subs["review-d2"]["role"], subs["review-d2"]["active"]), ("review", False))
+
+    def test_overview_shows_commands_and_their_programs(self):
+        """A running command (and one that just ended) with the programs it runs and where they are, for the map."""
+        import shutil
+        s = self.session()
+        s.meta["commands"] = {"default": "ask", "programs": {"ls": "allow"}}
+        s.emit("run", "start", id="c1", target="ls -la && python3 x.py")
+        s.emit("explore", "start", id="r1", target="a.py", path="/x/a.py")   # a file read is not a command
+        s.emit("run", "start", id="c0", target="git status")
+        s.emit("run", "end", id="c0", exit=0)
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        cmds = {c["cmd"]: c for c in item["commands"]}
+        self.assertEqual(set(cmds), {"ls -la && python3 x.py", "git status"})
+        self.assertEqual([p["name"] for p in cmds["ls -la && python3 x.py"]["programs"]], ["ls", "python3"])
+        self.assertEqual(cmds["ls -la && python3 x.py"]["programs"][0]["path"], shutil.which("ls"))
+        self.assertEqual((cmds["git status"]["exit"], cmds["ls -la && python3 x.py"]["end"]), (0, None))
+        self.assertEqual(item["command_rules"], {"default": "ask", "programs": {"ls": "allow"}})
+
+    def test_overview_shows_what_the_agent_sees(self):
+        s = self.session()
+        s.emit("explore", "start", id="l1", target="shots/a.png", path="/x/shots/a.png")
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual((item["seeing"]["kind"], item["seeing"]["url"]), ("image", "/api/raw?path=/x/shots/a.png"))
+        (s.dir / "seen").mkdir()
+        (s.dir / "seen" / "ab12-3.png").write_bytes(b"\x89PNG fake")
+        s.emit("explore", "start", id="l2", target="screen: this")
+        s.emit("explore", "end", id="l2", exit=0, data={"seen": "ab12-3.png"})
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual(item["seeing"]["kind"], "screen")
+        code, body = self.req("GET", item["seeing"]["url"])
+        self.assertEqual((code, body), (200, b"\x89PNG fake"))
+        for bad in ("../meta.json", "ab12-3.png/..", "x.png"):
+            self.assertEqual(self.req("GET", "/api/seen?session=%s&name=%s" % (s.id, bad))[0], 404)
+
+    def test_groups_and_asleep(self):
+        s = self.session()
+        self.assertEqual(json.loads(self.req("POST", "/api/group", {"session": s.id, "group": "  ops   team "})[1]), {"group": "ops team"})
+        s.emit("done", exit=0)
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual((item["group"], item["asleep"], item["sleep_until"]), ("ops team", True, None))
+        s.emit("start")
+        s.emit("wait-model", "start", id="p1", icon="wait-host", data={"until": 1e10}, detail="usage limit")   # resting
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual((item["asleep"], item["sleep_until"]), (True, 1e10))
+        self.assertEqual(json.loads(self.req("POST", "/api/group", {"session": s.id, "group": ""})[1]), {"group": ""})
+        self.assertEqual(self.req("POST", "/api/group", {"session": s.id, "group": 3})[0], 400)
+
     def test_overview_file_ops(self):
         """Moves, copies and creations by commands (and created files) are listed for the map to animate."""
         root = pathlib.Path(self.tmp.name, "ops")

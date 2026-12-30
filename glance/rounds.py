@@ -16,6 +16,12 @@ ANSWER_QUIET = 20            # after an answer, wait this long for more before g
 RETRY_WAITS = (10, 30, 90)   # after an engine error, then the user is asked
 LIMIT_WAITS = (900, 1800, 3600)   # a usage limit without a known end
 IDLE_ROUNDS, STALE_ROUNDS = 3, 12   # rounds without any progress / without a task moving, then the user is asked
+# working alone it never gives up while tasks are open: stuck again and again, it rests longer between tries
+STUCK_WAITS = (0, 60, 300, 900)
+ERROR_WAIT_ALONE = 300
+STUCK_NUDGE = ("[glance] No progress for several rounds. Do not stop while tasks are open: pick the open task you can move "
+               "forward now (another one if this one is blocked) and take a concrete step (write, run, test). If a task "
+               "really cannot be done, mark it done and say in your summary what is missing.\n")
 MAX_RESUMES = 3              # restarts of glance in a row without a finished round
 REST_AFTER = 120             # a wait longer than this frees the engine's process
 OPEN = ("todo", "doing", "redo")
@@ -217,8 +223,12 @@ class Rounds:
             with self.lock:
                 self.busy = self.waiting_user = False
                 self.session.meta.pop("running", None)
-                if self.stopping:
+                self.session.meta.pop("deadline", None)   # a time limit is for one stint of work
+                if self.stopping and getattr(self, "times_up", False):
+                    final, ok = "time is up: stopped after the time it was given", True
+                elif self.stopping:
                     final, ok = "stopped by the user", False
+                self.times_up = False
                 try:
                     self.session.save_meta()
                 except OSError:
@@ -242,7 +252,7 @@ class Rounds:
         return json.dumps([tasks, meta.get("grants")]), len(set(done)), meta.get("request_n", 0)
 
     def _rounds(self, text, waiting, until):
-        idle = stale = fails = limits = only_asked = 0
+        idle = stale = fails = limits = only_asked = stuck = 0
         final = ""
         if until and not self._pause(until, "usage limit"):
             return final, False
@@ -272,6 +282,12 @@ class Rounds:
                         return final, False
                     text = self.take_answers() + "[glance] The last step failed, please try again.\n" + self.go_on()
                     continue
+                if self.alone() and self.open_tasks():   # nobody to ask: keep trying, slowly
+                    self.session.emit("error", detail="It keeps failing: %s" % clip(final, 600))
+                    if not self._pause(time.time() + ERROR_WAIT_ALONE, "still failing, trying again"):
+                        return final, False
+                    text = self.take_answers() + "[glance] The last step failed, please try again.\n" + self.go_on()
+                    continue
                 choice = self._ask_harness("It keeps failing: %s" % clip(final, 600), [RETRY, STOP])
                 if not self.open_tasks():
                     return final, True
@@ -289,6 +305,7 @@ class Rounds:
             stale = 0 if after[0] != before[0] else stale + 1
             idle = 0 if worked or asked else idle + 1
             only_asked = only_asked + 1 if asked and not worked else 0
+            stuck = 0 if worked else stuck
             if self.has_answers():
                 idle = 0
                 text = self.take_answers() + self.go_on()
@@ -305,6 +322,15 @@ class Rounds:
                 # a plain message (often just a question) answered twice without anything left to do
                 self._finish_tasks()
                 return final, True
+            elif (idle >= IDLE_ROUNDS or stale >= STALE_ROUNDS) and self.alone():
+                # nobody to ask: a firmer push, resting longer each time it stays stuck (never ends with tasks open)
+                self.session.emit("error", detail="No progress for %d rounds: pushing it on" % (idle or stale))
+                wait = STUCK_WAITS[min(stuck, len(STUCK_WAITS) - 1)]
+                stuck += 1
+                if wait and not self._pause(time.time() + wait, "stuck, trying again"):
+                    return final, False
+                idle = stale = 0
+                text = self.take_answers() + STUCK_NUDGE + self.go_on()
             elif idle >= IDLE_ROUNDS or stale >= STALE_ROUNDS:
                 choice = self._ask_harness("%s\n\nNo progress for %d rounds. What now?" % (clip(final, 600), idle or stale), [KEEP, FINISHED, STOP])
                 if choice == FINISHED:

@@ -146,6 +146,23 @@ class AgentLoop(unittest.TestCase):
         self.assertTrue(any(e["kind"] == "error" and "tests failed" in e["detail"] for e in s.events))
         self.assertIn("unknown tool", [m for m in prov.seen[-1][0] if m["role"] == "tool"][-1]["content"])
 
+    def test_small_model_slips_are_rescued_and_said(self):
+        """A tool call written as text, with a near-miss tool name and argument name, still runs; the model is told
+        what was taken as what; the rescue is counted; a call repeated with the same result gets a loop warning."""
+        (self.root / "notes.txt").write_text("hello\n")
+        text_call = Reply('```json\n{"name": "read_file", "arguments": {"file_path": "notes.txt"}}\n```')
+        same = lambda: call("read", path="notes.txt")
+        s, prov = self.run_script([text_call, same(), same(), Reply("read it")], {})
+        reads = [e for e in s.events if e["kind"] == "explore" and e.get("phase") == "start"]
+        self.assertEqual([e["target"] for e in reads], ["notes.txt"] * 3)
+        tool_msgs = [m for m in prov.seen[-1][0] if m["role"] == "tool"]
+        self.assertIn("read_file was taken as read", tool_msgs[0]["content"])
+        self.assertIn("hello", tool_msgs[0]["content"])
+        self.assertIn("exact call 3 times", tool_msgs[2]["content"])
+        self.assertTrue(any(e["kind"] == "loop" for e in s.events))
+        self.assertTrue(any((e.get("data") or {}).get("rescued") == 1 for e in s.events if e["kind"] == "wait-model"))
+        self.assertFalse(any(e["kind"] == "say" and "read_file" in (e.get("detail") or "") for e in s.events))
+
     def test_stop_during_model_call_never_opens_a_gate(self):
         """Stop while the model is thinking; its reply asks for a one-way command: nothing may run or hang."""
         (self.root / "build").mkdir()

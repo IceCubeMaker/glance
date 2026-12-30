@@ -72,6 +72,8 @@ browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope
 
 12. World map (real machine data, starts no agent): `python3 tests/e2e_world.py http://127.0.0.1:PORT OUT` — areas match
     /api/fs?path=@/servers|@/devices|@/github, router panel, World / Whole PC buttons; screenshots world*.png.
+    Since 2026-12-30: This PC fills the map (no world box); devices are chips in the devices dock (#dock-toggle,
+    #dock .chip), servers and repos open beside This PC; the test checks the dock chips against the listings.
     Unit: tests/test_world.py (parsers on canned output, world paths never grantable).
     Servers: the same test opens a reachable server's /home over ssh and checks /root/.ssh is refused (INFO when no
     server answers); unit tests/test_remote.py runs the real remote program locally and through a fake ssh.

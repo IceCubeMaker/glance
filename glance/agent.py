@@ -10,7 +10,7 @@ import pathlib
 import threading
 import time
 
-from glance import events, providers, rounds, schedule, server, tools
+from glance import events, providers, repair, rounds, schedule, server, tools
 
 SYSTEM = """You are a coding agent.
 The user decides which files and folders you may use and can change that at any time. Each message tells you
@@ -126,6 +126,7 @@ class Agent:
             self.messages[-1]["content"] += r.brief_text()
             self.brief_seen = r.brief_version
         retries = 0
+        loops = repair.Loops()
         for _ in range(MAX_STEPS[self.kind]):
             hidden = MAIN_ONLY if self.kind != "main" else NEEDS_USER if r.alone() else ()
             specs = [s for s in tools.SPECS if s["name"] not in hidden]
@@ -165,14 +166,33 @@ class Agent:
                 r.session.emit("error", agent=self.id, detail=str(e))
                 return str(e), ("wait", time.time() + (e.retry_after or 3600)) if daily else "error"
             retries = 0
-            r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=0, data={"usage": reply.usage} if reply.usage else None)
+            # small models: tool calls written as text are rescued; names, argument names, JSON and types repaired
+            # (each repair is told to the model with the result and counted here, never passed off as a clean call)
+            names = {s["name"] for s in specs}
+            rescued = 0
+            if not reply.tool_calls and reply.text:
+                found = repair.rescue_calls(reply.text, names)
+                if found:
+                    reply.tool_calls = [dict(c, id="call_" + os.urandom(4).hex()) for c in found]
+                    reply.raw, rescued = None, len(found)   # (the native reply has no such calls: rebuilt from these)
+            notes = {}
+            fixed = []
+            for call in reply.tool_calls or []:
+                call, said = repair.normalise(call, specs)
+                fixed.append(call)
+                if said:
+                    notes[call["id"]] = said
+            reply.tool_calls = fixed
+            info = dict({"usage": reply.usage} if reply.usage else {}, **({"rescued": rescued} if rescued else {}),
+                        **({"repaired": len(notes)} if notes else {}))
+            r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=0, data=info or None)
             msg = {"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls}
             if reply.raw is not None:
                 msg["raw"] = reply.raw
             if getattr(reply, "raw_text", None):
                 msg["raw_text"] = reply.raw_text
             self.messages.append(msg)
-            if reply.text:
+            if reply.text and not rescued:   # (a rescued call is shown as the action it is, not as a message)
                 r.session.emit("say", agent=self.id, detail=reply.text)
             if not reply.tool_calls:
                 return reply.text or "", "ok"
@@ -185,6 +205,13 @@ class Agent:
                         text, err = tools.run(ctx, call["name"], call["args"])
                     except Exception as e:
                         text, err = "harness error: %s: %s" % (type(e).__name__, e), True
+                    text = repair.fit(text, getattr(r.provider, "context", 64000))
+                    if loops.see(call["name"], call["args"], text):   # (the bare result: notes differ between calls)
+                        if loops.count == repair.Loops.AT:
+                            r.session.emit("loop", agent=self.id, detail="the same %s call %d times in a row" % (call["name"], loops.count))
+                        text += repair.Loops.note(loops.count)
+                    if notes.get(call["id"]):
+                        text = "[glance] %s.\n%s" % ("; ".join(notes[call["id"]]), text)
                 res = {"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": text}
                 if err:
                     res["is_error"] = True
@@ -242,12 +269,15 @@ class Runner(rounds.Rounds):
         return workdir_of(self.session.meta)
 
     # --- turns ---
-    def say(self, text):
+    def say(self, text, free=False):
         """The user's message starts a turn; without an open task it becomes one, so the agent stays on it until
-        it is finished. Returns True, or the reason it cannot start (still busy)."""
+        it is finished. free=True: just run it, no task (the agent does what it was told and stops when it answers;
+        open tasks, if there are any, still keep it going). Returns True, or the reason it cannot start (still busy)."""
         if self.busy:
             return "the agent is still working"
-        if not self.open_tasks():
+        if free and not self.open_tasks():
+            text += "\n\n[glance] This is a one-off request, not a task: do it, then answer with a short summary."
+        if not free and not self.open_tasks():
             self.session.meta["tasks"] = (self.session.meta.get("tasks") or []) + [{"text": text.strip()[:2000], "state": "todo", "auto": True}]
             self.brief_version += 1
             self._tasks_changed("user")
@@ -316,6 +346,11 @@ class Runner(rounds.Rounds):
                         for i, t in enumerate(tasks)))
         if self.alone():
             out += "\n\n[glance] " + rounds.ALONE
+        if meta.get("deadline"):
+            left = max(0, int((meta["deadline"] - time.time()) / 60))
+            out += ("\n\n[glance] You have until %s (about %d minutes) for this work, then you are stopped. Work so that "
+                    "everything is in a working state at any time, and mark tasks done as soon as they are."
+                    % (time.strftime("%H:%M", time.localtime(meta["deadline"])), left))
         return out
 
     def set_brief(self, identity=None, tasks=None, title=None, no_questions=None):
@@ -336,6 +371,8 @@ class Runner(rounds.Rounds):
                         item["auto"] = True
                     if isinstance(t.get("schedule"), str):
                         item["schedule"] = t["schedule"][:40]
+                    if isinstance(t.get("trigger"), str):
+                        item["trigger"] = t["trigger"][:40]
                     clean.append(item)
             meta["tasks"] = clean
         if title is not None and str(title).strip():
@@ -657,6 +694,61 @@ def _checked_grants(grants):
     return tools.normalize_grants(clean)
 
 
+def set_deadline(sid, minutes, add=False):
+    """Let the agent work only so long: it is stopped `minutes` from now (add=True: that much more than its current
+    limit). 0 = no limit. The limit belongs to one stint of work: it is gone once the agent stops."""
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("this agent was deleted")
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 <= minutes <= 24 * 60:
+        raise ValueError("minutes must be a number from 0 to 1440")
+    with r.lock:
+        meta = r.session.meta
+        if not minutes:
+            meta.pop("deadline", None)
+        else:
+            base = meta.get("deadline") if add and meta.get("deadline") else time.time()
+            meta["deadline"] = round(base + minutes * 60)
+        r.brief_version += 1   # (told to the agent before its next step)
+        r.session.save_meta()
+        return meta.get("deadline")
+
+
+def watch_deadlines():
+    """Stop agents whose time is up (checked every second)."""
+    def loop():
+        while True:
+            now = time.time()
+            for r in list(runners.values()):
+                d = r.session.meta.get("deadline")
+                if d and now >= d:
+                    with r.lock:
+                        r.session.meta.pop("deadline", None)
+                        busy = r.busy
+                        r.times_up = busy
+                    r.session.save_meta()
+                    if busy:
+                        r.stop()
+            time.sleep(1)
+    threading.Thread(target=loop, daemon=True, name="glance-deadlines").start()
+
+
+def set_group(sid, group):
+    """Which group the agent is listed under in the agents bar ("" = none)."""
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        raise ValueError("this agent was deleted")
+    if not isinstance(group, str):
+        raise ValueError("group must be text")
+    group = " ".join(group.split())[:40]
+    if group:
+        s.meta["group"] = group
+    else:
+        s.meta.pop("group", None)
+    s.save_meta()
+    return group
+
+
 def set_brief(sid, identity=None, tasks=None, title=None, no_questions=None):
     r = runner_for(sid)
     if r is None:
@@ -679,6 +771,33 @@ def set_schedules(sid, items):
     return r.session.meta["schedules"]
 
 
+def set_commands(sid, program=None, mode=None, default=None):
+    """Which programs the agent may run (set on the map like file access): one program's mode ("allow" / "ask" /
+    "deny"; "inherit" = back to the default), and/or the default for programs not set. Applies to its next command."""
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("this agent was deleted")
+    if default is not None and default not in tools.COMMAND_MODES:
+        raise ValueError("default must be one of allow, ask, deny")
+    if program is not None:
+        if not isinstance(program, str) or not program.strip() or "/" in program or len(program) > 100:
+            raise ValueError("program must be a program name, like git")
+        if mode not in tools.COMMAND_MODES + ("inherit",):
+            raise ValueError("mode must be one of allow, ask, deny, inherit")
+    with r.lock:
+        rules = r.session.meta.setdefault("commands", {"default": "allow", "programs": {}})
+        rules.setdefault("programs", {})
+        if default is not None:
+            rules["default"] = default
+        if program is not None:
+            if mode == "inherit":
+                rules["programs"].pop(program.strip(), None)
+            else:
+                rules["programs"][program.strip()] = mode
+        r.session.save_meta()
+        return {"default": rules.get("default", "allow"), "programs": dict(rules["programs"])}
+
+
 def run_schedule(sid, sch):
     """Start a scheduled run: its task is open again and the agent gets to work. False while it is busy."""
     r = runner_for(sid)
@@ -691,6 +810,35 @@ def run_schedule(sid, sch):
     r.brief_version += 1
     r._tasks_changed("schedule")
     return r.begin("[glance] Scheduled run, %s. Task %d:\n%s" % (time.strftime("%Y-%m-%d %H:%M"), len(tasks) + 1, sch["text"])) is True
+
+
+def set_triggers(sid, items):
+    """The agent's file triggers (triggers.py), replaced as a whole."""
+    from glance import triggers
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("this agent was deleted")
+    with r.lock:
+        r.session.meta["triggers"] = triggers.clean(items, r.session.meta.get("triggers") or [], r.session.meta.get("grants") or [])
+        r.session.save_meta()
+    return r.session.meta["triggers"]
+
+
+def run_trigger(sid, trig, due):
+    """A watched file changed: the trigger's text becomes a task and the agent gets to work. False while it is busy
+    (the change waits until it is free)."""
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("its provider is unknown")
+    if r.busy:
+        return False
+    tasks = [t for t in r.session.meta.get("tasks") or [] if t.get("trigger") != trig["id"]]
+    r.session.meta["tasks"] = tasks + [{"text": trig["text"], "state": "todo", "trigger": trig["id"]}]
+    r.brief_version += 1
+    r._tasks_changed("trigger")
+    changed = "\n".join("- " + p for p in due.get("changed") or []) or "- " + trig["path"]
+    return r.begin("[glance] Triggered: %s changed%s. Changed:\n%s\nTask %d:\n%s" % (
+        trig["path"], " (by another agent)" if due.get("by") else "", changed, len(tasks) + 1, trig["text"])) is True
 
 
 def review(sid, number, accept, feedback=""):

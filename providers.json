@@ -94,6 +94,7 @@
     "slots": 1,
     "tools": false,
     "timeout": 600,
-    "context": 8000
+    "context": 8000,
+    "extra": {"temperature": 0.2}
   }
 }

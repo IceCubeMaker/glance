@@ -28,6 +28,37 @@ class Tools(unittest.TestCase):
         text, err = tools.run(self.ctx, "write", {"path": "/tmp/glance-evil.txt", "content": "x"})
         self.assertTrue(err)
 
+    def test_command_rules(self):
+        """Programs the user set on the map: never = refused without running, ask first = a request; the strictest wins."""
+        rules = {"commands": {"default": "allow", "programs": {"git": "deny", "make": "ask"}}}
+        self.assertEqual(tools.command_rule(rules, "make && git push"), ("deny", ["git"]))
+        self.assertEqual(tools.command_rule(rules, "make -j4"), ("ask", ["make"]))
+        self.assertEqual(tools.command_rule(rules, "ls"), ("allow", []))
+        self.assertEqual(tools.command_rule({}, "rm x"), ("allow", []))
+        self.assertEqual(tools.command_rule({"commands": {"default": "ask", "programs": {"ls": "allow"}}}, "ls; cat a"), ("ask", ["cat"]))
+        self.s.meta.update(rules)
+        text, err = tools.run(self.ctx, "bash", {"command": "touch made && git status"})
+        self.assertTrue(err)
+        self.assertIn("Not allowed", text)
+        self.assertFalse((self.root / "made").exists())
+        text, err = tools.run(self.ctx, "bash", {"command": "make"})   # nobody to ask here: denied, not run
+        self.assertTrue(err)
+        self.assertIn("asked before make", text)
+
+    def test_events_record_absolute_paths(self):
+        """The map places footsteps by the absolute path recorded when it happened (the workdir can change later)."""
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.py").write_text("x\n")
+        tools.run(self.ctx, "read", {"path": "src/a.py"})
+        tools.run(self.ctx, "write", {"path": "src/b.py", "content": "y\n"})
+        tools.run(self.ctx, "glob", {"pattern": "src/**/*.py"})
+        tools.run(self.ctx, "grep", {"pattern": "x"})
+        starts = [e for e in self.s.events if e.get("phase") == "start"]
+        root = str(self.root.resolve())
+        self.assertEqual([e.get("path") for e in starts],
+                         [root + "/src/a.py", root + "/src/b.py", root + "/src", root])
+        self.assertEqual(starts[0]["target"], "src/a.py")   # the text shown stays short
+
     def test_read_outside_root_refused(self):
         outside = pathlib.Path(self.tmp.name, "secret.txt")
         outside.write_text("s3cret")

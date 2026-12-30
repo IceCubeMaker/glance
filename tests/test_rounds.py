@@ -47,8 +47,9 @@ class RoundsTest(unittest.TestCase):
         agent.runners.clear()
         server._overview_cache.clear()
         self.agent, self.events, self.rounds, self.server, self.providers = agent, events, rounds, server, providers
-        self.saved = {k: getattr(rounds, k) for k in ("ANSWER_QUIET", "RETRY_WAITS", "LIMIT_WAITS")}
+        self.saved = {k: getattr(rounds, k) for k in ("ANSWER_QUIET", "RETRY_WAITS", "LIMIT_WAITS", "STUCK_WAITS", "ERROR_WAIT_ALONE")}
         rounds.ANSWER_QUIET, rounds.RETRY_WAITS, rounds.LIMIT_WAITS = 0.2, (0.05, 0.05, 0.05), (0.3, 0.3, 0.3)
+        rounds.STUCK_WAITS, rounds.ERROR_WAIT_ALONE = (0, 0.05), 0.05
         self.real_get = providers.get
         self.model = None
         providers.get = lambda name, model=None: self.model
@@ -107,6 +108,19 @@ class RoundsTest(unittest.TestCase):
         s, _ = self.start([call("write", path="a.txt", content="x"), Reply("written"), DONE[1](), Reply("done")], prompt="write a.txt")
         self.assertEqual(self.finish(s)["exit"], 0)
         self.assertEqual([(t["text"], t["state"]) for t in s.meta["tasks"]], [("write a.txt", "review")])
+
+    def test_a_free_run_makes_no_task_and_stops_when_answered(self):
+        s, r = self.start([call("write", path="a.txt", content="x"), Reply("written a.txt")], prompt="x")
+        first = self.finish(s)   # (start() sends its prompt as a task; this agent then runs one without)
+        self.model.replies = [call("write", path="b.txt", content="y"), Reply("written b.txt")]
+        n = len(s.meta["tasks"])
+        self.assertTrue(r.say("write b.txt", free=True))
+        end = self.finish(s, 2)
+        self.assertEqual((end["exit"], end["detail"]), (0, "written b.txt"))
+        self.assertEqual(len(s.meta["tasks"]), n)
+        self.assertTrue((self.root / "b.txt").exists())
+        self.assertIn("one-off request, not a task", self.model.seen[-2][0])
+        self.assertFalse(any(e["kind"] == "continue" for e in s.events if e["seq"] > first["seq"]))   # not sent on
 
     def test_a_simple_question_does_not_end_in_a_question_back(self):
         s, _ = self.start([Reply("It is a parser."), Reply("Yes, that was all.")], prompt="what is this?")
@@ -300,6 +314,46 @@ class RoundsTest(unittest.TestCase):
         self.assertFalse(any(e["kind"] == "gate" for e in s.events))
         self.assertIn("already have this access", self.model.seen[2][0])
 
+    # ---------- time limit ----------
+    def test_it_stops_when_its_time_is_up(self):
+        slow = lambda m: (time.sleep(0.2), call("write", path="a.txt", content="x"))[1]
+        s, r = self.start([slow] * 50, ["one"])
+        self.assertIsNotNone(self.agent.set_deadline(s.id, 0.002))   # about 0.1 s from now
+        self.assertIn("then you are stopped", r.brief_text())
+        self.agent.watch_deadlines()
+        end = self.finish(s)
+        self.assertEqual((end["exit"], end["detail"]), (0, "time is up: stopped after the time it was given"))
+        self.assertNotIn("deadline", s.meta)
+        self.assertEqual(self.states(s), ["todo"])   # not finished: it was only stopped
+        for bad in (-1, 2000, "5", True):
+            with self.assertRaises(ValueError):
+                self.agent.set_deadline(s.id, bad)
+
+    def test_more_time_and_no_limit(self):
+        s, r = self.start([call("wait_for_user"), Reply("waiting")], ["one"])
+        d = self.agent.set_deadline(s.id, 10)
+        self.assertAlmostEqual(self.agent.set_deadline(s.id, 15, add=True), d + 900, delta=1)
+        self.assertIsNone(self.agent.set_deadline(s.id, 0))
+
+    # ---------- which programs it may run ----------
+    def test_programs_set_on_the_map_apply_to_the_next_command(self):
+        forbid = lambda m: (self.agent.set_commands(next(iter(self.agent.runners)), "git", "deny"), call("bash", command="git status"))[1]
+        s, r = self.start([forbid, DONE[1](), Reply("done without git")], ["one"])
+        self.assertEqual(self.finish(s)["exit"], 0)
+        self.assertIn("Not allowed", self.model.seen[1][0])
+        self.assertEqual(s.meta["commands"], {"default": "allow", "programs": {"git": "deny"}})
+        self.assertEqual(self.agent.set_commands(s.id, "git", "inherit", default="ask"), {"default": "ask", "programs": {}})
+        with self.assertRaises(ValueError):
+            self.agent.set_commands(s.id, "../bin/x", "allow")
+
+    def test_ask_first_programs_become_requests(self):
+        ask = lambda m: (self.agent.set_commands(next(iter(self.agent.runners)), default="ask"), call("bash", command="make"))[1]
+        s, r = self.start([ask, call("wait_for_user"), Reply("waiting")], ["one"])
+        self.until(lambda: r.waiting_user, "the request")
+        q = s.meta["requests"][-1]
+        self.assertEqual((q["kind"], q["target"]), ("gate", "make"))
+        self.assertIn("asked before make", q["detail"])
+
     # ---------- working alone ----------
     def test_alone_never_waits_and_never_approves(self):
         (self.root / "build").mkdir()
@@ -315,11 +369,21 @@ class RoundsTest(unittest.TestCase):
             self.assertNotIn(name, self.model.seen[0][1])
         self.assertIn("work alone", self.model.seen[0][0])
 
-    def test_alone_and_stuck_ends_with_the_reason(self):
-        s, _ = self.start([Reply("hm")] * 3, ["one"], alone=True)
+    def test_alone_and_stuck_is_pushed_on_not_stopped(self):
+        """Nobody to ask: no progress for a while gets a firmer push (and rests when it stays stuck), never an end."""
+        s, _ = self.start([Reply("hm")] * 6 + [DONE[1](), Reply("done after all")], ["one"], alone=True)
         end = self.finish(s)
-        self.assertEqual(end["exit"], 1)
-        self.assertIn("stuck", end["detail"])
+        self.assertEqual((end["exit"], end["detail"]), (0, "done after all"))
+        self.assertEqual(self.states(s), ["review"])
+        self.assertIn("No progress for several rounds", self.model.seen[3][0])
+        self.assertEqual(sum("pushing it on" in (e.get("detail") or "") for e in s.events), 2)
+        self.assertTrue(any(e["kind"] == "wait-model" and "stuck" in (e.get("detail") or "") for e in s.events))   # the 2nd time it rests
+
+    def test_alone_keeps_trying_after_errors(self):
+        s, _ = self.start([ProviderError("down")] * 5 + [DONE[1](), Reply("back")], ["one"], alone=True)
+        end = self.finish(s)
+        self.assertEqual((end["exit"], end["detail"]), (0, "back"))
+        self.assertTrue(any("keeps failing" in (e.get("detail") or "") for e in s.events))
 
     def test_switching_to_alone_closes_open_requests(self):
         s, r = self.start([call("ask_user", question="Colour?"), call("wait_for_user"), Reply("waiting"), DONE[1](), Reply("done")], ["one"])

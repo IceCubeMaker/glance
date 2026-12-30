@@ -42,24 +42,23 @@ def main():
         p.call("Page.addScriptToEvaluateOnNewDocument",
                source="window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));")
         p.call("Page.navigate", url=BASE + "/")
-        check("map opens on the world with its four areas",
-              p.wait("(() => { const n = window.glanceMap && window.glanceMap.nodeOf('@');"
-                     " return !!(n && n.children && n.children.length === 4); })()", 15), names(p, "@"))
-        check("This PC is the / tile", p.js("window.glanceMap.nodeOf('/') && window.glanceMap.nodeOf('/').parent.path") == "@")
-        time.sleep(2)
+        check("the map opens on This PC filling the view (no world box)",
+              p.wait("(() => { const r = window.glanceMap && window.glanceMap.rectOf('/'); const c = document.getElementById('map');"
+                     " return !!(r && (r[2] > 0.85 * c.clientWidth || r[3] > 0.85 * c.clientHeight)); })()", 15))
+        check("devices are not map areas", p.js("!window.glanceMap.rectOf('@/devices')"))
+        if p.js("document.getElementById('dock').hidden"):
+            p.click("#dock-toggle")
+        p.wait("document.querySelectorAll('#dock .chip').length > 0 || document.querySelector('#dock .hint') && !document.querySelector('#dock .hint').textContent.includes('looking')", 20)
+        time.sleep(1)
         p.shot("world.png")
-        for area in ("@/servers", "@/devices", "@/github"):
-            want = [e["name"] for e in api(area)["entries"]]
-            p.js("window.glanceMap.zoomTo(%s, 0).then(() => true)" % json.dumps(area))
-            p.wait("!!(window.glanceMap.nodeOf(%s) && window.glanceMap.nodeOf(%s).children)" % (json.dumps(area), json.dumps(area)), 15)
-            check("%s shows what the server lists (%d)" % (area, len(want)), names(p, area) == want, (names(p, area), want))
-            time.sleep(1)
-            p.shot(area.replace("@/", "world-") + ".png")
+        for area in ("@/servers", "@/devices/network", "@/github"):
+            want = len([e for e in api(area)["entries"] if e.get("device")])
+            got = p.js("[...document.querySelectorAll('#dock .grp')].map(g => g.querySelectorAll('.chip').length)")
+            check("the dock has a chip for each of %s (%d)" % (area, want), want == 0 or want in (got or []), (got, want))
         net = api("@/devices/network")["entries"]
         router = next((e for e in net if e["device"]["kind"] == "router"), None)
         if router:
-            path = "@/devices/network/" + router["name"]
-            p.js("window.glanceMap.select(%s).then(() => true)" % json.dumps(path))
+            p.js("[...document.querySelectorAll('#dock .chip')].find(c => c.textContent.includes(%s)).click()" % json.dumps(router["name"]))
             check("selecting the router opens its panel",
                   p.wait("!document.getElementById('selpanel').hidden && document.querySelector('#selpanel .meta').textContent.includes('router')", 10))
             panel = p.js("document.getElementById('selpanel').textContent")
@@ -130,9 +129,6 @@ def main():
         r = p.js("window.glanceMap.rectOf('/')")
         view = p.js("[document.getElementById('map').clientWidth, document.getElementById('map').clientHeight]")
         check("Whole PC fits This PC to the view", bool(r) and (r[2] > 0.85 * view[0] or r[3] > 0.85 * view[1]), (r, view))
-        p.click("#map-world")
-        time.sleep(0.8)
-        check("World shows all four areas again", all(p.js("!!window.glanceMap.rectOf(%s)" % json.dumps(a)) for a in ("/", "@/servers", "@/devices", "@/github")))
         p.js("window.glanceMap.zoomTo('/etc', 0).then(() => true)")
         check("folders below This PC still open", p.wait("!!(window.glanceMap.nodeOf('/etc') && window.glanceMap.nodeOf('/etc').children)", 15))
         check("no page errors", p.js("window.__errs") == [], p.js("window.__errs"))

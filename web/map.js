@@ -83,7 +83,11 @@ function createMap(canvas, hooks) {
   const previews = createPreviews(() => { dirty = true; schedule(); });
   const sessionColour = id => (hooks.colourOfSession ? hooks.colourOfSession(id) : pal.fg);
   let links = [];   // lines the page asked for: [{from, to, colour, icon}] (a repo to its clones and references)
-  function interesting() { return (hooks.interesting ? hooks.interesting() : []).concat(targets, links.map(l => l.to)); }
+  let refs = [];    // code references the page asked for: [{from, to, dir: "out"|"in"|"all"}]
+  function interesting() {
+    return (hooks.interesting ? hooks.interesting() : []).concat(targets, links.map(l => l.to),
+      refs.filter(r => r.dir !== "all").slice(0, 80).flatMap(r => [r.from, r.to]));
+  }
   function wantedChildren(path) {
     const pre = path === "/" ? "/" : path + "/", out = new Set();
     for (const p of interesting()) if (p.startsWith(pre) && p.length > pre.length) out.add(p.slice(pre.length).split("/")[0]);
@@ -102,9 +106,18 @@ function createMap(canvas, hooks) {
     }
     n.children = kids;
     n.info.n = d.entries.length + (d.more || 0);   // the folder's own listing is fresher than its parent's count
+    if (n === world) return layoutWorld(kids);
     const [x, y, w, h] = n.rect;
     const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
     squarify(kids, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head);
+  }
+  // the map is This PC, filling it; servers (files over ssh) and GitHub repos (files from GitHub) sit beside it,
+  // opened from the devices dock; devices hold no files: they are only in the dock, not on the map
+  function layoutWorld(kids) {
+    for (const c of kids) {
+      c.rect = c.path === "/" ? [0, 0, WW, WH] : c.name === "servers" ? [WW * 1.06, 0, WW * 0.32, WH * 0.48]
+        : c.name === "github" ? [WW * 1.06, WH * 0.52, WW * 0.32, WH * 0.48] : null;
+    }
   }
   // the band above a folder's contents that holds its name (layout and drawing use the same proportions)
   function headOf(w, h) { return Math.min(h * 0.1, w * 0.12, 8 + Math.min(w, h) * 0.04); }   // big tiles: no huge bands
@@ -186,10 +199,13 @@ function createMap(canvas, hooks) {
     for (const c of kids) if (want.has(c.name)) c.weight = Math.max(c.weight, total * 0.04);
   }
   function layoutTree(n) {
-    const [x, y, w, h] = n.rect;
-    const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
-    squarify(n.children, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head);
-    for (const c of n.children) if (c.children) layoutTree(c);
+    if (n === world) layoutWorld(n.children);
+    else {
+      const [x, y, w, h] = n.rect;
+      const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
+      squarify(n.children, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head);
+    }
+    for (const c of n.children) if (c.children && c.rect) layoutTree(c);
   }
   function deepestAt(px, py) {
     for (let i = hits.length - 1; i >= 0; i--) {
@@ -270,13 +286,55 @@ function createMap(canvas, hooks) {
     drawTrails(ov);
     drawTalks(ov);
     drawLinks();
+    drawRefs();
+    drawTriggers(ov);
     drawFileOps(ov);
     // each agent is the icon of what it is doing now, in its colour, on the tile of the file it is at; agents
     // that are not working sit dimmed where they stopped
+    let moving = false, sleeping = false;
     for (const c of ov.cursors || []) {
-      const n = deepestDrawn(c.path);
+      const n = placeOf(c.path);
       if (!n) continue;
-      const r = screenRect(n), cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
+      const r = screenRect(n);
+      const at = glide(c.id, n);   // it glides from place to place (with a trail) instead of jumping
+      moving = moving || at.moving;
+      let cx = (at.x - cam.x) * cam.k, cy = (at.y - cam.y) * cam.k;
+      if (at.trail.length > 1) {
+        const pts = at.trail.map(p => [(p.x - cam.x) * cam.k, (p.y - cam.y) * cam.k]).concat([[cx, cy]]);
+        for (let i = 1; i < pts.length; i++) {
+          const f = i / pts.length;
+          g.globalAlpha = 0.55 * f * (c.idle ? 0.6 : 1);
+          g.beginPath(); g.moveTo(pts[i - 1][0], pts[i - 1][1]); g.lineTo(pts[i][0], pts[i][1]);
+          g.strokeStyle = c.colour; g.lineWidth = 1 + 7 * f; g.lineCap = "round"; g.stroke();
+        }
+        g.globalAlpha = 1; g.lineCap = "butt";
+      }
+      if (cx < 0 || cy < 0 || cx > cw || cy > ch) {   // off screen: a working agent is held at the edge, pointing to where it is
+        if (c.idle) continue;
+        const ex = Math.max(24, Math.min(cw - 24, cx)), ey = Math.max(24, Math.min(ch - 24, cy)), ang = Math.atan2(cy - ey, cx - ex);
+        g.save(); g.translate(ex, ey); g.rotate(ang); g.globalAlpha = c.idle ? 0.55 : 1;
+        g.beginPath(); g.moveTo(22, 0); g.lineTo(14, -6); g.lineTo(14, 6); g.closePath(); g.fillStyle = c.colour; g.fill();
+        g.restore();
+        cx = ex; cy = ey;
+      }
+      // its subagents: a small dot each where that subagent works, on a dashed leash from its parent (flowing out
+      // while it runs, faded once it reported back); a reviewer has a double ring
+      (c.subs || []).forEach((sb, i) => {
+        const m = sb.path && placeOf(sb.path);
+        let sx = cx, sy = cy;
+        if (m) { const q = screenRect(m); sx = q[0] + q[2] / 2; sy = q[1] + q[3] / 2; }
+        if (!m || Math.hypot(sx - cx, sy - cy) < 30) {   // nowhere of its own yet: beside its parent
+          const a = -Math.PI / 4 + i * Math.PI / 3.5;
+          sx = cx + 46 * Math.cos(a); sy = cy + 46 * Math.sin(a);
+        }
+        g.globalAlpha = sb.active ? 0.9 : 0.35;
+        g.beginPath(); g.moveTo(cx, cy); g.lineTo(sx, sy);
+        g.strokeStyle = c.colour; g.lineWidth = 1.5; g.setLineDash([4, 4]); g.lineDashOffset = sb.active ? -performance.now() / 60 : 0;
+        g.stroke(); g.setLineDash([]); g.lineDashOffset = 0;
+        if (sb.role === "review") { g.beginPath(); g.arc(sx, sy, 14, 0, Math.PI * 2); g.stroke(); }
+        g.beginPath(); g.arc(sx, sy, 11, 0, Math.PI * 2); g.fillStyle = pal.bg; g.fill(); g.stroke();
+        drawIcon(sb.icon || "delegate", sx, sy, 14, c.colour);
+      });
       g.globalAlpha = c.idle ? 0.55 : 1;
       if (!c.idle) {   // a slow pulse so it is findable on a busy map
         g.beginPath(); g.arc(cx, cy, 19 + 2.5 * Math.sin(performance.now() / 250), 0, Math.PI * 2); g.strokeStyle = c.colour; g.lineWidth = 2; g.stroke();
@@ -291,12 +349,117 @@ function createMap(canvas, hooks) {
         g.fillStyle = "#140c0a"; g.fillText(c.label, cx - tw / 2 + 4, cy - 28);
       }
       g.globalAlpha = 1;
+      if (c.asleep) { sleeping = true; drawZs(cx, cy, c.colour); }
+      if (!c.idle) drawCommands(c, cx, cy);
+      if (!c.idle && c.seeing && r[2] >= 200 && r[3] >= 120) drawSeeing(c, cx, cy);
       if (!c.idle && c.thought && c.thought.text && r[2] >= 240 && r[3] >= 120) drawThought(c, cx, cy);
     }
-    if ((ov.cursors || []).some(c => !c.idle)) setTimeout(() => { dirty = true; schedule(); }, 60);
+    if (moving) { dirty = true; schedule(); }   // every frame while one glides
+    else if ((ov.cursors || []).some(c => !c.idle)) setTimeout(() => { dirty = true; schedule(); }, 60);
+    else if (sleeping) setTimeout(() => { dirty = true; schedule(); }, 120);
     if (sel) {
       const r = screenRect(sel);
       if (r) { g.strokeStyle = pal.fg; g.lineWidth = 2; g.setLineDash([5, 4]); g.strokeRect(r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 2); g.setLineDash([]); }
+    }
+  }
+  // where each agent's dot is (world units): it eases to a new place instead of jumping, taking half the time since
+  // its last move (at least 0.12 s, at most 0.7 s), so an agent hopping between many files is still followed; the
+  // last 0.45 s of its way stay behind it as a fading trail
+  const motion = new Map();
+  function glide(id, n) {
+    const now = performance.now(), tx = n.rect[0] + n.rect[2] / 2, ty = n.rect[1] + n.rect[3] / 2;
+    let m = motion.get(id);
+    if (!m) { m = {fx: tx, fy: ty, tx, ty, t0: now, dur: 0, last: now - 1e4, trail: []}; motion.set(id, m); }
+    const pos = () => {
+      const t = m.dur ? Math.min(1, (now - m.t0) / m.dur) : 1, e = 1 - Math.pow(1 - t, 3);
+      return [m.fx + (m.tx - m.fx) * e, m.fy + (m.ty - m.fy) * e];
+    };
+    if (m.tx !== tx || m.ty !== ty) {   // a new place: from where it is right now
+      [m.fx, m.fy] = pos();
+      m.tx = tx; m.ty = ty;
+      m.dur = Math.max(120, Math.min(700, (now - m.last) * 0.5));
+      m.t0 = now; m.last = now;
+    }
+    const [x, y] = pos(), going = now - m.t0 < m.dur;
+    const lastPt = m.trail[m.trail.length - 1];
+    if (going && (!lastPt || lastPt.x !== x || lastPt.y !== y)) m.trail.push({x, y, t: now});
+    while (m.trail.length && now - m.trail[0].t > 450) m.trail.shift();
+    return {x, y, moving: going || m.trail.length > 0, trail: m.trail};
+  }
+  // asleep: z's drifting up from the agent's dot
+  function drawZs(cx, cy, colour) {
+    const t = performance.now() / 1800;
+    g.textBaseline = "middle"; g.fillStyle = colour;
+    for (let i = 0; i < 3; i++) {
+      const p = (t + i / 3) % 1;
+      g.globalAlpha = 0.9 * (1 - p);
+      g.font = "italic 700 " + Math.round(9 + 6 * p) + "px system-ui, sans-serif";
+      g.fillText("z", cx + 13 + 10 * p, cy - 14 - 20 * p);
+    }
+    g.globalAlpha = 1;
+  }
+  // an agent's commands: the command line in a terminal box beside it (its colour while running with the seconds
+  // it takes, then green / red as it ended, fading), and a dotted line to where each program it runs lives on disk,
+  // with the run icon there (flowing while it runs)
+  function drawCommands(c, cx, cy) {
+    (c.cmds || []).slice(-2).forEach((k, i) => {
+      g.globalAlpha = Math.max(0, Math.min(1, k.fade));
+      for (const p of k.progs) {
+        const n = placeOf(p);
+        if (!n) continue;
+        const q = screenRect(n), px = q[0] + q[2] / 2, py = q[1] + q[3] / 2;
+        if (Math.hypot(px - cx, py - cy) < 24) continue;
+        g.beginPath(); g.moveTo(cx, cy); g.lineTo(px, py);
+        g.strokeStyle = c.colour; g.lineWidth = 1.25; g.setLineDash([2, 5]); g.lineDashOffset = k.running ? performance.now() / 40 : 0;
+        g.stroke(); g.setLineDash([]); g.lineDashOffset = 0;
+        g.beginPath(); g.arc(px, py, 9, 0, Math.PI * 2); g.fillStyle = pal.bg; g.fill(); g.stroke();
+        drawIcon("run", px, py, 12, c.colour);
+      }
+      const line = "$ " + (k.cmd.length > 48 ? k.cmd.slice(0, 47) + "…" : k.cmd);
+      const secs = k.running && k.secs >= 3 ? "  " + Math.round(k.secs) + " s" : "";
+      g.font = "11px ui-monospace, monospace"; g.textBaseline = "middle";
+      const tw = g.measureText(line + secs).width + 12, bx = cx + 24, by = cy + 20 + i * 22;
+      g.fillStyle = pal.bg; g.fillRect(bx, by, tw, 18);
+      g.strokeStyle = k.running ? c.colour : k.ok ? "#a6e3a1" : "#f38ba8"; g.lineWidth = 1.5; g.strokeRect(bx, by, tw, 18);
+      g.fillStyle = pal.fg; g.fillText(line, bx + 6, by + 9.5);
+      if (secs) { g.fillStyle = pal.dim; g.fillText(secs, bx + 6 + g.measureText(line).width, by + 9.5); }
+    });
+    g.globalAlpha = 1;
+  }
+  // zoomed in on an agent: what it is looking at, beside it on the left (the picture file it opened, or the
+  // screenshot of the screen it looked at; a screen without a picture shows the screen icon)
+  const seenImages = new Map();
+  function seenImage(url) {
+    if (!seenImages.has(url)) {
+      if (seenImages.size > 30) seenImages.clear();
+      const img = new Image(), rec = {img, ok: false};
+      img.onload = () => { rec.ok = true; dirty = true; schedule(); };
+      img.onerror = () => { rec.failed = true; };
+      img.src = url;
+      seenImages.set(url, rec);
+    }
+    return seenImages.get(url);
+  }
+  function drawSeeing(c, cx, cy) {
+    const sn = c.seeing, rec = sn.url ? seenImage(sn.url) : null, pic = rec && rec.ok;
+    const iw = pic ? rec.img.naturalWidth : 4, ih = pic ? rec.img.naturalHeight : 3;
+    const k = Math.min(280 / iw, 190 / ih, pic ? 4 : Infinity), w = Math.round(iw * k), h = Math.round(ih * k), head = 18;
+    let bx = cx - 34 - w, by = cy - (h + head) / 2;
+    bx = Math.max(4, Math.min(bx, cw - w - 4)); by = Math.max(4, Math.min(by, ch - h - head - 4));
+    g.strokeStyle = c.colour; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(cx - 18, cy); g.lineTo(bx + w, by + head + h / 2); g.setLineDash([3, 3]); g.stroke(); g.setLineDash([]);
+    g.fillStyle = pal.panel; g.fillRect(bx, by, w, h + head); g.strokeRect(bx, by, w, h + head);
+    drawIcon(sn.kind === "screen" ? "pc" : "review", bx + 10, by + head / 2, 12, c.colour);
+    g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle"; g.fillStyle = pal.fg;
+    let label = "sees " + sn.label;
+    while (label.length > 4 && g.measureText(label).width > w - 26) label = label.slice(0, -2) + "…";
+    g.fillText(label, bx + 20, by + head / 2 + 0.5);
+    if (pic) g.drawImage(rec.img, bx, by + head, w, h);
+    else {
+      drawIcon(sn.kind === "screen" ? "pc" : "review", bx + w / 2, by + head + h / 2 - 8, 36, pal.dim);
+      g.fillStyle = pal.dim; g.textAlign = "center";
+      g.fillText(rec && !rec.failed ? "loading…" : "no picture of it", bx + w / 2, by + head + h - 14);
+      g.textAlign = "start";
     }
   }
   // names never cover each other: outer folders first, a label overlapping one already placed is left out
@@ -323,6 +486,11 @@ function createMap(canvas, hooks) {
     return "rgb(" + A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(",") + ")";
   }
   function drawNode(n, depth, ov) {
+    if (n === world) {   // no box of its own: This PC is the map (and servers beside it)
+      if (n.children) for (const c of n.children) drawNode(c, depth, ov);
+      else if (n.state === "idle") load(n);
+      return;
+    }
     const r = screenRect(n);
     if (!r) return;
     const [x, y, w, h] = r;
@@ -390,6 +558,17 @@ function createMap(canvas, hooks) {
     }
     if (!n.dir && !dv && n.path[0] === "/" && w > 160 && h > 100 && !n.info.protected && !n.info.link && !n.info.more)
       previews.draw(g, previews.want(n), x, y, w, h, pal, sessionColour);
+    // a program (bin/ folders): may the selected agent run it? green = allowed, yellow = ask first, red crossed = never
+    const rr = ov.runRules;
+    if (rr && n.info.exec && w > 22 && h > 16) {
+      const m = rr.programs[n.name] || (rr.default !== "allow" ? rr.default : null);
+      if (m) {
+        const col = m === "allow" ? "#a6e3a1" : m === "ask" ? "#f9e2af" : "#f38ba8", sz = Math.min(16, h * 0.5, w * 0.4);
+        const ix = x + w - sz / 2 - 3, iy = y + h - sz / 2 - 3;
+        drawIcon("run", ix, iy, sz, col);
+        if (m === "deny") { g.beginPath(); g.moveTo(ix - sz / 2, iy + sz / 2); g.lineTo(ix + sz / 2, iy - sz / 2); g.strokeStyle = col; g.lineWidth = 2; g.stroke(); }
+      }
+    }
     // outlined in an agent's colour: what that agent may access (solid = read+write, dashed = read-only,
     // dotted = cut out with no access); several agents' outlines nest inside each other
     const outs = ov.outlines.get(n.path);
@@ -402,8 +581,19 @@ function createMap(canvas, hooks) {
       g.setLineDash([]);
     });
   }
+  // where a path really is on screen: its own tile even when too small to draw (a folder's middle is usually some
+  // other file), else its nearest laid-out folder (may be off screen)
+  function placeOf(path) {
+    for (let q = path; q;) {
+      const n = nodes.get(q);
+      if (n && n.rect && n !== world) return n;   // (devices and repos are not on the map: no place)
+      if (q === "/") break;
+      q = q.slice(0, q.lastIndexOf("/")) || "/";
+    }
+    return deepestDrawn(path);
+  }
   function centre(path) {
-    const n = deepestDrawn(path);
+    const n = placeOf(path);
     if (!n) return null;
     const r = screenRect(n);
     return [r[0] + r[2] / 2, r[1] + r[3] / 2];
@@ -415,7 +605,7 @@ function createMap(canvas, hooks) {
     for (const tr of ov.trails || []) {
       let pts = [];
       for (const p of tr.steps) {
-        const n = deepestDrawn(p);
+        const n = placeOf(p);
         if (!n) continue;
         const r = screenRect(n);
         pts = pts.filter(q => q.key !== n.path);
@@ -501,16 +691,94 @@ function createMap(canvas, hooks) {
     }
     if ((ov.talks || []).some(k => k.pending)) setTimeout(() => { dirty = true; schedule(); }, 50);
   }
+  // code references: an arrow from the file that imports / requires / includes to the file it uses. The selected
+  // file's own: what it uses in blue, what uses it in yellow; a selected folder's: all of them, faint
+  const REF_COLOUR = {out: "#89b4fa", in: "#f9e2af"};
+  function drawRefs() {
+    for (const r of refs) {
+      const a = centre(r.from), b = centre(r.to);
+      if (!a || !b) continue;
+      const d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (d < 14) continue;   // both inside one small tile: nothing to point at
+      const colour = REF_COLOUR[r.dir] || pal.sub, m = [(a[0] + b[0]) / 2 - (b[1] - a[1]) * 0.12, (a[1] + b[1]) / 2 + (b[0] - a[0]) * 0.12];
+      const ang = Math.atan2(b[1] - m[1], b[0] - m[0]), tip = [b[0] - Math.cos(ang) * 6, b[1] - Math.sin(ang) * 6];
+      g.globalAlpha = r.dir === "all" ? 0.4 : 0.9;
+      g.beginPath(); g.moveTo(a[0], a[1]); g.quadraticCurveTo(m[0], m[1], tip[0], tip[1]);
+      g.strokeStyle = colour; g.lineWidth = r.dir === "all" ? 1.2 : 2; g.stroke();
+      g.save(); g.translate(tip[0], tip[1]); g.rotate(ang);   // arrowhead: which way the reference goes
+      g.beginPath(); g.moveTo(2, 0); g.lineTo(-7, -4.5); g.lineTo(-7, 4.5); g.closePath(); g.fillStyle = colour; g.fill();
+      g.restore();
+      g.globalAlpha = 1;
+    }
+  }
+  // file triggers: a faint dashed wire from each watched file or folder (lightning badge) to the agent it wakes;
+  // when one fires, a spark runs along it: first from the agent that changed the file (if one did) to the file, then
+  // from the file to the agent it triggers, and the file flashes
+  const along = (a, m, b, t) => { const u = 1 - t; return [u * u * a[0] + 2 * u * t * m[0] + t * t * b[0], u * u * a[1] + 2 * u * t * m[1] + t * t * b[1]]; };
+  const bend = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - Math.max(24, Math.hypot(b[0] - a[0], b[1] - a[1]) * 0.18)];
+  function drawTriggers(ov) {
+    for (const w of ov.wires || []) {
+      const a = centre(w.path), b = w.to && centre(w.to);
+      if (!a) continue;
+      if (b && Math.hypot(b[0] - a[0], b[1] - a[1]) > 20) {
+        const m = bend(a, b);
+        g.globalAlpha = w.on ? 0.4 : 0.15;
+        g.beginPath(); g.moveTo(a[0], a[1]); g.quadraticCurveTo(m[0], m[1], b[0], b[1]);
+        g.strokeStyle = w.colour; g.lineWidth = 1.5; g.setLineDash([3, 6]); g.stroke(); g.setLineDash([]);
+      }
+      g.globalAlpha = w.on ? 1 : 0.45;
+      g.beginPath(); g.arc(a[0] - 10, a[1] - 10, 8, 0, Math.PI * 2); g.fillStyle = pal.bg; g.fill();
+      g.strokeStyle = w.colour; g.lineWidth = 1.5; g.stroke();
+      drawIcon("trigger", a[0] - 10, a[1] - 10, 11, w.colour);
+      g.globalAlpha = 1;
+    }
+    let live = false;
+    for (const sp of ov.sparks || []) {
+      const f = centre(sp.file) || centre(sp.path), b = sp.to && centre(sp.to);
+      if (!f) continue;
+      live = true;
+      const by = sp.from && centre(sp.from), lead = by ? 0.8 : 0;
+      const dot = (p, colour) => {
+        g.beginPath(); g.arc(p[0], p[1], 9, 0, Math.PI * 2); g.fillStyle = colour; g.globalAlpha = 0.3; g.fill();
+        g.beginPath(); g.arc(p[0], p[1], 5, 0, Math.PI * 2); g.globalAlpha = 1; g.fill();
+      };
+      if (by && sp.age < lead) {   // the change: from the agent that made it to the file
+        const m = bend(by, f);
+        g.globalAlpha = 0.7; g.beginPath(); g.moveTo(by[0], by[1]); g.quadraticCurveTo(m[0], m[1], f[0], f[1]);
+        g.strokeStyle = sp.fromColour; g.lineWidth = 2; g.stroke();
+        dot(along(by, m, f, sp.age / lead), sp.fromColour);
+      }
+      const t = (sp.age - lead) / 1.0;
+      if (t >= 0) {
+        for (let i = 0; i < 2; i++) {   // the file flashes as it fires
+          const p = (sp.age - lead - i * 0.3) / 1.2;
+          if (p < 0 || p > 1) continue;
+          g.globalAlpha = 1 - p; g.beginPath(); g.arc(f[0], f[1], 8 + 30 * p, 0, Math.PI * 2);
+          g.strokeStyle = sp.colour; g.lineWidth = 3; g.stroke();
+        }
+        if (b && t <= 1) {   // ... and wakes its agent
+          const m = bend(f, b);
+          g.globalAlpha = 0.85; g.beginPath(); g.moveTo(f[0], f[1]); g.quadraticCurveTo(m[0], m[1], b[0], b[1]);
+          g.strokeStyle = sp.colour; g.lineWidth = 2; g.stroke();
+          dot(along(f, m, b, t), sp.colour);
+        }
+      }
+      g.globalAlpha = 1;
+    }
+    if (live) setTimeout(() => { dirty = true; schedule(); }, 40);
+  }
   // a repo's clones and references: a curve from the repo to each place, the place's icon where it ends
   function drawLinks() {
     for (const l of links) {
       const a = centre(l.from), b = centre(l.to);
-      if (!a || !b) continue;
-      const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2 - Math.max(30, Math.hypot(b[0] - a[0], b[1] - a[1]) * 0.2);
-      g.beginPath(); g.moveTo(a[0], a[1]); g.quadraticCurveTo(mx, my, b[0], b[1]);
-      g.strokeStyle = l.colour; g.lineWidth = 2; g.globalAlpha = 0.85;
-      if (l.dashed) g.setLineDash([6, 5]);
-      g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+      if (!b) continue;
+      if (a) {   // (a repo picked in the devices dock has no place on the map: only the places it points to are marked)
+        const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2 - Math.max(30, Math.hypot(b[0] - a[0], b[1] - a[1]) * 0.2);
+        g.beginPath(); g.moveTo(a[0], a[1]); g.quadraticCurveTo(mx, my, b[0], b[1]);
+        g.strokeStyle = l.colour; g.lineWidth = 2; g.globalAlpha = 0.85;
+        if (l.dashed) g.setLineDash([6, 5]);
+        g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+      }
       g.beginPath(); g.arc(b[0], b[1], 11, 0, Math.PI * 2); g.fillStyle = pal.panel; g.fill(); g.strokeStyle = l.colour; g.stroke();
       drawIcon(l.icon || "folder", b[0], b[1], 14, l.colour);
     }
@@ -521,10 +789,10 @@ function createMap(canvas, hooks) {
   const FLY = 1.3, LIFE = 8;
   function spot(path) {   // [screen rect, exact]: the file's own tile, the place it just left, or its nearest drawn folder
     const n = nodes.get(path);
-    if (n && hits.includes(n)) return [screenRect(n), true];
+    if (n && n.rect) return [screenRect(n), true];
     const gh = ghosts.get(path);
     if (gh) { const [x, y, w, h] = gh.rect; return [[(x - cam.x) * cam.k, (y - cam.y) * cam.k, w * cam.k, h * cam.k], true]; }
-    const d = deepestDrawn(path);
+    const d = placeOf(path);
     return d ? [screenRect(d), false] : null;
   }
   const mid = r => [r[0] + r[2] / 2, r[1] + r[3] / 2];
@@ -786,6 +1054,7 @@ function createMap(canvas, hooks) {
     refreshPaths,
     camera: () => ({...cam}),
     setLinks: list => { links = list || []; dirty = true; schedule(); },
+    setRefs: list => { refs = list || []; dirty = true; schedule(); },
     previewOf: path => previews.peek(path),
   };
 }
