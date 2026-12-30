@@ -15,6 +15,7 @@ run() { cap nix-shell -p 'python3.withPackages(p:[p.websocket-client])' --run "$
 mkdir -p /tmp/glance-all
 echo "== replay"; serve --replay fixtures/demo.jsonl --speed 1; SID=$(head -1 /tmp/glance-all/server.log | awk '{print $3}'); run python3 tests/e2e_cdp.py http://127.0.0.1:47797 $SID /tmp/glance-all/e2e
 echo "== layout"; run python3 tests/e2e_layout.py http://127.0.0.1:47797 /tmp/glance-all/layout
+echo "== phone permissions"; serve; run python3 tests/e2e_phone_permissions.py http://127.0.0.1:47797 /tmp/glance-all/phone-perm /tmp/glance-all/state
 echo "== delete"; serve; run python3 tests/e2e_delete.py http://127.0.0.1:47797 /tmp/glance-all/delete
 echo "== world"; run python3 tests/e2e_world.py http://127.0.0.1:47797 /tmp/glance-all/world
 echo "== preview"; serve; run python3 tests/e2e_preview.py http://127.0.0.1:47797 /tmp/glance-all/preview

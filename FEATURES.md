@@ -9,7 +9,7 @@
 | Activity strip: one icon per action; green/red dot for result; coloured underline for subagents | bottom |
 | Status icon: thinking dots / hourglass + seconds / raised hand / door / done | top left |
 | Icon legend with hover names | top right |
-| One-way door card: Approve / Deny, yellow edge glow | top centre |
+| One-way door card: Approve / Deny (buttons always on screen on phone and desktop; long commands scroll), yellow edge glow | top centre |
 | Question card: option buttons + free answer | top centre |
 | Looping and error cards (show / dismiss), loop wins over error | top centre |
 | Text on demand: click any icon, tile or station | drawer (left of the plan) |
@@ -18,7 +18,7 @@
 | New session: project folder, provider + model, task; error shown in the dialog | New (top bar) |
 | Continue a finished turn with another message | box in the top bar (when idle) |
 | Stop a running turn (kills a running command) | Stop (top bar, while working) |
-| Approve / Deny one-way-door commands for real (the command waits) | attention card |
+| Approve / Deny one-way-door commands for real (the command waits); failed answers show the reason and can be retried | attention card |
 | Answer the agent's questions (options or free text) | attention card |
 | Review / worker subagents drawn as a branch with their own icons and cursor | plan column, map |
 | Providers: Claude Code (your Claude subscription, no API key), OpenCode Go, Anthropic, Gemini, OpenRouter free, Dory, Nanbeige, Ollama | New dialog |
@@ -29,7 +29,7 @@
 | Whole-PC zoomable map from /, folders load as you zoom, system folders included | main area |
 | Agent colours on files/folders they work on; dots for activity inside small folders; pulsing ring per working agent | map |
 | Select a file/folder: path, size/entries, Parent, Zoom in, Activity | panel bottom-left of the map |
-| Per-agent access on the fly: No access / Read / Read + write; selected agent's access outlined, rest dimmed | panel + map |
+| Per-agent access on the fly: No access / Read / Read + write; selected agent's access outlined, rest dimmed; shows "checking the folder…" while saving and errors on failure | panel + map |
 | Read+write exclusive between active agents (also checked when starting an agent) | grants |
 | World map above This PC: servers (tailnet Linux peers), devices (router + LAN, tailnet phones/TVs, printers, Bluetooth, USB + drives), GitHub repos; icon per kind, offline dimmed, refreshed every 30 s | map, World button |
 | Select a device/server/repo: kind, online/offline, address and facts; drive → Show its files; repo → Open on GitHub | panel bottom-left of the map |

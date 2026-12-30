@@ -337,6 +337,9 @@ async function showRepoPlaces(box, n) {
   if (d.indexing && !places.length) setTimeout(() => { if (SEL === n) { PLACES.delete(n.name); renderSelPanel(); } }, 5000);
 }
 
+let accessPending = null;
+let accessError = null;
+
 function renderSelPanel(msg) {
   if (MAP && !(SEL && SEL.info && SEL.info.device && SEL.info.device.kind === "repo")) MAP.setLinks([]);
   const box = $("#selpanel");
@@ -355,13 +358,18 @@ function renderSelPanel(msg) {
     const a = accessOf(n.path, s.grants, colourOf(s));
     const eff = a.mode === "rw" ? "rw" : a.mode === "ro" || a.mode === "sys" ? "ro" : "none";
     const from = a.grant && a.grant !== n.path ? `<small>inherited from ${esc(a.grant)}</small>` : a.mode === "sys" ? `<small>system runtime: every agent can read it</small>` : "";
-    const btn = (m, label) => `<button data-m="${m}" class="${eff === m ? "on" : ""}">${label}</button>`;
+    const busy = accessPending && accessPending.session === s.id && accessPending.path === n.path;
+    const wait = accessPending && !busy;
+    const name = accessPending ? accessPending.path.split("/").pop() || accessPending.path : "";
+    const btn = (m, label) => `<button data-m="${m}" class="${eff === m ? "on" : ""}${busy && accessPending.mode === m ? " wait" : ""}"${accessPending ? " disabled" : ""}>${label}</button>`;
+    const note = busy ? `<small class="waitmsg">checking the folder…</small>` : wait ? `<small class="waitmsg">still checking ${esc(name)}…</small>` : from;
     accessHtml = `<div class="acc" style="--c:${colourOf(s)}"><span class="who"><span class="sw"></span>${esc(s.title || s.id)}</span>
-      <div class="seg">${btn("none", "No access")}${btn("ro", "Read")}${btn("rw", "Read + write")}</div>${from}</div>`;
+      <div class="seg">${btn("none", "No access")}${btn("ro", "Read")}${btn("rw", "Read + write")}</div>${note}</div>`;
   }
+  const err = msg || (s && accessError && accessError.session === s.id && accessError.path === n.path ? accessError.error : "");
   box.innerHTML = `<div class="hd">${iconSvg(n.dir ? "folder" : "write", n.dir ? "k-download" : "k-explore")}<code title="${esc(n.path)}">${esc(n.path)}</code><button class="x" title="close">✕</button></div>
     <div class="meta">${esc(what)}${info.net ? " · network mount" : ""}${info.virtual ? " · system (virtual)" : ""}</div>
-    ${accessHtml}${msg ? `<p class="err">${esc(msg)}</p>` : ""}
+    ${accessHtml}${err ? `<p class="err">${esc(err)}</p>` : ""}
     <div class="btns">${n.path !== "/" ? `<button data-up title="select the folder this is in">Parent</button>` : ""}<button data-zoom>Zoom in</button>${S.events.length ? `<button data-act>Activity</button>` : ""}</div>
     ${info.protected ? "" : `<div class="btns files">${n.dir ? `<button data-new="touch">New file</button><button data-new="mkdir">New folder</button>` : ""}<button class="danger" data-trash>Move to trash</button></div>
     <form class="newname" hidden><input placeholder="name" autocomplete="off"><button class="yes">Create</button></form>`}`;
@@ -408,14 +416,26 @@ function flash(text) {
 
 async function setAccess(path, mode) {
   const s = current();
-  if (!s) return;
+  if (!s || accessPending) return;
+  accessPending = {session: s.id, path, mode};
+  accessError = null;
+  renderSelPanel();
   const others = s.grants.filter(g => g.path !== path);
   const inherited = accessOf(path, others, "");
   const eff = inherited.mode === "rw" ? "rw" : inherited.mode === "ro" ? "ro" : "none";
   const grants = mode === eff ? others : others.concat([{path, mode}]);   // only what differs from the folder above
   const r = await post("/api/grants", {session: s.id, grants});
-  if (!r.ok) { renderSelPanel(r.data.error || "could not change access"); return; }
+  accessPending = null;
+  if (!r.ok) {
+    const err = r.data.error || "could not change access";
+    const same = current() && current().id === s.id && SEL && SEL.path === path;
+    if (same) { accessError = {session: s.id, path, error: err}; renderSelPanel(); }
+    else { flash(path + ": " + err); renderSelPanel(); }
+    refreshSoon();
+    return;
+  }
   s.grants = r.data.grants;
+  accessError = null;
   renderSelPanel();
   MAP.redraw();
   refreshSoon();
@@ -602,17 +622,34 @@ function renderAttention() {
   if (dis) dis.onclick = () => { S.dismissed.add(a.seq); schedule(); };
 }
 
-async function post(path, body) {
-  const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Glance": "1"},
-    body: JSON.stringify(body)});
-  let data = {};
-  try { data = await r.json(); } catch (e) { /* empty body */ }
-  return {ok: r.ok, status: r.status, data};
+async function post(path, body, timeout = 60000) {
+  const signal = AbortSignal.timeout(timeout);
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Glance": "1"},
+      body: JSON.stringify(body), signal});
+    let data = {};
+    try { data = await r.json(); } catch (e) { if (signal.aborted) throw e; }
+    return {ok: r.ok, status: r.status, data};
+  } catch (e) {
+    return {ok: false, status: 0, data: {error: e && e.name === "TimeoutError" ? "glance did not answer, try again" : "no connection to glance, try again"}};
+  }
 }
 
 async function answer(ev, payload) {
+  const box = $("#attention");
+  const ctl = () => Array.from(box.querySelectorAll("button, input"));
+  if (box._key === ev.seq) {
+    ctl().forEach(b => { b.disabled = true; });
+    box.querySelectorAll(".err").forEach(e => e.remove());
+  }
   const r = await post("/api/answer", Object.assign({session: sessionId, id: ev.id}, payload));
-  if (!r.ok) console.warn("answer failed", r.status, r.data);
+  if (!r.ok && box._key === ev.seq) {
+    ctl().forEach(b => { b.disabled = false; });
+    const err = document.createElement("p");
+    err.className = "err";
+    err.textContent = r.data.error || "could not send the answer (" + r.status + ")";
+    box.querySelector(".btns").before(err);
+  }
 }
 
 // ---------- starting and steering sessions ----------

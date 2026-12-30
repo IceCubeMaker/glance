@@ -67,6 +67,9 @@ browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope
 10. Delete confirm survives the 2 s sidebar redraw: `python3 tests/e2e_delete.py http://127.0.0.1:PORT OUT`; saved layout:
     `python3 tests/e2e_layout.py http://127.0.0.1:PORT OUT` (needs a replay server). WASD + Q/E keys are in e2e_map.
 
+10b. Phone permissions (390x664, touch, starts no model): `python3 tests/e2e_phone_permissions.py URL OUT STATE_DIR` —
+    folder-access waiting state/errors surviving redraws, and Approve/Deny always on screen for long commands.
+
 12. World map (real machine data, starts no agent): `python3 tests/e2e_world.py http://127.0.0.1:PORT OUT` — areas match
     /api/fs?path=@/servers|@/devices|@/github, router panel, World / Whole PC buttons; screenshots world*.png.
     Unit: tests/test_world.py (parsers on canned output, world paths never grantable).
