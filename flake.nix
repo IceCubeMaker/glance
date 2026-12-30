@@ -31,6 +31,7 @@
             # agent commands run under bubblewrap + pasta (own network namespace)
             runtimeInputs = [
               pkgs.bubblewrap
+              pkgs.socat # Claude Code's own sandbox needs it next to bubblewrap
               pkgs.passt
               pkgs.iproute2
               pkgs.git

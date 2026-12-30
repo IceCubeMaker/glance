@@ -718,4 +718,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # run the imported module, not this second copy of it (__main__): agents register their answer handler there
+    from glance import server
+    server.main()

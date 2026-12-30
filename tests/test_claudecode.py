@@ -165,6 +165,45 @@ class ClaudeCodeEngine(unittest.TestCase):
         self.assertEqual(d, "deny")
         self.assertIn("Request 2 is waiting", why)
 
+    def test_an_answer_from_the_page_reaches_the_agent_in_the_real_server(self):
+        """glance started as a program (python -m glance.server), answered over HTTP like the page does."""
+        import socket
+        import subprocess
+        import sys
+        import urllib.request
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        ask = {"tool": "mcp__glance__ask_user", "input": {"question": "Colour?"}}
+        self.script.write_text(json.dumps([ask, {"tool": "mcp__glance__wait_for_user", "input": {}}]))
+        proc = subprocess.Popen([sys.executable, "-m", "glance.server", "--port", str(port)], cwd=repo, stdout=subprocess.PIPE, text=True)
+
+        def api(path, body=None):
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=json.dumps(body).encode() if body else None,
+                                         headers={"X-Glance": "1", "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.load(r)
+
+        def until(ready, what):
+            end = time.time() + 15
+            while time.time() < end:
+                got = ready()
+                if got:
+                    return got
+                time.sleep(0.05)
+            self.fail("%s never happened: %s" % (what, api("/api/events?session=" + sid)))
+        try:
+            self.assertIn("glance on", proc.stdout.readline())
+            sid = api("/api/run", {"provider": "claude-code", "model": "haiku", "root": str(self.root), "prompt": "go"})["session"]
+            need = until(lambda: next((s["needs"] for s in api("/api/overview") if s["status"] == "waiting"), None), "the question")[0]
+            api("/api/answer", {"session": sid, "id": need["id"], "answer": "blue"})
+            until(lambda: any(e["kind"] == "continue" for e in api("/api/events?session=" + sid)), "going on")
+        finally:
+            proc.terminate()
+            proc.wait(5)
+            proc.stdout.close()
+
     def test_the_model_cannot_leave_the_sandbox_itself(self):
         s, r = self.runner()
         for value in (True, "true", 1):
@@ -212,6 +251,29 @@ class ClaudeCodeEngine(unittest.TestCase):
         self.assertIn(str(self.root / ".git" / "hooks"), f["denyWrite"])
         self.assertIn(str(self.root / "priv"), f["denyWrite"])
         self.assertTrue(all(isinstance(x, str) and x.startswith("/") for x in f["denyRead"] + f["allowRead"]))
+
+    def test_never_runs_without_a_sandbox(self):
+        """Without bubblewrap or socat Claude Code runs commands unconfined after a mere warning, unless told to fail."""
+        from glance import claudecode
+        sb = claudecode.sandbox_settings([])["sandbox"]
+        self.assertTrue(sb["enabled"] and sb["failIfUnavailable"])
+        flake = (pathlib.Path(__file__).resolve().parent.parent / "flake.nix").read_text()
+        for dep in ("pkgs.bubblewrap", "pkgs.socat"):
+            self.assertIn(dep, flake)
+
+    def test_temp_files_of_other_claude_sessions_are_read_only(self):
+        from glance import claudecode
+        shared = pathlib.Path(self.tmp.name) / ("claude-%d" % os.getuid())
+        (shared / "-home-x").mkdir(parents=True)
+        (shared / "mine" / "proj").mkdir(parents=True)
+        old, claudecode.SHARED_TMP = claudecode.SHARED_TMP, self.tmp.name
+        try:
+            f = claudecode.sandbox_settings([{"path": str(shared / "mine" / "proj"), "mode": "rw"}])["sandbox"]["filesystem"]
+        finally:
+            claudecode.SHARED_TMP = old
+        self.assertIn(str(shared / "-home-x"), f["denyWrite"])
+        self.assertNotIn(str(shared / "mine"), f["denyWrite"])   # the user gave access inside it
+        self.assertNotIn(str(shared), f["denyWrite"])            # commands keep their temp folder
 
     def test_no_api_key_reaches_claude(self):
         os.environ["ANTHROPIC_API_KEY"] = "sk-should-not-pass"

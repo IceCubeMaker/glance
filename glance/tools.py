@@ -180,6 +180,7 @@ def ask(ctx, kind, fields):
 
 def queued_text(n, main=True):
     return ("Request %d is waiting for the user; nothing was run. " % n) + (
+        "The user already sees it, do not ask for it a second time. "
         "Go on with everything that does not depend on it, and ask now for other things you will need. You are told the answer. "
         "When nothing else is left to do, call wait_for_user." if main else
         "Do what you can without it and say in your report that the main agent must finish this step.")

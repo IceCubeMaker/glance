@@ -42,7 +42,8 @@ Commands that cannot be undone need the user's approval; run them in the foregro
 Approvals, access and questions are queued: you get the answer later, so go on with everything that does not depend on
 it. Look at all your tasks first and ask for what you can foresee in one go, so the user can answer it together. Call
 the glance wait_for_user tool only when nothing else is left to do."""
-LIMIT_TEXT = re.compile(r"(usage|session|weekly|5-hour|rate|opus|sonnet) limit|limit reached|hit your .*limit", re.I)
+SHARED_TMP = "/tmp"   # holds Claude Code's temp folder claude-<uid>
+LIMIT_TEXT =re.compile(r"(usage|session|weekly|5-hour|rate|opus|sonnet) limit|limit reached|hit your .*limit", re.I)
 
 
 def claude_bin():
@@ -113,8 +114,14 @@ def sandbox_settings(grants):
     # hooks and config inside a repo would run later outside the sandbox
     deny_write = [os.path.join(w, ".git", x) for w in write for x in ("hooks", "config")]
     deny_write += [g["path"] for g in grants if g["mode"] == "none"]
+    # Claude Code always lets commands write to its shared temp folder: not into what other sessions keep there
+    shared = "%s/claude-%d" % (SHARED_TMP, os.getuid())
+    if os.path.isdir(shared):
+        deny_write += [e.path for e in os.scandir(shared) if e.is_dir(follow_symlinks=False) and literal(e.path)
+                       and not any(tools._inside(pathlib.Path(w), e.path) for w in write)]
     # unsandboxed commands exist only for the ones the user approved: decision() refuses every other one
-    return {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": True,
+    # failIfUnavailable: without bubblewrap or socat Claude Code would only warn and run everything unconfined
+    return {"sandbox": {"enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": True,
                         "filesystem": {"allowWrite": write, "denyWrite": deny_write, "denyRead": deny_read, "allowRead": read},
                         "network": {"allowedDomains": []}},
             "permissions": {"defaultMode": "default"}}
