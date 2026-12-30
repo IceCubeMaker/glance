@@ -299,7 +299,7 @@ class ClaudeCodeRunner(agent.Runner):
             gname = NAMES.get(name, name)
             gargs = dict(args, path=args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("pattern"),
                          url=args.get("url") or args.get("query"))
-            kind, icon, target = classify_tool(gname, gargs)
+            kind, icon, target = classify_tool(gname, gargs, exists=lambda p: not p or (pathlib.Path(self.root or "/") / p).exists())
             if target and (name in FILE_READ or name in FILE_WRITE):
                 target = self._rel(target)
         eid = self.session.new_id()

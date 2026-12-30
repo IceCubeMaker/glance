@@ -30,7 +30,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from glance import events
+from glance import classify, events
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 WEB = HERE / "web"
@@ -523,6 +523,18 @@ def _abs(target, root):
     return os.path.normpath(p)
 
 
+COMMAND_KINDS = {"run", "rebuild", "download", "test", "commit"}
+
+
+def _dest(src, dst, many, root):
+    """Where a moved/copied file ended up: inside `dst` when that is a folder holding it now, else `dst` itself."""
+    to = _abs(dst, root)
+    if not to or not src or any(c in src for c in "*?["):
+        return to
+    inner = os.path.join(to, os.path.basename(os.path.normpath(src)))
+    return inner if many or (os.path.isdir(to) and os.path.lexists(inner)) else to
+
+
 RAW_MAX = 64 << 20
 RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp",
              ".bmp": "image/bmp", ".ico": "image/x-icon", ".avif": "image/avif"}
@@ -569,16 +581,29 @@ def overview():
                 status = "error" if last.get("exit") else "done"
             else:
                 status = "idle"
-            touched, cursor = [], None
+            touched, cursor, fileops = [], None, []
+            ends = {x.get("id"): x for x in evs if x.get("phase") == "end"}
             for e in evs:
-                if e.get("kind") in PATH_KINDS and e.get("phase") == "start":
+                if e.get("kind") in COMMAND_KINDS and e.get("phase") == "start" and (ends.get(e.get("id")) or {}).get("exit") == 0:
+                    # a command that moved, copied or created files: drawn on the map as it happens
+                    for op, src, dst, many in classify.file_ops(e.get("target") or ""):
+                        to = _dest(src, dst, many, root)
+                        if not to:
+                            continue
+                        fileops.append({"op": op, "from": _abs(src, root) if src else None, "to": to,
+                                        "ts": ends[e["id"]]["ts"], "agent": e.get("agent", "main")})
+                        touched.append({"path": to, "kind": "write", "ts": e["ts"], "agent": e.get("agent", "main"), "new": True})
+                        cursor = to
+                elif e.get("kind") in PATH_KINDS and e.get("phase") == "start":
                     pth = _abs(e.get("target"), root)
                     if pth:
                         end = next((x for x in evs[e["seq"]:] if x.get("id") == e.get("id") and x.get("phase") == "end"), None) \
                             if e["kind"] == "write" else None
+                        new = bool(end and end.get("exit") == 0 and (end.get("data") or {}).get("new"))
                         touched.append({"path": pth, "kind": "write" if e["kind"] == "write" else "read", "ts": e["ts"],
-                                        "agent": e.get("agent", "main"),
-                                        "new": bool(end and (end.get("data") or {}).get("new"))})
+                                        "agent": e.get("agent", "main"), "new": new})
+                        if new:
+                            fileops.append({"op": "create", "from": None, "to": pth, "ts": end["ts"], "agent": e.get("agent", "main")})
                         cursor = pth
             if not root and r is not None:
                 root = r.workdir() if (s.meta.get("grants") or []) else None
@@ -651,7 +676,7 @@ def overview():
                     "status": status, "touched": touched[-400:], "action": action, "trail": trail,
                     "identity": s.meta.get("identity", ""), "tasks": tasks, "task_times": times, "current_task": current,
                     "task_changes": changes,
-                    "claims": s.meta.get("claims", []), "talks": talks[-20:],
+                    "claims": s.meta.get("claims", []), "talks": talks[-20:], "fileops": fileops[-30:],
                     "cursor": (cursor or root) if status in ("working", "waiting") else None}
             _overview_cache[s.id] = (key, item)
         out.append(item)

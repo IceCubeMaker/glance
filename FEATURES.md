@@ -30,6 +30,7 @@
 | Agents sidebar: colour per agent, live status, switch without reload, ✕ to stop and release | left |
 | Whole-PC zoomable map from /, folders load as you zoom, system folders included | main area |
 | Agent colours on files/folders they work on; dots for activity inside small folders; pulsing ring per working agent | map |
+| Files on the move: a file an agent moves/copies (`mv`, `git mv`, `cp`) flies along an arc in its colour from its old place (dashed outline left behind; copies draw a dashed arc) to its new one; created files/folders (`write`, `mkdir`, `touch`) and landed files glow with spreading rings and a new/move badge, fading over 8 s; the folders re-list so the tiles really appear and go; `move` icon in the strip | map |
 | Select a file/folder: path, size/entries, Parent, Zoom in, Activity | panel bottom-left of the map |
 | Per-agent access on the fly: No access / Read / Read + write; selected agent's access outlined, rest dimmed; shows "checking the folder…" while saving and errors on failure | panel + map |
 | Read+write exclusive between active agents (also checked when starting an agent) | grants |

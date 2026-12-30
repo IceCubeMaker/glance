@@ -1,6 +1,6 @@
 import unittest
 
-from glance.classify import classify_command, classify_tool, one_way
+from glance.classify import classify_command, classify_tool, file_ops, one_way
 
 
 class CommandKinds(unittest.TestCase):
@@ -139,6 +139,34 @@ class ToolKinds(unittest.TestCase):
         self.assertEqual(classify_tool("spawn_subagent", {"role": "review", "task": "t"})[0], "review")
         self.assertEqual(classify_tool("spawn_subagent", {"task": "t"})[0], "delegate")
         self.assertEqual(classify_tool("ask_user", {})[1], "wait-user")
+
+
+class FileOps(unittest.TestCase):
+    CASES = [
+        ("mv a.txt b.txt", [("move", "a.txt", "b.txt", False)]),
+        ("git mv -f src/x.py lib/", [("move", "src/x.py", "lib/", False)]),
+        ("cp -r a b dir", [("copy", "a", "dir", True), ("copy", "b", "dir", True)]),
+        ("mv -t dir a b", [("move", "a", "dir", True), ("move", "b", "dir", True)]),
+        ("mkdir -p -m 755 x/y && touch x/y/z.md", [("create", None, "x/y", False), ("create", None, "x/y/z.md", False)]),
+        ("touch -r ref.txt new.txt", [("create", None, "new.txt", False)]),
+        ("cd sub && mv -- -odd ok", [("move", "-odd", "ok", False)]),
+        ("bash -c 'mv a b'", [("move", "a", "b", False)]),
+        ("mv onlyone", []),
+        ("ls -la", []),
+        ("echo mv a b", []),
+    ]
+
+    def test_ops(self):
+        for cmd, ops in self.CASES:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(file_ops(cmd), ops)
+
+    def test_icons(self):
+        self.assertEqual(classify_tool("bash", {"command": "mv a b"})[:2], ("run", "move"))
+        self.assertEqual(classify_tool("bash", {"command": "mkdir -p x && touch x/y"})[:2], ("run", "write-new"))
+        self.assertEqual(classify_tool("bash", {"command": "mkdir x && cp a x/"})[1], "move")
+        self.assertEqual(classify_tool("bash", {"command": "mv a b && python3 x.py"})[1], "run")
+        self.assertEqual(classify_tool("bash", {"command": "mv a b && pytest"})[1], "test")
 
 
 if __name__ == "__main__":

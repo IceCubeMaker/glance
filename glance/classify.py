@@ -165,6 +165,66 @@ def classify_command(cmd):
     return best or "run"
 
 
+FILE_PROGS = {"mv": "move", "cp": "copy", "mkdir": "create", "touch": "create"}
+# options of mv/cp/mkdir/touch that take a value (the value is not a path to move)
+OP_VALUE = {"mv": {"-t", "--target-directory", "-S", "--suffix"}, "cp": {"-t", "--target-directory", "-S", "--suffix"},
+            "mkdir": {"-m", "--mode"}, "touch": {"-d", "--date", "-r", "--reference", "-t"}}
+
+
+def file_ops(cmd):
+    """Files a shell line moves, copies or creates: [(op, src, dst, many)] with op "move" | "copy" | "create"
+    (src None), paths as written; `many` = several sources, so dst is a folder they go into."""
+    out = []
+    for seg in segments(cmd):
+        try:
+            w = shlex.split(seg)
+        except ValueError:
+            w = seg.split()
+        if len(w) > 1 and w[0] == "git" and w[1] == "mv":
+            w = w[1:]
+        prog = os.path.basename(w[0]) if w else None
+        op = FILE_PROGS.get(prog)
+        if not op:
+            continue
+        args, into, i, vals = [], None, 1, OP_VALUE[prog]
+        while i < len(w):
+            a = w[i]
+            if a == "--":
+                args += w[i + 1:]
+                break
+            if a.startswith("--target-directory="):
+                into = a.split("=", 1)[1]
+            elif a in vals and i + 1 < len(w):
+                if a in ("-t", "--target-directory") and op != "create":
+                    into = w[i + 1]
+                i += 1
+            elif not a.startswith("-") or a == "-":
+                args.append(a)
+            i += 1
+        if op == "create":
+            out += [("create", None, a, False) for a in args]
+        elif into is not None:
+            out += [(op, a, into, True) for a in args]
+        elif len(args) >= 2:
+            out += [(op, a, args[-1], len(args) > 2) for a in args[:-1]]
+    return out
+
+
+def file_icon(cmd):
+    """The icon for a command that only moves, copies or creates files ("move" / "write-new"), else None."""
+    segs = segments(cmd)
+    if not segs or not file_ops(cmd):
+        return None
+    progs = set()
+    for seg in segs:
+        w = seg.split()
+        p = w[1] if len(w) > 1 and w[0] == "git" else os.path.basename(w[0])
+        if p not in FILE_PROGS:
+            return None
+        progs.add(FILE_PROGS[p])
+    return "write-new" if progs == {"create"} else "move"
+
+
 def one_way(cmd):
     for seg in segments(cmd):
         for pat, why in ONE_WAY:
@@ -187,7 +247,7 @@ def classify_tool(name, args=None, exists=None):
     if name == "bash":
         cmd = args.get("command", "")
         kind = classify_command(cmd)
-        return kind, kind, cmd
+        return kind, (file_icon(cmd) if kind == "run" else None) or kind, cmd
     if name == "fetch":
         return "download", "download", args.get("url")
     if name == "plan":

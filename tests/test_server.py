@@ -144,6 +144,26 @@ class Server(unittest.TestCase):
         self.assertTrue(item["touched"][-1]["new"])
         self.assertEqual(self.req("POST", "/api/grants", {"session": s.id, "grants": []})[0], 409)   # not running here
 
+    def test_overview_file_ops(self):
+        """Moves, copies and creations by commands (and created files) are listed for the map to animate."""
+        root = pathlib.Path(self.tmp.name, "ops")
+        (root / "lib").mkdir(parents=True)
+        (root / "lib" / "a.py").write_text("x")   # after `mv a.py lib`: it is inside lib now
+        s = self.events.create({"title": "t", "root": str(root)})
+        s.emit("start")
+        s.emit("run", "start", id="c1", target="mv a.py lib && mkdir -p docs")
+        s.emit("run", "end", id="c1", exit=0)
+        s.emit("run", "start", id="c2", target="cp b.py c.py")
+        s.emit("run", "end", id="c2", exit=1)   # failed: nothing moved
+        s.emit("run", "start", id="c3", target="mv x y")   # still running
+        s.emit("write", "start", id="w1", target="new.md")
+        s.emit("write", "end", id="w1", exit=0, data={"new": True})
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        ops = [(o["op"], o["from"], o["to"]) for o in item["fileops"]]
+        self.assertEqual(ops, [("move", str(root / "a.py"), str(root / "lib" / "a.py")), ("create", None, str(root / "docs")),
+                               ("create", None, str(root / "new.md"))])
+        self.assertIn(str(root / "lib" / "a.py"), [t["path"] for t in item["touched"]])
+
     def test_sizes_match_du(self):
         """Tiles are sized by disk usage; a folder's measured total equals du's."""
         import subprocess, time as _t

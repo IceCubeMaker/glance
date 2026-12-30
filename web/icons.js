@@ -3,6 +3,7 @@ const ICONS = {
   "explore": '<circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5"/>',
   "write": '<path d="M4 20l1-4.5L16 4.5l3.5 3.5L8.5 19z"/><path d="M14 7l3 3"/>',
   "write-new": '<path d="M13 3H6v18h7"/><path d="M13 3l5 5v4"/><path d="M18 15v6M15 18h6"/>',
+  "move": '<path d="M9 3H4.5v9H9"/><path d="M9 3l2.5 2.5V7"/><path d="M13 12h7.5M17.5 9l3 3-3 3"/><path d="M14 21h5.5v-5"/>',
   "run": '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15H17"/>',
   "rebuild": '<path d="M20 12a8 8 0 0 1-14 5.3M4 12a8 8 0 0 1 14-5.3"/><path d="M18 2.5v4.2h-4.2M6 21.5v-4.2h4.2"/><circle cx="12" cy="12" r="2.5"/>',
   "download": '<path d="M12 3v11.5M7.5 10l4.5 4.5 4.5-4.5M4 16.5V20h16v-3.5"/>',
@@ -23,7 +24,8 @@ const ICONS = {
   "wait-host": '<rect x="4" y="3" width="16" height="7" rx="1.5"/><rect x="4" y="14" width="16" height="7" rx="1.5"/><path d="M8 6.5h.01M8 17.5h.01"/>',
   "claim": '<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>',
   "compact": '<path d="M4 4h16M4 20h16M8 8l4 4 4-4M8 16l4-4 4 4"/>',
-  "folder": '<path d="M3 6.5a1.5 1.5 0 0 1 1.5-1.5h4.3l2 2.2h8.7A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/>',
+  "file": '<path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/>',
+  "folder":'<path d="M3 6.5a1.5 1.5 0 0 1 1.5-1.5h4.3l2 2.2h8.7A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/>',
   "up": '<path d="M12 19V5M6 11l6-6 6 6"/>',
   // world map: devices, servers, repos
   "pc": '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8.5 20h7M12 16v4"/>',

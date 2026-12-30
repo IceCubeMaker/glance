@@ -170,8 +170,15 @@ function createMap(canvas, hooks) {
   }
   function dropSubtree(n) {
     const pre = n.path + "/";
-    nodes.delete(n.path);
-    for (const k of [...nodes.keys()]) if (k.startsWith(pre)) nodes.delete(k);
+    forget(n.path);
+    for (const k of [...nodes.keys()]) if (k.startsWith(pre)) forget(k);
+  }
+  // tiles that just went (a file moved away) keep their place for a moment: a move flies from there
+  const ghosts = new Map();
+  function forget(path) {
+    const n = nodes.get(path);
+    if (n && n.rect) ghosts.set(path, {rect: n.rect, t: performance.now()});
+    nodes.delete(path);
   }
   function boost(n, kids) {
     const want = new Set(wantedChildren(n.path));
@@ -196,22 +203,26 @@ function createMap(canvas, hooks) {
   function reload(n) {
     if (n.state !== "done") return;
     const pre = n.path === "/" ? "/" : n.path + "/";
-    for (const k of [...nodes.keys()]) if (k.startsWith(pre)) nodes.delete(k);
+    for (const k of [...nodes.keys()]) if (k.startsWith(pre)) forget(k);
     n.children = null;
     n.state = "idle";
     load(n);
   }
-  function refreshPaths(paths) {
+  // a path still missing after its folder was listed again (deleted, moved away) is not chased again, unless it is
+  // in `fresh` (just created or moved there)
+  const chased = new Set();
+  function refreshPaths(paths, fresh = []) {
     const stale = new Set();
+    for (const p of fresh) chased.delete(p);
     for (const p of paths) previews.forget(p);
     for (const p of paths) {
-      if (nodes.has(p)) continue;
+      if (nodes.has(p) || chased.has(p)) continue;
       // the deepest listed folder on the way to p
       let q = p;
       while (q !== "/") {
         q = q.slice(0, q.lastIndexOf("/")) || "/";
         const n = nodes.get(q);
-        if (n && n.state === "done") { stale.add(n); break; }
+        if (n && n.state === "done") { stale.add(n); chased.add(p); break; }
         if (n) break;
       }
     }
@@ -259,6 +270,7 @@ function createMap(canvas, hooks) {
     drawTrails(ov);
     drawTalks(ov);
     drawLinks();
+    drawFileOps(ov);
     // each working agent: a badge in its colour on the deepest visible tile holding its current file, showing
     // what it is doing right now, with its last few actions trailing beside it
     for (const c of ov.cursors || []) {
@@ -455,6 +467,74 @@ function createMap(canvas, hooks) {
       g.beginPath(); g.arc(b[0], b[1], 11, 0, Math.PI * 2); g.fillStyle = pal.panel; g.fill(); g.strokeStyle = l.colour; g.stroke();
       drawIcon(l.icon || "folder", b[0], b[1], 14, l.colour);
     }
+  }
+  // files agents just moved, copied or created: a moved file flies along an arc from its old place (left behind as
+  // a dashed outline) to its new one; where a file lands or appears, rings spread and its tile glows in the
+  // agent's colour, fading out over a few seconds
+  const FLY = 1.3, LIFE = 8;
+  function spot(path) {   // [screen rect, exact]: the file's own tile, the place it just left, or its nearest drawn folder
+    const n = nodes.get(path);
+    if (n && hits.includes(n)) return [screenRect(n), true];
+    const gh = ghosts.get(path);
+    if (gh) { const [x, y, w, h] = gh.rect; return [[(x - cam.x) * cam.k, (y - cam.y) * cam.k, w * cam.k, h * cam.k], true]; }
+    const d = deepestDrawn(path);
+    return d ? [screenRect(d), false] : null;
+  }
+  const mid = r => [r[0] + r[2] / 2, r[1] + r[3] / 2];
+  function drawFileOps(ov) {
+    const now = Date.now() / 1000;
+    let live = false;
+    for (const [k, gh] of ghosts) if (performance.now() - gh.t > 15000) ghosts.delete(k);
+    for (const o of ov.fileops || []) {
+      const age = Math.max(0, now - o.ts);
+      if (age > LIFE) continue;
+      const to = spot(o.to);
+      if (!to) continue;
+      live = true;
+      const fade = 1 - age / LIFE, b = mid(to[0]);
+      const land = o.from ? age - FLY : age;
+      if (o.from) {
+        const from = spot(o.from) || to, a = mid(from[0]);
+        if (o.op === "move" && from[1]) {   // where it was
+          const r = from[0];
+          g.globalAlpha = fade; g.strokeStyle = o.colour; g.lineWidth = 1.5; g.setLineDash([4, 4]);
+          g.strokeRect(r[0] + 2, r[1] + 2, Math.max(2, r[2] - 4), Math.max(2, r[3] - 4)); g.setLineDash([]);
+        }
+        const cx = (a[0] + b[0]) / 2, cy = (a[1] + b[1]) / 2 - Math.max(30, Math.hypot(b[0] - a[0], b[1] - a[1]) * 0.3);
+        g.globalAlpha = 0.85 * fade;
+        g.beginPath(); g.moveTo(a[0], a[1]); g.quadraticCurveTo(cx, cy, b[0], b[1]);
+        g.strokeStyle = o.colour; g.lineWidth = 2;
+        if (o.op === "copy") g.setLineDash([6, 5]);
+        g.stroke(); g.setLineDash([]);
+        if (land < 0) {   // the file on its way
+          const t = age / FLY, e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2, u = 1 - e;
+          const px = u * u * a[0] + 2 * u * e * cx + e * e * b[0], py = u * u * a[1] + 2 * u * e * cy + e * e * b[1];
+          g.globalAlpha = 1;
+          g.beginPath(); g.arc(px, py, 13, 0, Math.PI * 2); g.fillStyle = o.colour; g.fill();
+          drawIcon("file", px, py, 17, "#140c0a");
+        }
+      }
+      if (land >= 0) {
+        const r = to[0];
+        if (to[1]) {   // the tile itself glows
+          g.globalAlpha = 0.35 * fade; g.fillStyle = o.colour; g.fillRect(r[0], r[1], r[2], r[3]);
+          g.globalAlpha = fade; g.strokeStyle = o.colour; g.lineWidth = 2.5; g.strokeRect(r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 2);
+        }
+        for (let i = 0; i < 3; i++) {
+          const p = (land - i * 0.3) / 1.1;
+          if (p < 0 || p > 1) continue;
+          g.globalAlpha = 1 - p;
+          g.beginPath(); g.arc(b[0], b[1], 10 + 40 * p, 0, Math.PI * 2); g.strokeStyle = o.colour; g.lineWidth = 3; g.stroke();
+        }
+        g.globalAlpha = Math.min(1, fade * 1.5);
+        const bx = b[0] + 16, by = b[1] - 16;
+        g.beginPath(); g.arc(bx, by, 11, 0, Math.PI * 2); g.fillStyle = pal.panel; g.fill();
+        g.strokeStyle = o.colour; g.lineWidth = 1.5; g.stroke();
+        drawIcon(o.op === "create" ? "write-new" : "move", bx, by, 14, o.colour);
+      }
+      g.globalAlpha = 1;
+    }
+    if (live) setTimeout(() => { dirty = true; schedule(); }, 40);
   }
   function deepestDrawn(path) {
     let best = null;

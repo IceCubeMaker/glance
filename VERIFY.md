@@ -110,6 +110,11 @@ six times. The live test prints INFO instead of checking subtasks when the model
     lacks that command), theme-color equals the theme's bg, and no page errors. `test_web_app_manifest` in
     tests/test_server.py checks the manifest's content type and that every icon has its declared pixel size.
 
+16. File moves/creations on the map, no browser needed (web/map.js under node with a recording canvas and a fake
+    /api/fs): `node tests/js_fileops.js` (13 checks: flight, outline left behind, rings, glowing tile, old tile gone,
+    a vanished path re-listed once only). Unit: `FileOps` in tests/test_classify.py, `test_overview_file_ops` in
+    tests/test_server.py.
+
 Stop the test server by the pid listening on its port (`ss -ltnpH 'sport = :47791'`), not by matching its command line.
 
 Task panel (add box, Add/Enter, Work on tasks never silently dead, draft kept across redraws). Fake provider (part of

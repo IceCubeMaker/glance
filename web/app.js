@@ -7,9 +7,9 @@ const BOOT = window.GLANCE_BOOT || null;
 const UPTO = Q.has("upto") ? +Q.get("upto") : Infinity;
 const COMMAND_KINDS = new Set(["run", "rebuild", "download", "test", "commit"]);
 const AGENT_COLOURS = ["var(--accent)", "var(--teal)", "var(--link)", "var(--info)", "var(--peach)"];
-const LEGEND = ["explore", "write", "write-new", "run", "rebuild", "download", "test", "review", "plan", "delegate",
+const LEGEND = ["explore", "write", "write-new", "move", "run", "rebuild", "download", "test", "review", "plan", "delegate",
   "commit", "say", "wait-model", "wait-command", "wait-user", "gate", "error", "loop", "done"];
-const NAMES = {"explore": "reading / searching", "write": "editing code", "write-new": "creating a file",
+const NAMES = {"explore": "reading / searching", "write": "editing code", "write-new": "creating a file", "move": "moving / copying files",
   "run": "running a command", "rebuild": "rebuilding", "download": "downloading", "test": "testing",
   "review": "reviewing", "plan": "planning", "delegate": "delegating to a subagent", "commit": "committing",
   "say": "model message", "wait-model": "waiting for the model", "wait-command": "waiting on a command",
@@ -106,7 +106,7 @@ function accessOf(path, grants, colour) {
 
 function overlay() {
   // every agent you have not deleted: its claims filled in its colour, its access outlined in its colour
-  const claims = new Map(), anc = new Map(), outlines = new Map(), cursors = [], trails = [], talks = [];
+  const claims = new Map(), anc = new Map(), outlines = new Map(), cursors = [], trails = [], talks = [], fileops = [];
   const addAnc = (p, c) => { if (!anc.has(p)) anc.set(p, new Set()); anc.get(p).add(c); };
   const agents = OV.filter(s => !s.closed);
   const pos = {};
@@ -125,11 +125,12 @@ function overlay() {
     if (steps.length > 1 && (s.status === "working" || s.status === "waiting" || s.id === sessionId)) trails.push({colour: c, steps});
     if (s.cursor) cursors.push({path: s.cursor, colour: c, icon: s.action, trail: s.trail, label: s.current_task ? "#" + s.current_task : ""});
     pos[s.id] = s.cursor || (s.touched.length ? s.touched[s.touched.length - 1].path : null);
+    for (const o of s.fileops || []) fileops.push(Object.assign({colour: c}, o, {ts: opSeen.get(s.id + o.ts + o.to) || o.ts}));
   }
   for (const s of agents) for (const k of s.talks || []) for (const to of k.to) {
     talks.push({file: k.file, fromPath: pos[s.id], toPath: pos[to], colour: colourOf(s), pending: k.pending, granted: k.granted, ts: k.ts});
   }
-  return {claims, anc, outlines, cursors, trails, talks};
+  return {claims, anc, outlines, cursors, trails, talks, fileops};
 }
 
 // ---------- agents sidebar ----------
@@ -170,14 +171,31 @@ async function refreshOverview() {
   renderSelPanel();
   renderAgentPanel();
   if (MAP) {
+    // file operations new since the last look are animated from now (the server's clock may differ from this one)
+    const fresh = [];
+    for (const s of OV) for (const o of s.fileops || []) {
+      const k = s.id + o.ts + o.to;
+      if (!opSeen.has(k)) { opSeen.set(k, overviewSeen ? Date.now() / 1000 : o.ts); fresh.push(o.to); }
+    }
+    overviewSeen = true;
     // files agents created after their folder was listed: list that folder again
-    MAP.refreshPaths([].concat(...OV.filter(s => s.active || s.id === sessionId).map(s => s.touched.map(t => t.path))));
+    MAP.refreshPaths([].concat(...OV.filter(s => s.active || s.id === sessionId).map(s => s.touched.map(t => t.path))), fresh);
+    // files moved away since: once the map has flown them over, list the folder they left again so the old tile goes
+    for (const s of OV) for (const o of s.fileops || []) {
+      const key = s.id + o.ts + o.from;
+      if (o.op !== "move" || !o.from || movesSeen.has(key)) continue;
+      movesSeen.add(key);
+      const dir = o.from.slice(0, o.from.lastIndexOf("/")) || "/";
+      if (Date.now() / 1000 - opSeen.get(s.id + o.ts + o.to) < 60) setTimeout(() => MAP.reloadPath(dir), 1800);
+    }
     MAP.redraw();
   }
   const s = current();
   if (s) S.meta = Object.assign({}, S.meta, {title: s.title, provider: s.provider, model: s.model, root: s.root});
   schedule();
 }
+const movesSeen = new Set(), opSeen = new Map();
+let overviewSeen = false;
 let ovTimer = null;
 function refreshSoon() { clearTimeout(ovTimer); ovTimer = setTimeout(refreshOverview, 250); }
 
