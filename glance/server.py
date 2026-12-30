@@ -530,12 +530,13 @@ RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", "
 
 def _write_events():
     """Every recent session's write events, tagged with the session and its project root (for preview marks)."""
+    from glance import agent
     out = []
     for meta in events.list_sessions()[:60]:
         s = events.get(meta.get("id"))
         if s is None:
             continue
-        root = s.meta.get("root")
+        root = s.meta.get("root") or (agent.workdir_of(s.meta) if s.meta.get("grants") else None)
         for e in s.events:
             if e.get("kind") == "write":
                 out.append(dict(e, session=s.id, data=dict(e.get("data") or {}, root=root)))
@@ -569,6 +570,9 @@ def overview():
                 status = "error" if last.get("exit") else "done"
             else:
                 status = "idle"
+            # relative targets are relative to where the agent works (a grants-only session has no root of its own)
+            if not root and s.meta.get("grants"):
+                root = agent.workdir_of(s.meta)
             touched, cursor = [], None
             for e in evs:
                 if e.get("kind") in PATH_KINDS and e.get("phase") == "start":
@@ -580,8 +584,6 @@ def overview():
                                         "agent": e.get("agent", "main"),
                                         "new": bool(end and (end.get("data") or {}).get("new"))})
                         cursor = pth
-            if not root and r is not None:
-                root = r.workdir() if (s.meta.get("grants") or []) else None
             # what the agent is doing right now (icon on its dot on the map) and its last few actions
             open_evs = [e for e in evs if e.get("phase") == "start" and e.get("id") not in ended]
             acts = [e for e in evs if e.get("phase") != "end" and e.get("kind") not in ("wait-model", "start", "done", "access")]

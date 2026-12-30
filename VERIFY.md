@@ -76,6 +76,10 @@ browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope
     Servers: the same test opens a reachable server's /home over ssh and checks /root/.ssh is refused (INFO when no
     server answers); unit tests/test_remote.py runs the real remote program locally and through a fake ssh.
 
+13. UI glitches (starts no model): `python3 tests/e2e_ui_glitches.py http://127.0.0.1:PORT OUT` — names of tiles reaching
+    past the map's left edge stay in view, map drag/double-click/select-all paint no sidebar or top-bar text, the Identity
+    box shows its whole text. Agent footsteps for grants-only sessions: `python3 -m unittest tests.test_server -k relative`.
+
 All browser suites in one go (scratch server on :47797, needs Dory awake): `bash tests/all-e2e.sh`, expect ALL PASS
 six times. The live test prints INFO instead of checking subtasks when the model skipped `plan`.
 

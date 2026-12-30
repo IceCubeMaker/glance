@@ -358,24 +358,26 @@ function createMap(canvas, hooks) {
     // so where nested folders share a corner only the outer name shows); below 10 px a name is noise
     const pill = open && head * 0.85 < 11;
     const fs = pill ? 11 : open ? Math.min(16, head * 0.85) : Math.min(15, h * 0.22, w / 5.5);
-    if (fs >= 10 && w > 36) {   // queued: placed after the whole tree, outer names first (see placeLabels)
+    // a tile reaching past the canvas edge keeps its name on the part still in view
+    const lx = Math.max(x, 0), lw = Math.min(x + w, cw) - lx;
+    if (fs >= 10 && lw > 36) {   // queued: placed after the whole tree, outer names first (see placeLabels)
       const font = (n.dir ? "600 " : "") + fs + "px system-ui, sans-serif";
       g.font = font;
       let label = n.path === "/" ? "/  (this PC)" : n.name + (n.dir && n.path[0] !== "@" ? "/" : "") + (dv && !dv.online ? "  (offline)" : "");
-      if (g.measureText(label).width > w - 8) {   // cut to what really fits, with an ellipsis
+      if (g.measureText(label).width > lw - 8) {   // cut to what really fits, with an ellipsis
         let lo = 1, hi = label.length;
-        while (lo < hi) { const m = (lo + hi + 1) >> 1; if (g.measureText(label.slice(0, m) + "…").width <= w - 8) lo = m; else hi = m - 1; }
+        while (lo < hi) { const m = (lo + hi + 1) >> 1; if (g.measureText(label.slice(0, m) + "…").width <= lw - 8) lo = m; else hi = m - 1; }
         label = label.slice(0, lo) + "…";
       }
       const tw = g.measureText(label).width;
       const colour = n.info.protected || n.info.net ? pal.warn : t ? "#140c0a" : dv ? (dv.online ? pal.fg : pal.sub) : (n.dir || pill ? pal.fg : pal.sub);
       const ty = y + (pill ? 3 : open ? Math.max(2, (head - fs) / 2 + 1) : 3);
       let tag = "";
-      if (!open && h > fs * 3 && w > 60)
+      if (!open && h > fs * 3 && lw > 60)
         tag = n.info.protected ? "protected" : n.info.net ? "network mount" : n.info.virtual ? "system (virtual)"
           : n.state === "loading" || n.state === "queued" ? "…" : n.state === "error" ? String(n.error) : "";
-      labels.push({depth, text: label, font, fs, colour, pill, x: x + 4, y: ty, box: [x + 1, ty - 2, Math.min(w - 2, tw + 8), fs + 5],
-                   tag: tag.slice(0, Math.floor((w - 8) / (fs * 0.5))), tagFont: Math.max(9, fs - 2) + "px system-ui, sans-serif"});
+      labels.push({depth, text: label, font, fs, colour, pill, x: lx + 4, y: ty, box: [lx + 1, ty - 2, Math.min(lw - 2, tw + 8), fs + 5],
+                   tag: tag.slice(0, Math.floor((lw - 8) / (fs * 0.5))), tagFont: Math.max(9, fs - 2) + "px system-ui, sans-serif"});
     }
     if (!n.dir && !dv && n.path[0] === "/" && w > 160 && h > 100 && !n.info.protected && !n.info.link && !n.info.more)
       previews.draw(g, previews.want(n), x, y, w, h, pal, sessionColour);
@@ -557,6 +559,7 @@ function createMap(canvas, hooks) {
   const local = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   canvas.addEventListener("pointerdown", e => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.pointerType === "mouse") { e.preventDefault(); canvas.focus(); }   // a drag pans the map; it must not select the page's text
     canvas.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, local(e));
     if (pts.size === 1) drag = {x: e.clientX, y: e.clientY, cam: {...cam}, moved: false};

@@ -38,6 +38,22 @@ report with PASS or FAIL followed by the evidence."""
 MAX_STEPS = {"main": 80, "sub": 40}
 
 
+def workdir_of(meta):
+    """Where the agent's commands start: the session folder if it is still granted, else the first
+    read+write grant, else the first grant (a file grant: its folder), else /tmp."""
+    grants = tools.normalize_grants(meta["grants"]) if "grants" in meta else []
+    if "grants" not in meta and meta.get("root"):
+        return meta["root"]
+    root = meta.get("root")
+    if root and tools.grant_for(pathlib.Path(root), grants):
+        return root
+    for mode in ("rw", "ro"):
+        for g in grants:
+            if g["mode"] == mode:
+                return g["path"] if os.path.isdir(g["path"]) else os.path.dirname(g["path"])
+    return "/tmp"
+
+
 class Stopped(Exception):
     pass
 
@@ -219,20 +235,7 @@ class Runner:
         self.main = Agent(self, "main", SYSTEM)
 
     def workdir(self):
-        """Where the agent's commands start: the session folder if it is still granted, else the first
-        read+write grant, else the first grant (a file grant: its folder), else /tmp."""
-        meta = self.session.meta
-        grants = tools.normalize_grants(meta["grants"]) if "grants" in meta else []
-        if "grants" not in meta and meta.get("root"):
-            return meta["root"]
-        root = meta.get("root")
-        if root and tools.grant_for(pathlib.Path(root), grants):
-            return root
-        for mode in ("rw", "ro"):
-            for g in grants:
-                if g["mode"] == mode:
-                    return g["path"] if os.path.isdir(g["path"]) else os.path.dirname(g["path"])
-        return "/tmp"
+        return workdir_of(self.session.meta)
 
     # --- turns ---
     def say(self, text):

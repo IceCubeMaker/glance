@@ -144,6 +144,34 @@ class Server(unittest.TestCase):
         self.assertTrue(item["touched"][-1]["new"])
         self.assertEqual(self.req("POST", "/api/grants", {"session": s.id, "grants": []})[0], 409)   # not running here
 
+    def test_overview_relative_paths_of_grants_only_session(self):
+        """A grants-only session (no root, like one started from New): its relative targets land in the folder the
+        running agent works in, not under /, so its badge and footsteps sit on the files it really touches."""
+        from glance import agent
+        base = pathlib.Path(self.tmp.name, "gonly")
+        (base / "web").mkdir(parents=True)
+        s = self.events.create({"title": "g", "grants": [{"path": str(base), "mode": "rw"}]})
+        s.emit("start")
+
+        class Runner:
+            busy = True
+            def workdir(self):
+                return str(base)
+        agent.runners[s.id] = Runner()
+        try:
+            s.emit("explore", "start", id="r1", target="web/map.js")
+            s.emit("write", "start", id="w1", target="web/app.js")
+            s.emit("write", "end", id="w1", exit=0, data={"new": False})
+            item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+            self.assertEqual([t["path"] for t in item["touched"]], [str(base / "web/map.js"), str(base / "web/app.js")])
+            self.assertEqual(item["cursor"], str(base / "web/app.js"))
+            self.assertIn(str(base), [w["data"]["root"] for w in self.server._write_events() if w["session"] == s.id])
+        finally:
+            agent.runners.pop(s.id, None)
+        # glance restarted (no runner): the footsteps stay where they were
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual([t["path"] for t in item["touched"]], [str(base / "web/map.js"), str(base / "web/app.js")])
+
     def test_sizes_match_du(self):
         """Tiles are sized by disk usage; a folder's measured total equals du's."""
         import subprocess, time as _t

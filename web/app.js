@@ -257,7 +257,7 @@ function renderAgentPanel(force) {
   box.querySelectorAll(".title, .identity, .tx textarea").forEach(i => {
     i.oninput = () => { markDirty(); autosize(i); };
   });
-  box.querySelectorAll(".tx textarea, .add-task textarea").forEach(autosize);
+  box.querySelectorAll(".identity, .tx textarea, .add-task textarea").forEach(autosize);
   box.querySelector(".save").onclick = () => save();
   box.querySelectorAll(".tasks > li").forEach(li => {
     const i = +li.dataset.i;
