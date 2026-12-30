@@ -374,6 +374,302 @@ def gate_end_decision(sid):
     return None
 
 
+QUESTION = (
+    "Which of these fixes should I apply to the failing permissions test? "
+    "Please pick the option that keeps the phone layout usable on small screens, "
+    "and note that the answer is recorded in the session log so you can change your mind "
+    "later if the harness behaves differently than expected."
+)
+ASK_OPTIONS = [
+    ("yes/no", ["yes", "no"]),
+    (
+        "6 long labels",
+        [
+            (
+                "Apply fix %d to the attention card layout and verify every viewport and the drawer"
+                % i
+            )[:70]
+            for i in range(1, 7)
+        ],
+    ),
+    (
+        "12 medium labels",
+        [
+            ("Choice %02d: keep the question readable on small screens" % i)[:30]
+            for i in range(1, 13)
+        ],
+    ),
+]
+GATE_COMMANDS = [
+    ("short command", "rm -rf /tmp/one"),
+    (
+        "40-path rm -rf",
+        "rm -rf "
+        + " ".join(
+            "/home/user/projects/work/folder-%02d/subfolder-%02d/file.txt" % (i, i)
+            for i in range(40)
+        ),
+    ),
+    ("400-letter word without spaces", "rm -rf /tmp/" + "a" * 400),
+]
+
+
+def make_ask_session(title, question, options):
+    sid = "phone-ask-" + uuid.uuid4().hex[:8]
+    staging = tempfile.mkdtemp(prefix="glance-stage-")
+    try:
+        os.environ["GLANCE_STATE"] = staging
+        s = events.create(
+            {"title": title, "provider": "claude-code", "model": "haiku", "grants": []},
+            sid,
+        )
+        s.emit("start")
+        s.emit(
+            "ask",
+            "start",
+            id="a1",
+            icon="wait-user",
+            detail=question,
+            data={"options": options},
+        )
+    finally:
+        os.environ["GLANCE_STATE"] = STATE_DIR
+    os.makedirs(os.path.join(STATE_DIR, "sessions"), exist_ok=True)
+    os.rename(
+        os.path.join(staging, "sessions", sid), os.path.join(STATE_DIR, "sessions", sid)
+    )
+    shutil.rmtree(staging, ignore_errors=True)
+    return sid
+
+
+def ask_end_answer(sid):
+    path = os.path.join(STATE_DIR, "sessions", sid, "events.jsonl")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                ev.get("kind") == "ask"
+                and ev.get("phase") == "end"
+                and ev.get("id") == "a1"
+            ):
+                return (ev.get("data") or {}).get("answer")
+    return None
+
+
+def ask_what(p):
+    return p.js("""(() => {
+        const box = document.getElementById('attention');
+        const w = box.querySelector('.what');
+        const b = w.querySelector('b');
+        const r = w.getBoundingClientRect();
+        const cs = getComputedStyle(b);
+        const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.35;
+        return {w: r.width, h: r.height, lh: lh, lines: Math.floor((w.clientHeight + 2) / lh),
+                fully: w.scrollHeight <= w.clientHeight + 2,
+                scrollX: w.scrollWidth - w.clientWidth, text: b.textContent};
+    })()""")
+
+
+def ask_reach(p):
+    return p.js("""(() => {
+        const box = document.getElementById('attention');
+        const btns = box.querySelector('.btns');
+        const br = btns.getBoundingClientRect();
+        const cr = box.getBoundingClientRect();
+        const out = {controls: [], btnsW: br.width, card: [cr.left, cr.top, cr.right, cr.bottom],
+                     noHScroll: document.documentElement.scrollWidth <= window.innerWidth,
+                     cardNoHScroll: box.scrollWidth <= box.clientWidth + 2};
+        for (const c of Array.from(btns.querySelectorAll('button, input'))) {
+            c.scrollIntoView({block: 'nearest'});
+            const r = c.getBoundingClientRect();
+            const b = btns.getBoundingClientRect();
+            const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            out.controls.push({
+                text: c.textContent || c.placeholder,
+                inside: r.left >= -1 && r.top >= -1 && r.right <= window.innerWidth + 1
+                        && r.bottom <= window.innerHeight + 1,
+                inBtns: r.top >= b.top - 1 && r.bottom <= b.bottom + 1,
+                hit: !!(el && (el === c || c.contains(el))),
+                w: r.width, h: r.height, noWrapOverflow: c.scrollWidth <= c.clientWidth + 2,
+            });
+        }
+        return out;
+    })()""")
+
+
+def set_view(p, width, height, mobile):
+    p.call(
+        "Emulation.setDeviceMetricsOverride",
+        width=width,
+        height=height,
+        deviceScaleFactor=2 if mobile else 1,
+        mobile=mobile,
+    )
+    p.call(
+        "Emulation.setTouchEmulationEnabled",
+        enabled=mobile,
+        **({"maxTouchPoints": 5} if mobile else {}),
+    )
+
+
+def test_ask_view(p, label, width, height, mobile, drawer_open):
+    set_view(p, width, height, mobile)
+    for opt_label, options in ASK_OPTIONS:
+        sid = make_ask_session("ask " + label + " " + opt_label, QUESTION, options)
+        p.call("Page.navigate", url=BASE + "/?session=" + sid)
+        shown = p.wait(
+            "(() => { const b = document.getElementById('attention');"
+            " return !!(b && !b.hidden && b.querySelector('.what b')); })()",
+            15,
+        )
+        tag = label + " / " + opt_label
+        check("ask card shown: " + tag, shown)
+        if not shown:
+            collect_errs(p)
+            continue
+        if drawer_open:
+            p.js("document.body.classList.add('drawer-open'), true")
+        time.sleep(0.2)
+        q = ask_what(p)
+        check(
+            "question at least 200px wide and readable: " + tag,
+            q["w"] >= 200
+            and (q["fully"] or q["lines"] >= 3)
+            and q["scrollX"] <= 2
+            and q["text"] == QUESTION,
+            q,
+        )
+        r = ask_reach(p)
+        check(
+            "every option, input and send reachable and hit: " + tag,
+            len(r["controls"]) == len(options) + 2
+            and all(
+                c["inside"]
+                and c["inBtns"]
+                and c["hit"]
+                and c["noWrapOverflow"]
+                and c["w"] <= r["btnsW"] + 1
+                for c in r["controls"]
+            ),
+            r,
+        )
+        check(
+            "ask card inside viewport, no horizontal scroll: " + tag,
+            r["card"][0] >= -1
+            and r["card"][1] >= 0
+            and r["card"][2] <= width + 1
+            and r["card"][3] <= height
+            and r["noHScroll"]
+            and r["cardNoHScroll"],
+            r,
+        )
+        if mobile and opt_label == "12 medium labels":
+            answer = options[-1]
+            p.js(
+                "document.querySelector('#attention [data-a=%s]').scrollIntoView({block: 'nearest'}), true"
+                % json.dumps(answer)
+            )
+            tap(p, "#attention [data-a=%s]" % json.dumps(answer))
+            ended = None
+            for _ in range(30):
+                ended = ask_end_answer(sid)
+                if ended is not None:
+                    break
+                time.sleep(0.2)
+            check(
+                "tapping an option at phone size writes ask end with that answer",
+                ended == answer,
+                ended,
+            )
+        collect_errs(p)
+
+
+def trigger_error(p):
+    p.js("""(() => {
+        window.__origFetch = window.fetch;
+        window.fetch = function(url, opts) {
+            const u = typeof url === 'string' ? url : (url && url.url) || '';
+            if (u.indexOf('/api/answer') !== -1) return Promise.resolve(new Response(
+                JSON.stringify({error: 'simulated refusal from server'}),
+                {status: 409, headers: {'Content-Type': 'application/json'}}));
+            return window.__origFetch.apply(window, arguments);
+        };
+        document.querySelector('#attention [data-d="approve"]').click();
+        return true;
+    })()""")
+    ok = p.wait("!!document.querySelector('#attention .err')", 3)
+    p.js("window.fetch = window.__origFetch, true")
+    return ok
+
+
+def test_gate_view(p, label, width, height, mobile, drawer_open):
+    set_view(p, width, height, mobile)
+    for cmd_label, cmd in GATE_COMMANDS:
+        sid = make_gate_session("gate " + label + " " + cmd_label, cmd)
+        p.call("Page.navigate", url=BASE + "/?session=" + sid)
+        shown = p.wait(
+            "(() => { const b = document.getElementById('attention');"
+            " return !!(b && !b.hidden && b.querySelector('[data-d=\"approve\"]')) })()",
+            15,
+        )
+        tag = label + " / " + cmd_label
+        check("gate card shown: " + tag, shown)
+        if not shown:
+            collect_errs(p)
+            continue
+        if drawer_open:
+            p.js("document.body.classList.add('drawer-open'), true")
+        time.sleep(0.2)
+        cf = card_fits(p)
+        check(
+            "gate buttons visible without scrolling: " + tag,
+            cf["approve"]["inside"]
+            and cf["approve"]["hit"]
+            and cf["deny"]["inside"]
+            and cf["deny"]["hit"]
+            and (not mobile or (cf["approve"]["h"] >= 44 and cf["deny"]["h"] >= 44)),
+            cf,
+        )
+        check(
+            "gate card without error inside viewport: " + tag,
+            cf["card"][0] >= -1
+            and cf["card"][1] >= 0
+            and cf["card"][2] <= width + 1
+            and cf["card"][3] <= height
+            and no_hscroll(p),
+            cf["card"],
+        )
+        check("gate error shown: " + tag, trigger_error(p))
+        ef = err_fits(p)
+        cf = card_fits(p)
+        check(
+            "gate error and buttons visible without scrolling: " + tag,
+            ef["exists"]
+            and ef["inside"]
+            and ef["hit"]
+            and cf["approve"]["inside"]
+            and cf["approve"]["hit"]
+            and cf["deny"]["inside"]
+            and cf["deny"]["hit"],
+            {"err": ef, "card": cf},
+        )
+        check(
+            "gate card with error inside viewport: " + tag,
+            cf["card"][0] >= -1
+            and cf["card"][1] >= 0
+            and cf["card"][2] <= width + 1
+            and cf["card"][3] <= height
+            and no_hscroll(p),
+            cf["card"],
+        )
+        collect_errs(p)
+
+
 def test_gate_card(p):
     long_paths = "rm -rf " + " ".join(
         "/home/user/projects/work/folder-%02d/subfolder-%02d/file.txt" % (i, i)
@@ -638,6 +934,113 @@ def test_desktop_gate(p):
     collect_errs(p)
 
 
+def drawer_rect(p):
+    return p.js("""(() => {
+        const d = document.getElementById('drawer');
+        const r = d.getBoundingClientRect();
+        return {hidden: d.hidden, left: r.left, right: r.right, width: r.width,
+                open: document.body.classList.contains('drawer-open')};
+    })()""")
+
+
+def open_drawer(p):
+    p.js(
+        "document.body.classList.add('drawer-open'),"
+        " document.getElementById('drawer').hidden = false, true"
+    )
+    time.sleep(0.2)
+
+
+def test_desktop_drawer(p):
+    for width, height in [(1600, 1000), (1100, 700), (800, 700)]:
+        set_view(p, width, height, False)
+        size_tag = "%dx%d with drawer open" % (width, height)
+        for opt_label, options in ASK_OPTIONS:
+            sid = make_ask_session(
+                "drawer ask " + size_tag + " " + opt_label, QUESTION, options
+            )
+            p.call("Page.navigate", url=BASE + "/?session=" + sid)
+            shown = p.wait(
+                "(() => { const b = document.getElementById('attention');"
+                " return !!(b && !b.hidden && b.querySelector('.what b')); })()",
+                15,
+            )
+            tag = "ask (%s) at %s" % (opt_label, size_tag)
+            check("drawer position: card shown: " + tag, shown)
+            if not shown:
+                collect_errs(p)
+                continue
+            open_drawer(p)
+            dr = drawer_rect(p)
+            r = ask_reach(p)
+            if width == 1600:
+                check(
+                    "ask card right edge <= drawer left edge: " + tag,
+                    dr["open"]
+                    and not dr["hidden"]
+                    and dr["width"] > 0
+                    and r["card"][2] <= dr["left"] + 1,
+                    {"card": r["card"], "drawer": dr},
+                )
+            else:
+                check(
+                    "ask card inside window and buttons reachable: " + tag,
+                    r["card"][0] >= -1
+                    and r["card"][1] >= 0
+                    and r["card"][2] <= width + 1
+                    and r["card"][3] <= height
+                    and len(r["controls"]) == len(options) + 2
+                    and all(
+                        c["inside"] and c["inBtns"] and c["hit"] and c["noWrapOverflow"]
+                        for c in r["controls"]
+                    )
+                    and r["noHScroll"]
+                    and r["cardNoHScroll"],
+                    {"card": r["card"], "controls": r["controls"], "drawer": dr},
+                )
+            collect_errs(p)
+        for cmd_label, cmd in GATE_COMMANDS[:2]:
+            sid = make_gate_session("drawer gate " + size_tag + " " + cmd_label, cmd)
+            p.call("Page.navigate", url=BASE + "/?session=" + sid)
+            shown = p.wait(
+                "(() => { const b = document.getElementById('attention');"
+                " return !!(b && !b.hidden && b.querySelector('[data-d=\"approve\"]')) })()",
+                15,
+            )
+            tag = "Approve (%s) at %s" % (cmd_label, size_tag)
+            check("drawer position: card shown: " + tag, shown)
+            if not shown:
+                collect_errs(p)
+                continue
+            open_drawer(p)
+            dr = drawer_rect(p)
+            cf = card_fits(p)
+            if width == 1600:
+                check(
+                    "Approve card right edge <= drawer left edge: " + tag,
+                    dr["open"]
+                    and not dr["hidden"]
+                    and dr["width"] > 0
+                    and cf["card"][2] <= dr["left"] + 1,
+                    {"card": cf["card"], "drawer": dr},
+                )
+            else:
+                check(
+                    "Approve card inside window and buttons reachable: " + tag,
+                    cf["card"][0] >= -1
+                    and cf["card"][1] >= 0
+                    and cf["card"][2] <= width + 1
+                    and cf["card"][3] <= height
+                    and cf["approve"]["inside"]
+                    and cf["approve"]["hit"]
+                    and cf["deny"]["inside"]
+                    and cf["deny"]["hit"]
+                    and no_hscroll(p),
+                    {"card": cf, "drawer": dr},
+                )
+            collect_errs(p)
+
+
 def main():
     chrome, p = launch(OUT)
     try:
@@ -666,6 +1069,27 @@ def main():
             test_desktop_gate(p)
         except Exception as e:
             check("desktop gate checks ran without an exception", False, repr(e))
+        try:
+            test_desktop_drawer(p)
+        except Exception as e:
+            check(
+                "desktop drawer position checks ran without an exception",
+                False,
+                repr(e),
+            )
+        try:
+            test_ask_view(p, "phone 390x664", 390, 664, True, False)
+            test_ask_view(p, "desktop 1100x700", 1100, 700, False, False)
+            test_ask_view(p, "desktop 1600x1000", 1600, 1000, False, False)
+            test_ask_view(p, "desktop 1100x700 drawer-open", 1100, 700, False, True)
+            test_ask_view(p, "desktop 1600x1000 drawer-open", 1600, 1000, False, True)
+            test_gate_view(p, "phone 390x664", 390, 664, True, False)
+            test_gate_view(p, "desktop 1100x700", 1100, 700, False, False)
+            test_gate_view(p, "desktop 1600x1000", 1600, 1000, False, False)
+            test_gate_view(p, "desktop 1100x700 drawer-open", 1100, 700, False, True)
+            test_gate_view(p, "desktop 1600x1000 drawer-open", 1600, 1000, False, True)
+        except Exception as e:
+            check("new layout checks ran without an exception", False, repr(e))
         check("no page errors across all pages", all_errs == [], all_errs)
     finally:
         chrome.kill()
