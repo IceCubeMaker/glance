@@ -1,0 +1,479 @@
+"""Claude Code as an agent engine: glance runs the user's own `claude` CLI headless, so the work is done
+under their Claude subscription login (no API key; glance never touches the login itself).
+
+glance is Claude Code's host (stream-json on stdin/stdout):
+  - a PreToolUse hook answers every tool call before it runs: file tools must fall inside the agent's grants
+    (and ask other agents for files they claimed), exactly like glance's own tools;
+  - Bash runs in Claude Code's sandbox, built from the grants: reads only in granted folders (plus the system
+    runtime), writes only in read+write ones; network hosts are asked for one by one (can_use_tool) and
+    allowed unless they are this PC or the LAN/tailnet, like glance's own sandbox;
+  - everything Claude Code does is turned into glance events (tiles, icons, waits, subagents, plan).
+One `claude` process per agent stays up across turns; it is restarted (resuming the same conversation) when
+the access it was started with no longer matches the grants, and after Stop.
+"""
+import ipaddress
+import json
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import threading
+import urllib.parse
+
+from glance import agent, providers, tools
+from glance.classify import classify_command, classify_tool, one_way
+
+# the built-in tools an agent gets; everything else (MCP, skills, cron, worktrees, other sessions) is off
+TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebFetch", "WebSearch", "Task", "TodoWrite", "NotebookEdit"]
+FILE_READ = {"Read": "file_path", "Glob": "path", "Grep": "path"}
+FILE_WRITE = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebook_path"}
+NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit": "edit", "NotebookEdit": "edit",
+         "Bash": "bash", "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "plan"}
+# glance's own tools offered to Claude Code (an in-process MCP server answered over the same stdin/stdout)
+GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks", "ask_user")]
+MCP_PREFIX = "mcp__glance__"
+SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
+folders the user granted; a refused tool call means no access: say what you need instead of working around it.
+Mark the user's numbered tasks with the glance tasks tool (doing when you start one, done when it is finished); ask the
+user with the glance ask_user tool when you need a decision."""
+
+
+def claude_bin():
+    return shutil.which("claude")
+
+
+def narrowed(old, new):
+    """True when the new grants take away anything the old ones gave (removed, no-access cut-out, read+write
+    made read-only, a narrower grant inside a wider one): the running sandbox is too wide for them."""
+    old_keys = {(g["path"], g["mode"]) for g in old}
+    if any(k not in {(g["path"], g["mode"]) for g in new} for k in old_keys):
+        return True
+    for g in new:
+        if (g["path"], g["mode"]) in old_keys:
+            continue
+        if g["mode"] == "none" or any(tools._inside(pathlib.Path(g["path"]), o["path"]) for o in old):
+            return True
+    return False
+
+
+def _mcp_reply(mid, result=None, error=None):
+    out = {"jsonrpc": "2.0", "id": mid}
+    if error:
+        out["error"] = {"code": -32601, "message": error}
+    else:
+        out["result"] = result if result is not None else {}
+    return out
+
+
+def subscription_env():
+    """The environment for claude without API credentials, so it runs on the user's subscription login."""
+    return {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")}
+
+
+def local_host(host):
+    """This PC, the LAN or the tailnet: never reachable from an agent's commands."""
+    h = (host or "").strip("[]").lower()
+    if h in ("localhost", "") or h.endswith((".local", ".lan", ".internal", ".ts.net", ".localhost")):
+        return True
+    try:
+        ips = [ipaddress.ip_address(h)]
+    except ValueError:
+        try:   # a name that points at this PC or the LAN counts as local (e.g. 127.0.0.1.nip.io)
+            ips = [ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(h, None)]
+        except (OSError, ValueError, UnicodeError):
+            return False   # does not resolve: nothing to reach
+    return any(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+               or ip in ipaddress.ip_network("100.64.0.0/10") for ip in ips)
+
+
+GLOB_CHARS = set("*?[]{}")
+
+
+def literal(path):
+    """Grant paths go into Claude Code's sandbox lists, which read glob characters: such paths are left out
+    (Bash cannot reach them; the file tools still can)."""
+    return not (set(path) & GLOB_CHARS)
+
+
+def sandbox_settings(grants):
+    """Claude Code settings that confine Bash to the grants (the file tools are checked by the hook)."""
+    grants = tools.normalize_grants(grants)
+    # + Claude Code's network proxy socket, which sits in /tmp (denied below)
+    read = [g["path"] for g in grants if g["mode"] in ("ro", "rw") and literal(g["path"])] + ["/tmp/claude-http-*.sock"]
+    write = [g["path"] for g in grants if g["mode"] == "rw" and literal(g["path"])]
+    deny_read = [os.path.expanduser("~")] + tools.SHARED_TOPS + [g["path"] for g in grants if g["mode"] == "none"]
+    deny_read += [str(p) for group in tools.hidden_paths() for p in group]
+    # hooks and config inside a repo would run later outside the sandbox
+    deny_write = [os.path.join(w, ".git", x) for w in write for x in ("hooks", "config")]
+    deny_write += [g["path"] for g in grants if g["mode"] == "none"]
+    return {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+                        "filesystem": {"allowWrite": write, "denyWrite": deny_write, "denyRead": deny_read, "allowRead": read},
+                        "network": {"allowedDomains": []}},
+            "permissions": {"defaultMode": "default"}}
+
+
+class ClaudeCodeRunner(agent.Runner):
+    def __init__(self, session, provider, root=None):
+        super().__init__(session, provider, root)
+        self.proc = None
+        self.proc_grants = None       # the grants the running process was started with
+        self.wlock = threading.Lock()
+        self.tools = {}               # tool_use_id -> (event id, kind, agent)
+        self.before = {}              # tool_use_id -> (path, content before, created) for write diffs
+        self.subagents = {}           # Task tool_use_id -> glance agent id
+        self.waiting = None           # open wait-model event id
+        self.nreq = 0
+
+    # ---------- the process ----------
+    def grants(self):
+        meta = self.session.meta
+        return tools.normalize_grants(meta["grants"]) if "grants" in meta else [{"path": str(self.root), "mode": "rw"}]
+
+    def _spawn(self):
+        exe = claude_bin()
+        if not exe:
+            raise RuntimeError("the claude command is not installed")
+        self.root = self.workdir()
+        g = self.grants()
+        cmd = [exe, "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
+               "--permission-prompt-tool", "stdio", "--model", self.provider.model,
+               "--setting-sources", "", "--strict-mcp-config", "--tools", ",".join(TOOLS),
+               "--mcp-config", json.dumps({"mcpServers": {"glance": {"type": "sdk", "name": "glance"}}}),
+               "--settings", json.dumps(sandbox_settings(g)),
+               "--append-system-prompt", SYSTEM_EXTRA + self.brief_text()]
+        for x in g:
+            if x["mode"] != "none" and os.path.isdir(x["path"]) and x["path"] != self.root:
+                cmd += ["--add-dir", x["path"]]
+        if self.session.meta.get("cc_session"):
+            cmd += ["--resume", self.session.meta["cc_session"]]
+        self.proc = subprocess.Popen(cmd, cwd=self.root, env=subscription_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.proc_grants = g
+        self.brief_seen = self.brief_version
+        threading.Thread(target=self._drain_stderr, args=(self.proc,), daemon=True).start()
+        self._send({"type": "control_request", "request_id": "init", "request": {
+            "subtype": "initialize", "hooks": {"PreToolUse": [{"matcher": None, "hookCallbackIds": ["pre"]}]}}})
+
+    def _drain_stderr(self, proc):
+        tail = []
+        for line in proc.stderr:
+            tail = (tail + [line.rstrip()])[-20:]
+        proc.stderr_tail = "\n".join(tail)
+
+    def _send(self, obj, proc=None):
+        proc = proc or self.proc
+        with self.wlock:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+    def _kill(self):
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if p:
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except (OSError, ValueError):
+                    pass
+
+    def stop(self):
+        super().stop()
+        self._kill()
+
+    # ---------- a turn ----------
+    def _turn(self, text):
+        final, ok = "", False
+        try:
+            if self.session.events and self.session.events[-1]["kind"] == "done":
+                self.session.emit("start", data=dict(self.session.meta, prompt=text))
+            if self.proc and (self.proc.poll() is not None or self.proc_grants != self.grants()
+                              or self.brief_seen != self.brief_version):
+                self._kill()
+            if not self.proc:
+                self._spawn()
+            final, ok = self._run(text)
+        except Exception as e:  # keep the session usable
+            if not self.stopping:
+                self.session.emit("error", detail="harness error: %s: %s" % (type(e).__name__, e))
+        finally:
+            self._close_wait()
+            for eid, kind, ag in self.tools.values():   # tools cut off by Stop or a crash
+                self.session.emit(kind, "end", agent=ag, id=eid, exit=1, data={"output": "stopped"})
+            self.tools.clear()
+            with self.lock:
+                self.busy = False
+                if self.stopping:
+                    final, ok = "stopped by the user", False
+                self.session.emit("done", detail=final or None, exit=0 if ok else 1)
+
+    def _run(self, text):
+        self._send({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None,
+                    "session_id": self.session.meta.get("cc_session") or "default"})
+        self._open_wait("main")
+        proc = self.proc
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            res = self._handle(msg)
+            if res is not None:
+                return res
+        if self.stopping:
+            return "stopped by the user", False
+        proc.wait()
+        raise RuntimeError("claude exited (%s): %s" % (proc.returncode, getattr(proc, "stderr_tail", "")[-600:]))
+
+    def _agent(self, msg):
+        return self.subagents.get(msg.get("parent_tool_use_id"), "main")
+
+    def _open_wait(self, ag):
+        self._close_wait()
+        self.waiting = (self.session.new_id(), ag)
+        self.session.emit("wait-model", "start", agent=ag, id=self.waiting[0], icon="wait-model")
+
+    def _close_wait(self, usage=None):
+        if self.waiting:
+            eid, ag = self.waiting
+            self.waiting = None
+            self.session.emit("wait-model", "end", agent=ag, id=eid, exit=0, data={"usage": usage} if usage else None)
+
+    def _handle(self, msg):
+        t = msg.get("type")
+        if t == "system" and msg.get("subtype") == "init":
+            if msg.get("session_id") and self.session.meta.get("cc_session") != msg["session_id"]:
+                self.session.meta["cc_session"] = msg["session_id"]
+                self.session.save_meta()
+        elif t == "assistant":
+            ag = self._agent(msg)
+            m = msg.get("message") or {}
+            self._close_wait(m.get("usage"))
+            for block in m.get("content") or []:
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    self.session.emit("say", agent=ag, detail=block["text"])
+                elif block.get("type") == "tool_use":
+                    self._tool_start(ag, block)
+        elif t == "user":
+            ag = self._agent(msg)
+            content = (msg.get("message") or {}).get("content")
+            for block in content if isinstance(content, list) else []:
+                if block.get("type") == "tool_result":
+                    self._tool_end(block)
+            self._open_wait(ag)
+        elif t == "control_request":
+            threading.Thread(target=self._control, args=(msg, self.proc), daemon=True).start()
+        elif t == "rate_limit_event":
+            info = msg.get("rate_limit_info") or {}
+            if info.get("status") not in (None, "allowed", "allowed_warning"):
+                self.session.emit("error", detail="Claude subscription limit reached (%s)" % info.get("rateLimitType"))
+        elif t == "result":
+            self._close_wait()
+            text = msg.get("result") or ""
+            return text, not msg.get("is_error") and msg.get("subtype") == "success"
+        return None
+
+    # ---------- tool events ----------
+    def _tool_start(self, ag, block):
+        name, args, tid = block.get("name"), block.get("input") or {}, block.get("id")
+        if (name or "").startswith(MCP_PREFIX):
+            return   # tasks / ask_user emit their own events
+        if name == "TodoWrite":
+            steps = [{"text": str(x.get("content") or "")[:200],
+                      "state": {"completed": "done", "in_progress": "doing"}.get(x.get("status"), "todo")}
+                     for x in args.get("todos") or []]
+            self.session.emit("plan", agent=ag, data={"steps": steps})
+            self.attach_plan(steps)
+            return
+        if name == "Task":
+            sub = "sub-" + str(tid)[-6:]
+            self.subagents[tid] = sub
+            kind = "review" if "review" in (args.get("subagent_type") or "").lower() else "delegate"
+            icon, target = kind, args.get("description") or args.get("prompt", "")[:120]
+        else:
+            gname = NAMES.get(name, name)
+            gargs = dict(args, path=args.get("file_path") or args.get("notebook_path") or args.get("path") or args.get("pattern"),
+                         url=args.get("url") or args.get("query"))
+            kind, icon, target = classify_tool(gname, gargs)
+            if target and (name in FILE_READ or name in FILE_WRITE):
+                target = self._rel(target)
+        eid = self.session.new_id()
+        self.session.emit(kind, "start", agent=ag, id=eid, icon=icon, target=target)
+        self.tools[tid] = (eid, kind, ag)
+        if name in FILE_WRITE:   # the file before, for the diff when the tool is done
+            path = args.get(FILE_WRITE[name]) or ""
+            try:
+                self.before[tid] = (path, pathlib.Path(path).read_text(errors="replace"), False)
+            except FileNotFoundError:
+                self.before[tid] = (path, "", True)
+            except (OSError, ValueError):
+                pass
+
+    def _tool_end(self, block):
+        got = self.tools.pop(block.get("tool_use_id"), None)
+        if not got:
+            return
+        eid, kind, ag = got
+        out = block.get("content")
+        if isinstance(out, list):
+            out = "\n".join(x.get("text", "") for x in out if isinstance(x, dict))
+        data = {"output": tools.clip(str(out or ""), tools.MAX_EVENT_OUTPUT)}
+        before = self.before.pop(block.get("tool_use_id"), None)
+        if before and not block.get("is_error"):   # what the tool really changed, like glance's own write/edit
+            path, old, new = before
+            try:
+                content = pathlib.Path(path).read_text(errors="replace")
+                diff, adds, dels = tools._diff(old, content, self._rel(path))
+                data.update(adds=adds, dels=dels, new=new, lines=content.count("\n") + 1, diff=diff,
+                            path=str(pathlib.Path(path).resolve()))
+            except (OSError, ValueError):
+                pass
+        self.session.emit(kind, "end", agent=ag, id=eid, exit=1 if block.get("is_error") else 0, data=data)
+
+    def _rel(self, p):
+        try:
+            return str(pathlib.Path(p).resolve().relative_to(pathlib.Path(self.root).resolve()))
+        except (ValueError, OSError, TypeError):
+            return p
+
+    # ---------- answering Claude Code ----------
+    def _control(self, msg, proc=None):
+        req, rid = msg.get("request") or {}, msg.get("request_id")
+        try:
+            if req.get("subtype") == "hook_callback":
+                resp = self._pre_tool(req.get("input") or {})
+            elif req.get("subtype") == "can_use_tool":
+                resp = self._can_use(req)
+            elif req.get("subtype") == "mcp_message":
+                resp = {"mcp_response": self._mcp(req.get("message") or {})}
+            else:
+                resp = {}
+            out = {"subtype": "success", "request_id": rid, "response": resp}
+        except Exception as e:
+            out = {"subtype": "error", "request_id": rid, "error": "%s: %s" % (type(e).__name__, e)}
+        try:
+            self._send({"type": "control_response", "response": out}, proc)   # to the process that asked
+        except (OSError, ValueError, AttributeError):
+            pass   # the process is gone (Stop)
+
+    def _ctx(self, ag):
+        return tools.Ctx(self.session, ag, self.root, claims=agent.Claims(self, ag), grants=self.grants,
+                         waiter=lambda kind, fields: self.wait_for_answer(ag, kind, fields), stopped=lambda: self.stopping)
+
+    def decision(self, name, args, ag="main"):
+        """None = allowed, else the reason it is refused. Blocks while a gate or a claim question is open."""
+        if self.stopping:
+            return "stopped by the user"
+        if name in ("%stasks" % MCP_PREFIX, "%sask_user" % MCP_PREFIX):
+            return None
+        if name not in TOOLS:
+            return "tool %s is not available in glance" % name
+        ctx = self._ctx(ag)
+        try:
+            if name in FILE_READ:
+                p = args.get(FILE_READ[name]) or str(self.root)
+                full = ctx.path(p)
+                if name == "Glob":
+                    pat = str(args.get("pattern") or "")
+                    folders = pat.rsplit("/", 1)[0] if "/" in pat else ""
+                    if set(folders) & set("{}[]\\"):   # {a,/abs} or [.][.] could hide a way out of the grants
+                        return "glob patterns may use {..} and [..] only in the last part (the file name)"
+                    if ".." in pathlib.PurePath(pat).parts:
+                        return "glob patterns cannot go up with .."
+                    if pat.startswith(("/", "~")):   # an absolute pattern: its fixed part must be readable
+                        fixed = []
+                        for part in pathlib.PurePath(os.path.expanduser(pat)).parts:
+                            if set(part) & GLOB_CHARS:
+                                break
+                            fixed.append(part)
+                        ctx.path(str(pathlib.PurePath(*fixed)))
+                if name == "Read":
+                    ctx.claim_if_free(full)
+            elif name in FILE_WRITE:
+                full = ctx.path(args.get(FILE_WRITE[name]) or "", write=True)
+                ctx.permit(full, self.last_say())
+                ctx.claim(full)
+            elif name == "Bash":
+                if narrowed(self.proc_grants or [], self.grants()):
+                    return "the user changed your access; commands run again in your next turn (stop here and say so)"
+                cmd = args.get("command") or ""
+                if one_way(cmd):
+                    ans = self.wait_for_answer(ag, "gate", {"icon": classify_command(cmd), "target": cmd,
+                                                            "detail": "can't be undone: allow it?"})
+                    if (ans or {}).get("decision") != "allow":
+                        return "the user denied this command"
+            elif name == "WebFetch":
+                url = str(args.get("url") or "")
+                if "\\" in url or "@" in url.split("?", 1)[0].split("#", 1)[0]:
+                    return "URLs with a backslash or user@ are not fetched (parsers disagree on their host)"
+                if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+                    return "only http and https URLs are fetched"
+                host = urllib.parse.urlsplit(url).hostname or ""
+                if not host or local_host(host):
+                    return "%s is this PC or the local network, which agents cannot reach" % (host or "that address")
+        except tools.ToolError as e:
+            return str(e)
+        return None
+
+    def _mcp(self, m):
+        """glance's tasks/ask_user as an MCP server inside this process (Claude Code's "sdk" server type)."""
+        method, mid = m.get("method"), m.get("id")
+        if method == "initialize":
+            return _mcp_reply(mid, {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                                    "capabilities": {"tools": {}}, "serverInfo": {"name": "glance", "version": "1"}})
+        if method == "tools/list":
+            return _mcp_reply(mid, {"tools": [{"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]}
+                                              for t in GLANCE_TOOLS]})
+        if method == "tools/call":
+            p = m.get("params") or {}
+            if p.get("name") not in {t["name"] for t in GLANCE_TOOLS}:
+                return _mcp_reply(mid, error="unknown tool %s" % p.get("name"))
+            ctx = self._ctx("main")
+            ctx.brief = self
+            text, err = tools.run(ctx, p["name"], p.get("arguments") or {})
+            return _mcp_reply(mid, {"content": [{"type": "text", "text": text}], "isError": bool(err)})
+        if mid is None:   # notifications
+            return _mcp_reply(None)
+        return _mcp_reply(mid, error="unsupported method %s" % method)
+
+    def _pre_tool(self, inp):
+        ag = self.subagents.get(inp.get("parent_tool_use_id") or "", "main")
+        why = self.decision(inp.get("tool_name"), inp.get("tool_input") or {}, ag)
+        out = {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow"}
+        if why:
+            out["permissionDecisionReason"] = "glance: " + why
+        return {"hookSpecificOutput": out}
+
+    def _can_use(self, req):
+        name, args = req.get("tool_name"), req.get("input") or {}
+        if name == "SandboxNetworkAccess":
+            host = str(args.get("host") or "")
+            if local_host(host):
+                return {"behavior": "deny", "message": "glance: %s is this PC or the local network, which agents cannot reach" % host}
+            return {"behavior": "allow", "updatedInput": args}
+        why = self.decision(name, args)
+        if why:
+            return {"behavior": "deny", "message": "glance: " + why}
+        return {"behavior": "allow", "updatedInput": args}
+
+
+def one_shot(model, prompt, timeout=120):
+    """One answer from Claude Code with no tools (claim decisions, compaction)."""
+    exe = claude_bin()
+    if not exe:
+        raise providers.ProviderError("the claude command is not installed")
+    r = subprocess.run([exe, "-p", "--output-format", "json", "--model", model, "--tools", "", "--setting-sources", "",
+                        "--strict-mcp-config", "--no-session-persistence"], input=prompt, capture_output=True,
+                       text=True, timeout=timeout, env=subscription_env(), cwd="/tmp")
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        raise providers.ProviderError("claude failed: %s" % (r.stderr or r.stdout)[-400:])
+    if data.get("is_error"):
+        raise providers.ProviderError("claude: %s" % data.get("result"))
+    return providers.Reply(text=data.get("result") or "", usage=data.get("usage"))

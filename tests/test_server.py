@@ -1,0 +1,215 @@
+import http.client
+import json
+import os
+import pathlib
+import re
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+
+class Server(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = cls.tmp.name
+        from glance import events, server
+        events._sessions.clear()
+        cls.events, cls.server = events, server
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.httpd.daemon_threads = True
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.tmp.cleanup()
+
+    def req(self, method, path, body=None, headers=None, raw=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = {"X-Glance": "1", "Content-Type": "application/json"}
+        h.update(headers or {})
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        out = r.status, r.read()
+        c.close()
+        return out
+
+    def session(self):
+        s = self.events.create({"title": "t", "root": self.tmp.name})
+        s.emit("start")
+        return s
+
+    def test_host_and_origin_checked(self):
+        """DNS rebinding: a page on another name pointing at 127.0.0.1 must not reach the API."""
+        ok = "127.0.0.1:%d" % self.port
+        self.assertEqual(self.req("GET", "/api/sessions", headers={"Host": ok})[0], 200)
+        self.assertEqual(self.req("GET", "/api/sessions", headers={"Host": "localhost:%d" % self.port})[0], 200)
+        self.assertEqual(self.req("GET", "/api/sessions", headers={"Host": "evil.com"})[0], 403)
+        self.assertEqual(self.req("GET", "/api/sessions", headers={"Host": "127.0.0.1:1"})[0], 403)
+        self.assertEqual(self.req("POST", "/api/run", {"root": "/tmp", "provider": "x", "prompt": "y"},
+                                  headers={"Host": "evil.com:%d" % self.port})[0], 403)
+        self.assertEqual(self.req("POST", "/api/answer", {}, headers={"Host": ok, "Origin": "http://evil.com"})[0], 403)
+        self.assertEqual(self.req("POST", "/api/answer", {}, headers={"Host": ok, "Origin": "http://" + ok})[0], 404)
+
+    def test_preview_of_a_bad_path_answers(self):
+        """The map's "+N more" tile has a NUL in its path: the preview must answer, not kill the handler."""
+        import urllib.parse
+        status, body = self.req("GET", "/api/preview?path=" + urllib.parse.quote(self.tmp.name + "/\x00more"))
+        self.assertEqual(status, 400)
+        self.assertIn(b"error", body)
+
+    def test_folder_picker_api(self):
+        base = pathlib.Path(self.tmp.name, "pick")
+        (base / "alpha" / ".git").mkdir(parents=True)
+        (base / "beta").mkdir()
+        (base / ".dot").mkdir()
+        (base / "file.txt").write_text("x")
+        code, body = self.req("GET", "/api/dirs?path=" + str(base))
+        d = json.loads(body)
+        self.assertEqual(code, 200)
+        self.assertEqual([e["name"] for e in d["entries"]], ["alpha", "beta"])
+        self.assertEqual([e["git"] for e in d["entries"]], [True, False])
+        self.assertEqual(d["parent"], str(base.parent))
+        self.assertTrue(any(s["label"] == "Home" for s in d["shortcuts"]))
+        d = json.loads(self.req("GET", "/api/dirs?hidden=1&path=" + str(base))[1])
+        self.assertIn(".dot", [e["name"] for e in d["entries"]])
+        self.assertEqual(self.req("GET", "/api/dirs?path=/nonexistent/x")[0], 404)
+        # protected folders never list, and never show up as entries
+        ssh = pathlib.Path(os.path.expanduser("~/.ssh"))
+        if ssh.is_dir():
+            self.assertEqual(self.req("GET", "/api/dirs?path=" + str(ssh))[0], 403)
+            code, body = self.req("GET", "/api/dirs?hidden=1")   # the real home, incl. its network mounts
+            self.assertEqual(code, 200, body)
+            self.assertNotIn(".ssh", [e["name"] for e in json.loads(body)["entries"]])
+        ok = json.loads(self.req("GET", "/api/checkroot?path=" + str(base / "beta"))[1])
+        self.assertEqual(ok, {"ok": True, "path": str((base / "beta").resolve())})
+        bad = json.loads(self.req("GET", "/api/checkroot?path=/etc")[1])
+        self.assertFalse(bad["ok"])
+        self.assertIn("system folder", bad["error"])
+        self.assertEqual(self.req("GET", "/api/dirs", headers={"Host": "evil.com"})[0], 403)
+
+    def test_folder_picker_never_hangs_on_network_mounts(self):
+        """sshfs/autofs mounts in ~: listed without probing; a dead folder times out in 4 s."""
+        from glance import tools
+        base = pathlib.Path(self.tmp.name, "nm")
+        (base / "net").mkdir(parents=True)
+        (base / "local").mkdir()
+        real = tools.net_mounts
+        tools.net_mounts = lambda: {str(base / "net")}
+        try:
+            d = json.loads(self.req("GET", "/api/dirs?path=" + str(base))[1])
+            self.assertEqual({e["name"]: e.get("net", False) for e in d["entries"]}, {"local": False, "net": True})
+            bad = json.loads(self.req("GET", "/api/checkroot?path=" + str(base / "net" / "x"))[1])
+            self.assertIn("network mount", bad["error"])
+        finally:
+            tools.net_mounts = real
+        # a folder whose listing hangs answers 504 after the time limit instead of blocking
+        import time as _t
+        real_scandir = os.scandir
+        os.scandir = lambda p: (_t.sleep(6), real_scandir(p))[1]
+        try:
+            t0 = _t.time()
+            code, body = self.req("GET", "/api/dirs?path=" + str(base))
+        finally:
+            os.scandir = real_scandir
+        self.assertEqual(code, 504)
+        self.assertLess(_t.time() - t0, 5.5)
+
+    def test_fs_and_overview(self):
+        base = pathlib.Path(self.tmp.name, "fsv")
+        (base / "d").mkdir(parents=True)
+        (base / "f.txt").write_text("hello")
+        d = json.loads(self.req("GET", "/api/fs?path=" + str(base))[1])
+        names = {e["name"]: e for e in d["entries"]}
+        self.assertTrue(names["d"]["dir"])
+        self.assertEqual(names["d"]["n"], 0)
+        self.assertEqual(names["f.txt"]["size"], 5)
+        root = json.loads(self.req("GET", "/api/fs?path=/")[1])
+        self.assertIn("nix", [e["name"] for e in root["entries"]])
+        ssh = os.path.expanduser("~/.ssh")
+        if os.path.isdir(ssh):
+            self.assertEqual(self.req("GET", "/api/fs?path=" + ssh)[0], 403)
+        s = self.session()
+        s.meta["grants"] = [{"path": str(base), "mode": "rw"}]
+        s.emit("write", "start", id="w1", target="f.txt")
+        s.emit("write", "end", id="w1", exit=0, data={"new": True})
+        ov = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}
+        item = ov[s.id]
+        self.assertEqual(item["grants"], [{"path": str(base), "mode": "rw"}])
+        self.assertEqual(item["touched"][-1]["path"], os.path.join(self.tmp.name, "f.txt"))
+        self.assertTrue(item["touched"][-1]["new"])
+        self.assertEqual(self.req("POST", "/api/grants", {"session": s.id, "grants": []})[0], 409)   # not running here
+
+    def test_sizes_match_du(self):
+        """Tiles are sized by disk usage; a folder's measured total equals du's."""
+        import subprocess, time as _t
+        from glance import fsview
+        fsview.CACHE = pathlib.Path(self.tmp.name, "sizes.json")
+        base = pathlib.Path(self.tmp.name, "du")
+        (base / "a" / "b").mkdir(parents=True)
+        (base / "a" / "big.bin").write_bytes(b"x" * 300000)
+        (base / "a" / "b" / "s.txt").write_text("hi")
+        (base / "f.txt").write_bytes(b"y" * 5000)
+        os.link(base / "a" / "big.bin", base / "a" / "hard.bin")     # counted once, like du
+        first = {e["name"]: e for e in fsview.list_dir(str(base))["entries"]}
+        self.assertTrue(first["a"].get("measuring"))
+        for _ in range(100):   # measured before anything queued earlier (e.g. "/" from another test)
+            d = fsview.list_dir(str(base))
+            if not d["measuring"]:
+                break
+            _t.sleep(0.1)
+        self.assertFalse(d["measuring"], "the folder in view was not measured first")
+        got = {e["name"]: e["used"] for e in d["entries"]}
+        du = int(subprocess.run(["du", "-s", "-B1", str(base / "a")], capture_output=True, text=True).stdout.split()[0])
+        self.assertEqual(got["a"], du)
+        self.assertEqual(got["f.txt"], os.stat(base / "f.txt").st_blocks * 512)
+
+    def test_static_traversal(self):
+        self.assertEqual(self.req("GET", "/web/app.js")[0], 200)
+        for p in ("/web/../glance/server.py", "/web/%2e%2e/glance/server.py", "/web/..%2fglance%2fserver.py", "/web/"):
+            self.assertEqual(self.req("GET", p)[0], 404, p)
+
+    def test_bad_input_gets_an_answer(self):
+        s = self.session()
+        self.assertEqual(self.req("GET", "/api/events?session=%s&after=x" % s.id)[0], 400)
+        self.assertEqual(self.req("POST", "/api/answer", raw=b"{}", headers={"Content-Length": "abc"})[0], 400)
+        self.assertEqual(self.req("POST", "/api/answer", body=[])[0], 400)
+        self.assertEqual(self.req("POST", "/api/answer", raw=b"{nope")[0], 400)
+        self.assertEqual(self.req("POST", "/api/answer", body={}, headers={"X-Glance": "0"})[0], 403)
+
+    def test_gate_accepts_only_approve_or_deny(self):
+        s = self.session()
+        s.emit("gate", "start", id="g1", target="git push")
+        self.assertEqual(self.req("POST", "/api/answer", {"session": s.id, "id": "g1", "decision": "banana"})[0], 400)
+        self.assertEqual(s.open_events()[0]["id"], "g1")
+        self.assertEqual(self.req("POST", "/api/answer", {"session": s.id, "id": "g1", "decision": "approve"})[0], 200)
+        self.assertEqual(s.events[-1]["data"], {"decision": "approve"})
+        # already closed: a second answer cannot change it
+        self.assertEqual(self.req("POST", "/api/answer", {"session": s.id, "id": "g1", "decision": "deny"})[0], 409)
+
+    def test_ask_needs_an_answer(self):
+        s = self.session()
+        s.emit("ask", "start", id="a1", detail="deploy?")
+        self.assertEqual(self.req("POST", "/api/answer", {"session": s.id, "id": "a1", "answer": "  "})[0], 400)
+        self.assertEqual(self.req("POST", "/api/answer", {"session": s.id, "id": "a1", "answer": "Not now"})[0], 200)
+        self.assertEqual(s.events[-1]["data"], {"answer": "Not now"})
+
+    def test_snap_boot_cannot_break_out_of_script(self):
+        s = self.session()
+        evil = "</script><script>alert(1)</script><!--<script>"
+        s.emit("say", detail=evil)
+        code, page = self.req("GET", "/?snap=1&session=%s" % s.id)
+        self.assertEqual(code, 200)
+        page = page.decode()
+        boot = re.search(r"<script>window\.GLANCE_BOOT=(.*?)</script>", page, re.S).group(1)
+        self.assertNotIn("</", boot)
+        self.assertNotIn("<!--", boot)
+        self.assertEqual(json.loads(boot)["events"][-1]["detail"], evil)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,105 @@
+# Verifying glance
+
+All from the repo root. Use a scratch state dir and a spare port; never your own browser session. Commands below wrap
+browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope -p MemoryMax=…` does the same); drop it if you have none.
+
+1. Unit tests (classifier, event log, server guards, tools, sandbox escapes, agent loop with a scripted model).
+   Run once with pasta on PATH (sandboxed network) and once without (no network in the sandbox):
+
+       P=$(nix build --no-link --print-out-paths nixpkgs#passt); PATH=$P/bin:$PATH python3 -m unittest discover -s tests -t .
+       python3 -m unittest discover -s tests -t .
+
+2. Static screenshots of any moment of the demo (`snap=1` embeds the events so the page is complete on load;
+   `upto=N` cuts the session after event N: 25 = error, 34 = looping, 47 = review subagent, 57 = question):
+
+       export GLANCE_STATE=/tmp/glance-test/state
+       python3 -m glance.server --port 47791 --replay fixtures/demo.jsonl --instant &
+       SID=$(curl -s localhost:47791/api/sessions | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["id"])')
+       /etc/nixos/scripts/capped-run.sh -m 900M -- chromium --headless=new --disable-gpu --no-sandbox \
+         --user-data-dir=/tmp/glance-test/chr --hide-scrollbars --window-size=1600,1000 \
+         --screenshot=/tmp/glance-test/shot.png "http://127.0.0.1:47791/?snap=1&session=$SID&upto=34"
+
+3. Live click-through (SSE stream, hourglass, drawer on tile/station/test, Deny on the gate). Start the replay in
+   real time (no --instant, speed 1 so the 5 s rebuild shows the hourglass), then:
+
+       /etc/nixos/scripts/capped-run.sh -m 1200M -- nix-shell -p 'python3.withPackages(p:[p.websocket-client])' \
+         --run "python3 tests/e2e_cdp.py http://127.0.0.1:47791 $SID /tmp/glance-test/e2e"
+
+   Expect `ALL PASS`; screenshots in /tmp/glance-test/e2e/.
+
+4. Real agent through the UI (costs model calls; default = free OpenRouter Nemotron). Start a plain server
+   (no --replay) on a spare port and an empty scratch git repo, then:
+
+       /etc/nixos/scripts/capped-run.sh -m 1200M -- nix-shell -p 'python3.withPackages(p:[p.websocket-client])' \
+         --run "python3 tests/e2e_live.py http://127.0.0.1:47791 /tmp/glance-scratch2 /tmp/glance-test/live [provider model]"
+
+   Checks the New dialog (bad folder error, real start), file/command tiles from a real run, a second turn via
+   the say box, and Stop killing a running `sleep 120`. Free models get rate-limited: a FAIL with 429 in the
+   session's error events is the provider, rerun later or pick another model.
+
+5. Provider check without the UI (which ones answer with tool calls right now):
+
+       python3 -c "from glance import providers as P; print(P.get('gemini','gemini-flash-latest').chat([{'role':'user','content':'Use read on a.txt'}], [{'name':'read','description':'Read','parameters':{'type':'object','properties':{'path':{'type':'string'}},'required':['path']}}]).tool_calls)"
+
+6. Headless on another machine (REMOTE=user@host, Debian or any Linux with nix; when this one is short of RAM; never in
+   the user's session), here with a local OpenAI-compatible model the remote reaches on 127.0.0.1:18081 (the providers
+   override file points the `dory` entry there):
+
+       rsync -a --delete --exclude __pycache__ tools/glance/ $REMOTE:/tmp/glance-run/
+       scp tests/remote/env.sh $REMOTE:/tmp/glance-run-env.sh; scp tests/remote/live.sh $REMOTE:/tmp/glance-run-live.sh
+       echo '{"dory": {"base_url": "http://127.0.0.1:18081/v1"}}' | ssh $REMOTE 'cat > /tmp/glance-run-providers.json'
+       ssh $REMOTE 'chmod +x /tmp/glance-run-*.sh; systemd-run --user --scope -q -p MemoryMax=2500M /tmp/glance-run-env.sh /tmp/glance-run-live.sh dory dory'
+
+   env.sh pulls python+websocket-client, bubblewrap, passt, chromium, git, iproute2 from nixpkgs (a non-NixOS
+   nix needs the explicit flake ref). Screenshots: $REMOTE:/tmp/glance-run-out/live/. Unit tests there:
+   `ssh $REMOTE 'cd /tmp/glance-run && /tmp/glance-run-env.sh python3 -m unittest discover -s tests -t .'`
+
+7. Folder picker click-through (needs a target folder two levels under /tmp, e.g. /tmp/glance-pick/inner):
+
+       python3 tests/e2e_browse.py http://127.0.0.1:PORT /tmp/glance-pick/inner /tmp/glance-test/browse
+
+8. Model dropdown: `python3 tests/e2e_models.py http://127.0.0.1:PORT /tmp/glance-test/models` (7 checks).
+
+9. Agents + whole-PC map + access (two REAL agents; Dory recommended):
+   `python3 tests/e2e_map.py http://127.0.0.1:PORT /tmp/glance-maptest/w /tmp/glance-maptest/out dory dory` (21 checks,
+   incl. reading canvas pixels for the agent colour).
+
+10. Delete confirm survives the 2 s sidebar redraw: `python3 tests/e2e_delete.py http://127.0.0.1:PORT OUT`; saved layout:
+    `python3 tests/e2e_layout.py http://127.0.0.1:PORT OUT` (needs a replay server). WASD + Q/E keys are in e2e_map.
+
+12. World map (real machine data, starts no agent): `python3 tests/e2e_world.py http://127.0.0.1:PORT OUT` — areas match
+    /api/fs?path=@/servers|@/devices|@/github, router panel, World / Whole PC buttons; screenshots world*.png.
+    Unit: tests/test_world.py (parsers on canned output, world paths never grantable).
+    Servers: the same test opens a reachable server's /home over ssh and checks /root/.ssh is refused (INFO when no
+    server answers); unit tests/test_remote.py runs the real remote program locally and through a fake ssh.
+
+All browser suites in one go (scratch server on :47797, needs Dory awake): `bash tests/all-e2e.sh`, expect ALL PASS
+six times. The live test prints INFO instead of checking subtasks when the model skipped `plan`.
+
+11. Packaging (a NixOS module using this flake): build your system with `--impure` if it reads machine files outside the flake (machine/
+    files are read from /etc/nixos by absolute path); check sw/bin/glance{,-app}, sw/share/applications/glance.desktop,
+    etc/systemd/user/glance.service (not in default.target.wants). Then run the BUILT wrapper as a transient unit with
+    the service PATH and point the live test at it:
+
+        systemd-run --user --unit=glance-pkgtest --collect -p Environment=PATH=/run/wrappers/bin:/etc/profiles/per-user/%u/bin:/run/current-system/sw/bin \
+          -p Environment=GLANCE_STATE=/tmp/glance-pkgtest/state $TOP/sw/bin/glance --port 47798
+        python3 tests/e2e_live.py http://127.0.0.1:47798 /tmp/glance-pkgtest/scratch /tmp/glance-pkgtest/live dory dory
+
+    App window: headless sway (`nix-shell -p sway`, WLR_BACKENDS=headless) + brave with its OWN --user-data-dir (else it
+    hands off to the running Brave on the live screen); the window's app_id must equal StartupWMClass in glance.desktop.
+
+13. Claude Code agents (your subscription; Haiku keeps it cheap). Unit, with a fake `claude` speaking the stream-json
+    host protocol: `python3 -m unittest tests.test_claudecode`. Real CLI without the UI (grants, sandbox, network):
+
+        GLANCE_STATE=/tmp/cc-gstate python3 -c "from glance import agent; s = agent.start('/tmp/cc-glance', 'claude-code', 'haiku', 'TASK')"
+
+    then read the session's events. Through the UI: `python3 tests/e2e_live.py URL SCRATCH OUT claude-code haiku`.
+    Gotchas: the sandbox's denyRead of /tmp also hides Claude Code's proxy socket (/tmp/claude-http-*.sock), which
+    must stay in allowRead or every fetch fails with "Proxy CONNECT aborted"; inside the sandbox /tmp is private, so
+    an "escaped" write to /tmp only lands there (check the real disk, not the command's exit code).
+
+14. Readability of the map (labels, contrast): `python3 tests/shot.py URL OUT.png 1100x700` (the world at a small window
+    size) and `python3 tests/shot.py URL OUT.png 1600x1000 /home/alice` (zoomed in), then look at both: no name drawn over
+    another, every area and open folder named, no specks. A plain `chromium --screenshot` fires before folders load.
+
+Stop the test server by the pid listening on its port (`ss -ltnpH 'sport = :47791'`), not by matching its command line.

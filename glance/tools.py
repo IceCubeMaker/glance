@@ -1,0 +1,993 @@
+"""The agent's tools. Each one emits its own start/end events (that is what the views draw) and returns the
+text the model gets back. Paths are relative to the session root; writes outside the root are refused.
+
+run(ctx, name, args) -> (text for the model, is_error)
+ctx: Ctx(session, agent, root, spawn, waiter)
+"""
+import difflib
+import fnmatch
+import html
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+from glance.classify import classify_tool, one_way
+
+MAX_RESULT = 30_000        # characters of tool output sent back to the model
+MAX_EVENT_OUTPUT = 4_000   # characters of output kept in the event log
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "result"}
+
+
+def _obj(props, required):
+    return {"type": "object", "properties": props, "required": required}
+
+
+S = {"type": "string"}
+SPECS = [
+    {"name": "read", "description": "Read a text file (numbered lines). Use offset/limit for big files.",
+     "parameters": _obj({"path": S, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, ["path"])},
+    {"name": "glob", "description": "List files matching a glob pattern such as '**/*.py', under path (default: the working directory).",
+     "parameters": _obj({"pattern": S, "path": S}, ["pattern"])},
+    {"name": "grep", "description": "Search file contents with a regular expression. Returns path:line:text.",
+     "parameters": _obj({"pattern": S, "path": S}, ["pattern"])},
+    {"name": "write", "description": "Create or overwrite a file with the given content. If another working agent has "
+                                     "claimed the file, it is asked first; give a short reason.",
+     "parameters": _obj({"path": S, "content": S, "reason": S}, ["path", "content"])},
+    {"name": "edit", "description": "Replace an exact piece of text in a file. old must occur exactly once unless replace_all is "
+                                    "true. If another working agent has claimed the file, it is asked first; give a short reason.",
+     "parameters": _obj({"path": S, "old": S, "new": S, "replace_all": {"type": "boolean"}, "reason": S}, ["path", "old", "new"])},
+    {"name": "bash", "description": "Run a shell command in the project directory. Commands that cannot be undone "
+                                    "(deleting recursively, pushing, sending, powering off) wait for the user's approval.",
+     "parameters": _obj({"command": S, "timeout": {"type": "integer", "description": "seconds, default 120, max 600"}}, ["command"])},
+    {"name": "fetch", "description": "Download a web page or file over HTTP(S) and return its text.",
+     "parameters": _obj({"url": S}, ["url"])},
+    {"name": "plan", "description": "Set or update your plan: the full list of steps with their state. Call it at the start and "
+                                    "whenever a step starts, finishes or is dropped.",
+     "parameters": _obj({"steps": {"type": "array", "items": _obj({"text": S, "state": {"type": "string", "enum": ["todo", "doing", "done", "dropped"]}}, ["text", "state"])}}, ["steps"])},
+    {"name": "tasks", "description": "Mark one of the tasks the user gave you (listed in [glance] notes, by number) as doing or done.",
+     "parameters": _obj({"number": {"type": "integer"}, "state": {"type": "string", "enum": ["todo", "doing", "done"]}}, ["number", "state"])},
+    {"name": "ask_user", "description": "Ask the user a question and wait for the answer. Offer short options when possible.",
+     "parameters": _obj({"question": S, "options": {"type": "array", "items": S}}, ["question"])},
+    {"name": "spawn_subagent", "description": "Hand a self-contained task to a subagent with the same tools; returns its final "
+                                              "report. role 'review' = check finished work without changing it.",
+     "parameters": _obj({"task": S, "role": {"type": "string", "enum": ["worker", "review"]}}, ["task"])},
+]
+# seeing images and screens through Mirage (a small local vision model, modules/ai/mirage-vision.nix), when installed
+if shutil.which("mirage-look"):
+    SPECS.append({"name": "look", "description": "See an image or a screen through a local vision model: returns the scene, "
+                  "the text it reads (with pixel positions) and the objects it finds. It describes, it does not answer "
+                  "questions. read=true reads small text better (slower). screen: 'this' = this PC's screen, "
+                  "'remote' = the screen of the machine running the Mirage service (the user allows screen looks once per agent).",
+                  "parameters": _obj({"path": S, "screen": {"type": "string", "enum": ["this", "remote"]},
+                                      "read": {"type": "boolean"}, "region": {"type": "array", "items": {"type": "integer"},
+                                                                              "description": "x, y, width, height in pixels"}}, [])})
+SPEC_NAMES = {s["name"] for s in SPECS}
+
+
+class Ctx:
+    """What one agent may touch. `grants` is a list or a callable returning [{path, mode: rw|ro}]; it is
+    read again on every call, so access changed in the page applies to the agent's next action."""
+
+    def __init__(self, session, agent, root, spawn=None, waiter=None, stopped=None, grants=None, claims=None, brief=None):
+        self.session, self.agent, self.root = session, agent, pathlib.Path(root).resolve()
+        self.spawn = spawn        # spawn(task, role, agent_id) -> final text
+        self.waiter = waiter      # waiter(kind, fields) -> answer dict; opens a gate/ask and blocks until answered
+        self.stopped = stopped or (lambda: False)
+        self._grants = grants
+        self._default = None
+        # claims: object with claim(path), permit(path, reason) -> (ok, message), locked() -> [paths]
+        self.claims = claims
+        self.brief = brief        # object with set_task(number, state) -> text (the user's task list)
+
+    def grants(self):
+        if self._grants is None:
+            # no explicit grants: the project folder alone, read+write, under the project-folder rules
+            if self._default is None:
+                self._default = [{"path": str(check_root(self.root)), "mode": "rw"}]
+            return self._default
+        g = self._grants() if callable(self._grants) else self._grants
+        return normalize_grants(g)
+
+    def emit(self, kind, phase=None, **kw):
+        return self.session.emit(kind, phase, agent=self.agent, **kw)
+
+    def claim(self, full):
+        if self.claims:
+            self.claims.claim(str(full))
+
+    def claim_if_free(self, full):
+        if self.claims:
+            self.claims.claim_if_free(str(full))
+
+    def permit(self, full, reason):
+        """Before editing a file other working agents claimed: ask them (they share, release or deny)."""
+        if not self.claims:
+            return
+        ok, msg = self.claims.permit(str(full), reason)
+        if not ok:
+            raise ToolError(msg)
+
+    def locked(self):
+        return self.claims.locked() if self.claims else []
+
+    def access_text(self):
+        g = self.grants()
+        return ", ".join("%s (%s)" % (x["path"], "read+write" if x["mode"] == "rw" else "read-only") for x in g) or "nothing"
+
+    def path(self, p, write=False):
+        """Absolute path (symlinks resolved) the agent may read/write right now; anything else is refused."""
+        if not isinstance(p, str) or not p:
+            raise ToolError("path is required")
+        full = (self.root / os.path.expanduser(p)).resolve()
+        verb = "write" if write else "read"
+        if is_hidden(full):
+            raise ToolError("refusing to %s a protected file: %s" % (verb, p))
+        grant = grant_for(full, self.grants(), write)
+        if grant is None and not (not write and any(_inside(full, d) for d in ALWAYS_RO)):
+            raise ToolError("no %s access to %s. You currently have access to: %s. Ask the user if you need more."
+                            % ("write" if write else "read", p, self.access_text()))
+        if write and (".git" in full.parts[len(pathlib.Path(grant["path"]).parts):] or in_gitdir(full, pathlib.Path(grant["path"]))):
+            raise ToolError("refusing to write %s: files inside .git (hooks, config) would run outside the sandbox" % p)
+        return full
+
+    def can_read(self, full):
+        """The same rule as path(), for walking: inside a readable grant (or the system runtime), not protected,
+        not inside a no-access cut-out."""
+        full = pathlib.Path(full)
+        if is_hidden(full):
+            return False
+        return grant_for(full, self.grants()) is not None or (
+            not any(_inside(full, g["path"]) for g in self.grants()) and any(_inside(full, d) for d in ALWAYS_RO))
+
+    def rel(self, full):
+        try:
+            return str(pathlib.Path(full).relative_to(self.root))
+        except ValueError:
+            return str(full)
+
+
+class ToolError(Exception):
+    pass
+
+
+def clip(text, n):
+    return text if len(text) <= n else text[:n] + "\n… (%d more characters)" % (len(text) - n)
+
+
+def run(ctx, name, args):
+    if name not in SPEC_NAMES:
+        return "unknown tool %r. Tools: %s" % (name, ", ".join(sorted(SPEC_NAMES))), True
+    if not isinstance(args, dict) or "_invalid_json" in args:
+        return "the arguments were not valid JSON; send an object matching the tool's schema", True
+    try:
+        return globals()["t_" + name](ctx, args)
+    except ToolError as e:
+        return str(e), True
+
+
+def _paired(ctx, name, args, fn, detail=None):
+    """Emit start, run fn() -> (text, is_error, end_data), emit end."""
+    def exists(p):
+        try:
+            return ctx.path(p, write=True).exists()
+        except ToolError:
+            return False
+    kind, icon, target = classify_tool(name, args, exists=exists)
+    if name in ("read", "write", "edit") and target:
+        try:
+            target = ctx.rel(ctx.path(target, write=name != "read"))
+        except ToolError:
+            pass   # the tool itself reports the refusal
+    if name == "grep":
+        target = ctx.rel(ctx.path(args["path"])) if args.get("path") else None
+    eid = ctx.session.new_id()
+    ctx.emit(kind, "start", id=eid, icon=icon, target=target, detail=detail)
+    try:
+        text, err, data = fn()
+    except ToolError as e:
+        ctx.emit(kind, "end", id=eid, exit=1, data={"output": str(e)})
+        raise
+    except Exception as e:  # a tool bug must not kill the agent
+        ctx.emit(kind, "end", id=eid, exit=1, data={"output": "%s: %s" % (type(e).__name__, e)})
+        return "%s: %s" % (type(e).__name__, e), True
+    ctx.emit(kind, "end", id=eid, exit=1 if err else 0, data=data or None)
+    return text, err
+
+
+# ---------- explore ----------
+def t_read(ctx, a):
+    def go():
+        p = ctx.path(a.get("path"))
+        if not p.is_file():
+            raise ToolError("no such file: %s" % a.get("path"))
+        data = p.read_bytes()
+        if b"\0" in data[:2048]:
+            return "%s is a binary file (%d bytes)" % (a["path"], len(data)), False, None
+        lines = data.decode(errors="replace").splitlines()
+        try:
+            off, lim = int(a.get("offset") or 1), int(a.get("limit") or 2000)
+        except (TypeError, ValueError):
+            raise ToolError("offset and limit must be numbers")
+        # models send offset 0 and limit -1 to mean "from the start" / "everything"
+        off = max(off, 1)
+        lim = 2000 if lim <= 0 else min(lim, 2000)
+        chunk = lines[off - 1:off - 1 + lim]
+        out = "\n".join("%6d\t%s" % (off + i, l) for i, l in enumerate(chunk))
+        if off - 1 + lim < len(lines):
+            out += "\n… %d more lines (use offset)" % (len(lines) - (off - 1 + lim))
+        ctx.claim_if_free(p)
+        return clip(out, MAX_RESULT), False, {"lines": len(lines)}
+    return _paired(ctx, "read", a, go)
+
+
+def _walk(root, ctx=None):
+    """Files under root the agent may read: never through a symlink that leads outside root, into a protected
+    path, or into a part of a grant cut out with no access."""
+    root = pathlib.Path(root).resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and (ctx is None or ctx.can_read(pathlib.Path(dirpath, d))))
+        for f in sorted(filenames):
+            p = pathlib.Path(dirpath) / f
+            real = p.resolve()
+            if (real == root or root in real.parents) and not is_hidden(real) and (ctx is None or ctx.can_read(real)):
+                yield p
+
+
+def t_glob(ctx, a):
+    def go():
+        base = ctx.path(a.get("path") or ".")
+        pat = a.get("pattern") or "*"
+        hits = [ctx.rel(p) for p in _walk(base, ctx)
+                if fnmatch.fnmatch(str(p.relative_to(base)), pat) or fnmatch.fnmatch(p.name, pat)]
+        out = "\n".join(hits[:500]) + ("\n… %d more" % (len(hits) - 500) if len(hits) > 500 else "")
+        return out or "no files match", False, {"count": len(hits)}
+    return _paired(ctx, "glob", a, go, detail="glob: %s" % a.get("pattern"))
+
+
+def t_grep(ctx, a):
+    def go():
+        pat = a.get("pattern") or ""
+        base = ctx.path(a.get("path") or ".")
+        if shutil.which("rg"):
+            r = subprocess.run(["rg", "-n", "--no-heading", "--max-columns", "300", "-e", pat, str(base)],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 2:
+                raise ToolError(r.stderr.strip() or "rg failed")
+            keep = []
+            for line in r.stdout.splitlines():
+                fpath = line.split(":", 1)[0]
+                if ctx.can_read(pathlib.Path(fpath).resolve()):
+                    keep.append(line)
+            out = "\n".join(keep).replace(str(ctx.root) + "/", "")
+        else:
+            try:
+                rx = re.compile(pat)
+            except re.error as e:
+                raise ToolError("bad pattern: %s" % e)
+            rows = []
+            files = [base] if base.is_file() else _walk(base, ctx)
+            for p in files:
+                try:
+                    for i, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                        if rx.search(line):
+                            rows.append("%s:%d:%s" % (ctx.rel(p), i, line[:300]))
+                except OSError:
+                    pass
+                if len(rows) > 2000:
+                    break
+            out = "\n".join(rows)
+        n = out.count("\n") + (1 if out else 0)
+        return clip(out or "no matches", MAX_RESULT), False, {"matches": n}
+    return _paired(ctx, "grep", a, go, detail="grep: %s" % a.get("pattern"))
+
+
+# ---------- write ----------
+def _diff(old, new, name):
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), name, name, lineterm="", n=2))
+    adds = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
+    dels = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
+    return "\n".join(lines[2:])[:MAX_EVENT_OUTPUT], adds, dels
+
+
+def t_write(ctx, a):
+    def go():
+        p = ctx.path(a.get("path"), write=True)
+        ctx.permit(p, a.get("reason"))
+        content = a.get("content")
+        if not isinstance(content, str):
+            raise ToolError("content must be a string")
+        new = not p.exists()
+        old = "" if new else p.read_text(errors="replace")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        ctx.claim(p)
+        diff, adds, dels = _diff(old, content, ctx.rel(p))
+        return ("created" if new else "wrote") + " %s (%d lines)" % (ctx.rel(p), content.count("\n") + 1), False, \
+            {"adds": adds, "dels": dels, "new": new, "lines": content.count("\n") + 1, "diff": diff, "path": str(p)}
+    return _paired(ctx, "write", a, go)
+
+
+def t_edit(ctx, a):
+    def go():
+        p = ctx.path(a.get("path"), write=True)
+        ctx.permit(p, a.get("reason"))
+        if not p.is_file():
+            raise ToolError("no such file: %s" % a.get("path"))
+        old_text, new_text = a.get("old"), a.get("new")
+        if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
+            raise ToolError("old and new must be strings and old must not be empty")
+        text = p.read_text(errors="replace")
+        n = text.count(old_text)
+        if n == 0:
+            raise ToolError("old text not found in %s" % a["path"])
+        if n > 1 and not a.get("replace_all"):
+            raise ToolError("old text occurs %d times in %s; add more context or set replace_all" % (n, a["path"]))
+        result = text.replace(old_text, new_text) if a.get("replace_all") else text.replace(old_text, new_text, 1)
+        p.write_text(result)
+        ctx.claim(p)
+        diff, adds, dels = _diff(text, result, ctx.rel(p))
+        return "edited %s (%d replacement%s)" % (ctx.rel(p), n if a.get("replace_all") else 1, "s" if n > 1 and a.get("replace_all") else ""), \
+            False, {"adds": adds, "dels": dels, "lines": result.count("\n") + 1, "diff": diff, "path": str(p)}
+    return _paired(ctx, "edit", a, go)
+
+
+# ---------- commands ----------
+# Shell commands run in bubblewrap, allowlist style:
+#  - filesystem read-only; the project is the only writable place (plus private /tmp and ~/.cache)
+#  - $HOME is an empty tmpfs with only HOME_KEEP mapped back read-only (nix profile, git config)
+#  - /run is empty except the system profile (no D-Bus, Wayland, agents, docker, tailscaled, cups sockets)
+#  - own user/pid/ipc/uts namespaces and own network namespace; pasta gives internet but no path to the
+#    host's own ports (-T/-U none, --no-map-gw); without pasta there is no network at all
+#  - the project's .git/hooks and .git/config are read-only (they would run later outside the sandbox)
+# The one-way-door regexes stay as the second layer (pushing, sending, deleting inside the project).
+HOME_KEEP = [".local/state/nix", ".config/nixpkgs"]   # git gets a cleaned ~/.gitconfig (name/email only)
+RUN_KEEP = ["/run/current-system", "/run/booted-system", "/run/wrappers", "/run/opengl-driver", "/run/opengl-driver-32"]
+# protected even inside a project (and refused by the file tools)
+HIDDEN = ["~/.ssh", "~/.gnupg", "~/.password-store", "~/.aws", "~/.config/gh", "~/.local/share/opencode",
+          "~/.config/glance", "~/.config/age", "~/.local/share/keyrings", "/etc/nixos/secrets"]
+HIDDEN_FILES = ["~/.netrc", "~/.git-credentials", "~/.claude.json"]
+GIT_READONLY = [".git/hooks"]   # config stays writable (git remote add); the git guard checks it
+SYSTEM_DIRS = ["/nix", "/usr", "/etc", "/run", "/var", "/proc", "/sys", "/dev", "/boot", "/bin", "/lib", "/lib64", "/sbin"]
+# fine for a subfolder, never as the project itself (they hold other programs' files and sockets)
+SHARED_TOPS = ["/tmp", "/var/tmp", "/mnt", "/media", "/home", "/srv", "/opt", "/root"]
+
+
+def _inside(path, parent):
+    path, parent = pathlib.Path(path), pathlib.Path(parent)
+    return path == parent or parent in path.parents
+
+
+def hidden_paths():
+    return [pathlib.Path(os.path.expanduser(d)) for d in HIDDEN], [pathlib.Path(os.path.expanduser(f)) for f in HIDDEN_FILES]
+
+
+def is_hidden(full):
+    dirs, files = hidden_paths()
+    return any(_inside(full, d) for d in dirs) or any(full == f for f in files)
+
+
+NET_FS = ("autofs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "9p", "davfs")
+
+
+def net_mounts():
+    """Mount points of network/FUSE filesystems (read from /proc/mounts, nothing is touched: probing a
+    stale sshfs mount hangs)."""
+    out = set()
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) > 2 and (parts[2] in NET_FS or parts[2].startswith("fuse")):
+                    out.add(parts[1].replace("\\040", " "))
+    except OSError:
+        pass
+    return out
+
+
+def on_net_mount(path):
+    mounts = net_mounts()
+    p = pathlib.Path(path)
+    return any(str(q) in mounts for q in [p] + list(p.parents))
+
+
+# ---------- grants: what each agent may reach ----------
+ALWAYS_RO = ["/nix", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64"]   # runtime every agent reads (not written)
+NO_GRANT = ["/proc", "/sys", "/dev", "/run"]                               # never granted, nor any folder holding them
+
+
+def normalize_grants(grants):
+    out, seen = [], set()
+    for g in grants or []:
+        if not isinstance(g, dict) or not isinstance(g.get("path"), str) or not g["path"].startswith("/"):
+            continue   # only folders and files on this PC (world tiles like @/devices/… cannot be granted yet)
+        mode = g.get("mode") if g.get("mode") in ("rw", "none") else "ro"
+        key = (g["path"], mode)
+        if key not in seen:
+            seen.add(key)
+            out.append({"path": g["path"], "mode": mode})
+    return sorted(out, key=lambda g: (len(g["path"]), g["path"]))
+
+
+def grant_for(full, grants, write=False):
+    """The most specific grant covering `full` (a deeper grant overrides a wider one), if it allows the access."""
+    best = None
+    for g in grants:
+        if _inside(full, g["path"]) and (best is None or len(g["path"]) > len(best["path"])):
+            best = g
+    if best is None or best["mode"] == "none" or (write and best["mode"] != "rw"):
+        return None
+    return best
+
+
+def _check_tree(p):
+    """Refuse trees that are too big to check or hold a socket (a socket lets commands reach other programs)."""
+    import stat
+    n = 0
+    for dirpath, dirnames, filenames in os.walk(p):
+        n += len(dirnames) + len(filenames)
+        if n > SCAN_LIMIT:
+            raise ToolError("%s has more than %d files and folders; too big for glance's safety checks, grant sub-folders" % (p, SCAN_LIMIT))
+        for f in filenames:
+            try:
+                if stat.S_ISSOCK(os.lstat(os.path.join(dirpath, f)).st_mode):
+                    raise ToolError("%s contains a socket (%s); sockets would let commands reach other programs"
+                                    % (p, os.path.join(dirpath, f)))
+            except OSError:
+                pass
+
+
+def check_grant(path, mode):
+    """Validate one grant the user gives an agent; returns the normalised grant."""
+    import stat
+    if mode not in ("rw", "ro", "none"):
+        raise ToolError("mode must be rw, ro or none")
+    raw = pathlib.Path(os.path.expanduser(str(path))).absolute()
+    if on_net_mount(raw):
+        raise ToolError("%s is on a network mount; copy it locally first" % raw)
+    p = raw.resolve()
+    if not p.exists():
+        raise ToolError("%s does not exist" % p)
+    for d in NO_GRANT:
+        if _inside(p, d) or _inside(pathlib.Path(d), p):
+            raise ToolError("%s cannot be granted: it is or contains %s (system internals and sockets)" % (p, d))
+    if mode == "none":   # taking access away inside a granted folder: nothing to check
+        return {"path": str(p), "mode": mode}
+    if is_hidden(p):
+        raise ToolError("%s is protected (keys and secrets) and is never given to agents" % p)
+    if p.is_dir():
+        _check_tree(p)
+    elif stat.S_ISSOCK(os.lstat(p).st_mode):
+        raise ToolError("%s is a socket" % p)
+    return {"path": str(p), "mode": mode}
+
+
+def check_root(root):
+    """Refuse project folders that would hand the agent the user's home or the system.
+    Returns the resolved root."""
+    raw = pathlib.Path(os.path.expanduser(str(root))).absolute()
+    if on_net_mount(raw):   # checked before resolve(): resolving a stale network mount hangs
+        raise ToolError("the project folder is on a network mount (%s); copy it locally first" % raw)
+    root = raw.resolve()
+    home = pathlib.Path(os.path.expanduser("~")).resolve()
+    if not root.is_dir():
+        raise ToolError("not a directory: %s" % root)
+    if _inside(home, root):
+        raise ToolError("the project folder may not be your home folder or contain it (%s); pick a project inside it" % root)
+    for d in SHARED_TOPS:
+        if root == pathlib.Path(d):
+            raise ToolError("the project folder may not be %s itself; pick a folder inside it" % d)
+    for d in SYSTEM_DIRS:
+        if _inside(root, d) and not _inside(root, "/var/tmp"):
+            # /etc/nixos too: it is rebuilt as root, so the agent works in a worktree/copy instead
+            raise ToolError("the project folder may not be a system folder (%s); for /etc/nixos use a git worktree" % root)
+    dirs, _ = hidden_paths()
+    for d in dirs:
+        if _inside(root, d):
+            raise ToolError("the project folder is inside a protected folder (%s); pick another folder" % d)
+    for name in (".ssh", ".gnupg"):
+        if (root / name).exists():
+            raise ToolError("the project folder contains %s; pick a narrower folder" % name)
+    _scan(root)   # refuses projects too big to check completely
+    sock = _find_socket(root)
+    if sock:
+        raise ToolError("the project folder contains a socket (%s); sockets would let commands reach other programs" % sock)
+    return root
+
+
+def _find_socket(root):
+    import stat
+    for dirpath, dirnames, filenames in os.walk(root):
+        for f in filenames:
+            try:
+                if stat.S_ISSOCK(os.lstat(os.path.join(dirpath, f)).st_mode):
+                    return os.path.join(dirpath, f)
+            except OSError:
+                pass
+    return None
+
+
+def host_addresses():
+    """This machine's own non-loopback addresses (blackholed inside the sandbox)."""
+    try:
+        import json as _json
+        out = subprocess.run(["ip", "-j", "addr"], capture_output=True, text=True, timeout=5).stdout
+        return [a["local"] for i in _json.loads(out) for a in i.get("addr_info", [])
+                if not a["local"].startswith(("127.", "::1", "fe80:"))]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+NET_SETUP = ('while [ "$1" != "--" ]; do case "$1" in *:*) ip -6 route add blackhole "$1/128";; '
+             '*) ip route add blackhole "$1/32";; esac 2>/dev/null; shift; done; shift; exec "$@"')
+
+
+def sandbox_gitconfig():
+    """A ~/.gitconfig for the sandbox with only user.name/email (no credential helpers, tokens, aliases)."""
+    from glance.events import state_dir
+    lines = ["[user]"]
+    for key in ("name", "email"):
+        try:
+            v = subprocess.run(["git", "config", "--global", "user." + key], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            v = ""
+        if v and "\n" not in v:
+            lines.append("\t%s = %s" % (key, v))
+    f = state_dir() / "sandbox-gitconfig"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("\n".join(lines) + "\n")
+    return f
+
+
+def sandbox_argv(root, grants=None, locked=()):
+    """bwrap (inside pasta) command prefix. The filesystem is an allowlist: the system runtime read-only, an
+    empty home with the nix profile and a cleaned gitconfig, and exactly the agent's grants. `root` is the
+    working directory; without `grants` the project folder alone is granted read+write."""
+    if os.environ.get("GLANCE_SANDBOX") == "0":
+        return []
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise ToolError("bubblewrap (bwrap) is not installed, so commands cannot be sandboxed. "
+                        "Install it or set GLANCE_SANDBOX=0 to run commands unconfined.")
+    if grants is None:
+        grants = [{"path": str(check_root(root)), "mode": "rw"}]
+    grants = normalize_grants(grants)
+    home = pathlib.Path(os.path.expanduser("~"))
+    pasta = os.environ.get("GLANCE_PASTA") or shutil.which("pasta")
+    pre = []
+    if pasta:
+        pre = [pasta, "--config-net", "--quiet", "-T", "none", "-U", "none", "--no-map-gw", "--"]
+        ip = shutil.which("ip")
+        if ip:   # services listening on all interfaces stay unreachable through the host's own addresses
+            pre += ["sh", "-c", NET_SETUP.replace("ip ", ip + " "), "glance-net"] + host_addresses() + ["--"]
+    argv = [bwrap, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
+    for d in ALWAYS_RO:
+        if os.path.islink(d):
+            argv += ["--symlink", os.readlink(d), d]
+        elif os.path.isdir(d):
+            argv += ["--ro-bind", d, d]
+    for r in RUN_KEEP:
+        if os.path.exists(r):
+            argv += ["--ro-bind", r, r]
+    argv += ["--tmpfs", str(home)]
+    for rel in HOME_KEEP:
+        if (home / rel).exists():
+            argv += ["--ro-bind", str(home / rel), str(home / rel)]
+    nix_profile = home / ".nix-profile"
+    if nix_profile.is_symlink():
+        argv += ["--symlink", os.readlink(nix_profile), str(nix_profile)]
+    argv += ["--ro-bind", str(sandbox_gitconfig()), str(home / ".gitconfig"), "--tmpfs", str(home / ".cache")]
+    for g in grants:   # wider first, so a deeper grant's mode wins
+        if not os.path.exists(g["path"]):
+            continue
+        if g["mode"] == "none":   # cut out of a wider grant
+            argv += ["--tmpfs", g["path"]] if os.path.isdir(g["path"]) else ["--ro-bind", "/dev/null", g["path"]]
+        else:
+            argv += ["--bind" if g["mode"] == "rw" else "--ro-bind", g["path"], g["path"]]
+    dirs, files = hidden_paths()
+    visible = [g["path"] for g in grants if g["mode"] != "none"] + ALWAYS_RO
+    for d in dirs:
+        if d.is_dir() and any(_inside(d, v) for v in visible):
+            argv += ["--tmpfs", str(d)]
+    for f in files:
+        if f.is_file() and any(_inside(f, v) for v in visible):
+            argv += ["--ro-bind", "/dev/null", str(f)]
+    for f in locked:   # claimed by another working agent: editing it needs their permission (write/edit asks)
+        if os.path.isfile(f) and grant_for(pathlib.Path(f), grants, write=True):
+            argv += ["--ro-bind", f, f]
+    for g in grants:
+        if g["mode"] == "rw":
+            for rel in GIT_READONLY:
+                if os.path.exists(os.path.join(g["path"], rel)):
+                    argv += ["--ro-bind", os.path.join(g["path"], rel), os.path.join(g["path"], rel)]
+    argv += ["--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()),
+             "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent"]
+    if not pasta:
+        argv.append("--unshare-net")
+    for var in UNSET_ENV:
+        argv += ["--unsetenv", var]
+    cwd = str(root) if grant_for(pathlib.Path(root).resolve(), grants) else "/tmp"
+    argv += ["--chdir", cwd]
+    return pre + argv
+
+
+UNSET_ENV = ["DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DISPLAY", "WAYLAND_DISPLAY",
+             "XAUTHORITY", "SWAYSOCK", "MANGO_INSTANCE_SIGNATURE"]
+
+
+# ---------- git guard ----------
+# Hooks and many config keys make git run programs. Sandboxed code must not leave any behind for the user's
+# next (unconfined) git command, however it got there. After every sandboxed command:
+#  - every gitdir in the project is found by structure (HEAD + objects/refs/commondir), whatever its name
+#  - each of its config files is read with git's own parser; if it changed and uses any key outside
+#    SAFE_GIT_KEYS, the old content is restored (or the file removed / reset when it is new)
+#  - hooks that are new or changed are removed/restored; new `.git` files/symlinks (gitdir pointers) removed
+# Projects too big to scan completely are refused by check_root, so nothing hides behind a scan limit.
+SAFE_GIT_KEYS = re.compile(
+    r"^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)"
+    r"|extensions\.(objectformat|refstorage)|init\.defaultbranch|user\.(name|email)"
+    r"|remote\..+\.(url|fetch)|branch\..+\.(remote|merge))$")
+DEFAULT_GIT_CONFIG = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+SCAN_LIMIT = 300_000
+
+
+def _scan(root):
+    """(gitdirs, git pointer paths) anywhere under root, without following symlinked dirs."""
+    gitdirs, pointers, n = [], [], 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        n += len(dirnames) + len(filenames)
+        if n > SCAN_LIMIT:
+            raise ToolError("the project has more than %d files and folders; too big for glance's safety checks" % SCAN_LIMIT)
+        names = set(dirnames) | set(filenames)
+        if "HEAD" in filenames and names & {"objects", "refs", "commondir"}:
+            gitdirs.append(pathlib.Path(dirpath))
+        if ".git" in filenames or (".git" in dirnames and os.path.islink(os.path.join(dirpath, ".git"))):
+            pointers.append(pathlib.Path(dirpath, ".git"))
+    return gitdirs, pointers
+
+
+def _config_files(g):
+    files = [g / "config", g / "config.worktree"]
+    if (g / "worktrees").is_dir():
+        for w in (g / "worktrees").iterdir():
+            files += [w / "config", w / "config.worktree"]
+    return files
+
+
+def _read(p):
+    try:
+        return ("link", os.readlink(p)) if p.is_symlink() else ("file", p.read_bytes()) if p.is_file() else None
+    except OSError:
+        return None
+
+
+def _check_dirs(root, gitdirs):
+    """The gitdirs plus every directory their `commondir` files point to (git reads config and hooks from
+    there). Targets outside the project are left out: the sandbox cannot write there."""
+    root = pathlib.Path(root).resolve()
+    dirs = list(gitdirs)
+    for g in gitdirs:
+        cd = g / "commondir"
+        if cd.is_file():
+            try:
+                target = (g / cd.read_text().strip()).resolve()
+            except OSError:
+                continue
+            if (target == root or root in target.parents) and target not in dirs:
+                dirs.append(target)
+    return dirs
+
+
+def git_snapshot(root):
+    gitdirs, pointers = _scan(root)
+    snap = {}
+    for g in _check_dirs(root, gitdirs):
+        for f in _config_files(g):
+            snap[str(f)] = _read(f)
+        if (g / "hooks").is_dir() and not (g / "hooks").is_symlink():
+            for h in (g / "hooks").iterdir():
+                snap[str(h)] = _read(h)
+    for ptr in pointers:
+        snap[str(ptr)] = _read(ptr)
+    return snap
+
+
+def git_config_safe(path):
+    """True if git parses the file and every key in it is in SAFE_GIT_KEYS."""
+    try:
+        r = subprocess.run(["git", "config", "--file", str(path), "--list", "--null"], capture_output=True, timeout=10,
+                           env={"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_NOSYSTEM": "1", "HOME": "/nonexistent"})
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0:
+        return False
+    keys = [e.split(b"\n", 1)[0].decode(errors="replace").lower() for e in r.stdout.split(b"\0") if e]
+    return all(SAFE_GIT_KEYS.match(k) for k in keys)
+
+
+def _remove(p):
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p)
+    else:
+        p.unlink()
+
+
+def _restore(p, old):
+    if p.exists() or p.is_symlink():
+        _remove(p)
+    if old and old[0] == "file":
+        p.write_bytes(old[1])
+    elif old and old[0] == "link":
+        os.symlink(old[1], p)
+
+
+def git_guard(root, before):
+    """Undo git hook/config/pointer changes made since `before`; returns the paths that were undone."""
+    undone = []
+    gitdirs, pointers = _scan(root)
+    for g in _check_dirs(root, gitdirs):
+        for f in _config_files(g):
+            now, old = _read(f), before.get(str(f))
+            if now == old or now is None:
+                continue
+            if now[0] == "file" and git_config_safe(f):
+                continue
+            if old is None and f == g / "config":
+                _restore(f, ("file", DEFAULT_GIT_CONFIG.encode()))
+            else:
+                _restore(f, old)
+            undone.append(str(f))
+        hooks = g / "hooks"
+        if hooks.is_symlink() or (hooks.exists() and not hooks.is_dir()):
+            _remove(hooks)
+            undone.append(str(hooks))
+        elif hooks.is_dir():
+            for h in list(hooks.iterdir()):
+                now, old = _read(h), before.get(str(h))
+                if h.name.endswith(".sample") and now and now[0] == "file":
+                    continue   # git never runs *.sample (git init creates them)
+                if now != old or now is None:   # new, changed, or a directory
+                    _restore(h, old)
+                    undone.append(str(h))
+    found = {str(g.resolve()) for g in gitdirs}
+    for ptr in pointers:
+        now = _read(ptr)
+        if now == before.get(str(ptr)):
+            continue
+        # a new/changed pointer may stay only if it leads to a gitdir the guard has just checked
+        # (git worktree add); anything else (a symlink, a pointer elsewhere) is undone
+        target = None
+        if now and now[0] == "file":
+            m = re.match(rb"gitdir:\s*(.+?)\s*$", now[1])
+            if m:
+                target = str((ptr.parent / m.group(1).decode(errors="replace")).resolve())
+        if target not in found:
+            _restore(ptr, before.get(str(ptr)))
+            undone.append(str(ptr))
+    return undone
+
+
+def in_gitdir(full, root):
+    """True if `full` is a git pointer or lies inside a gitdir (found by structure) within the project."""
+    full = pathlib.Path(full)
+    if full.name == ".git":
+        return True
+    for anc in [full] + list(full.parents):
+        if anc == root or root not in anc.parents:
+            break
+        if (anc / "HEAD").is_file() and any((anc / n).exists() for n in ("objects", "refs", "commondir")):
+            return True
+    return False
+
+
+def test_counts(output):
+    """(passed, failed) from common test runner summaries, else None."""
+    m = re.search(r"Ran (\d+) tests?", output)
+    if m:
+        total = int(m.group(1))
+        f = re.search(r"FAILED \(([^)]*)\)", output)
+        bad = sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", f.group(1))) if f else 0
+        return total - bad, bad
+    p = re.search(r"(\d+) passed", output)
+    f = re.search(r"(\d+) (?:failed|error)", output)
+    if p or f:
+        return int(p.group(1)) if p else 0, int(f.group(1)) if f else 0
+    m = re.search(r"test result: \w+\. (\d+) passed; (\d+) failed", output)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def t_bash(ctx, a):
+    cmd = a.get("command")
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise ToolError("command is required")
+    why = one_way(cmd)
+    approved = False
+    if why:
+        answer = ctx.waiter("gate", {"target": cmd, "detail": why}) if ctx.waiter else {"decision": "deny"}
+        if answer.get("decision") != "approve":
+            return "The user denied this command (%s). Do not try to get around it; ask or continue without it." % why, True
+        approved = True
+
+    def go():
+        try:
+            timeout = min(max(int(a.get("timeout") or 120), 1), 600)
+        except (TypeError, ValueError):
+            timeout = 120
+        # an approved one-way command runs as the user (git push needs ~/.ssh); everything else in the sandbox
+        locked = ctx.locked()
+        argv = ["bash", "-c", cmd] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd]
+        proc = subprocess.Popen(argv, cwd=ctx.root if ctx.root.is_dir() else "/tmp", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.time() + timeout
+        out = b""
+        try:
+            while True:
+                try:
+                    out, _ = proc.communicate(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.time() > deadline or ctx.stopped():
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        out, _ = proc.communicate()
+                        text = out.decode(errors="replace")
+                        reason = "stopped" if ctx.stopped() else "timed out after %d s" % timeout
+                        return clip(text, MAX_RESULT) + "\n[%s]" % reason, True, {"output": clip(text, MAX_EVENT_OUTPUT), "timeout": True}
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        text = out.decode(errors="replace")
+        if locked and "Read-only file system" in text:
+            text += ("\n[glance] Files claimed by other working agents are read-only for commands: %s. "
+                     "Use edit/write on them: that asks those agents for permission." % ", ".join(locked[:10]))
+        data = {"output": clip(text, MAX_EVENT_OUTPUT)}
+        counts = test_counts(text)
+        if counts:
+            data["passed"], data["failed"] = counts
+        body = clip(text, MAX_RESULT) + ("\n[exit %d]" % proc.returncode if proc.returncode else "")
+        return body or "(no output)", proc.returncode != 0, data
+    grants = ctx.grants()
+    rw = [g["path"] for g in grants if g["mode"] == "rw" and os.path.isdir(g["path"])]
+    snaps = None if approved else {g: git_snapshot(g) for g in rw}
+    try:
+        text, err = _paired(ctx, "bash", a, go)
+    finally:
+        # however the command ended (exit, timeout, Stop), nothing it did to git hooks/config survives
+        undone = [u for g, snap in (snaps or {}).items() for u in git_guard(g, snap)]
+        if undone:
+            ctx.emit("error", detail="blocked: git hook/config changes undone (%s)" % ", ".join(ctx.rel(u) for u in undone)[:300])
+    if undone:
+        text += "\n[glance: git hooks/config changes were undone: %s]" % ", ".join(ctx.rel(u) for u in undone)
+    kind = classify_tool("bash", a)[0]
+    if err and kind == "test":
+        ctx.emit("error", detail="tests failed: " + cmd[:80])
+    return text, err
+
+
+def t_fetch(ctx, a):
+    def go():
+        url = a.get("url") or ""
+        if not re.match(r"^https?://", url):
+            raise ToolError("only http(s) URLs")
+        req = urllib.request.Request(url, headers={"User-Agent": "glance/0.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read(400_000)
+                ctype = r.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as e:
+            return "HTTP %d" % e.code, True, {"status": e.code}
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ToolError("fetch failed: %s" % getattr(e, "reason", e))
+        text = raw.decode(errors="replace")
+        if "html" in ctype:
+            text = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", text)
+            text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+            text = re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", text)).strip()
+        return clip(text, MAX_RESULT), False, {"bytes": len(raw)}
+    return _paired(ctx, "fetch", a, go)
+
+
+# ---------- look (Mirage) ----------
+def t_look(ctx, a):
+    screen, path = a.get("screen"), a.get("path")
+    if bool(screen) == bool(path):
+        raise ToolError("give either path (an image file) or screen ('this' or 'remote')")
+
+    def go():
+        cmd = ["mirage-look"]
+        if path:
+            cmd.append(str(ctx.path(path)))
+        else:
+            if screen not in ("this", "remote"):
+                raise ToolError("screen is 'this' or 'remote'")
+            # a screen shows more than the agent's grants: the user allows it once per agent
+            if not ctx.session.meta.get("screen_ok"):
+                ans = ctx.waiter("gate", {"icon": "explore", "target": "screen: " + screen,
+                                          "detail": "wants to look at %s screen" % ("this PC's" if screen == "this" else "the remote machine's")}) \
+                    if ctx.waiter else {}
+                if (ans or {}).get("decision") != "allow":
+                    raise ToolError("the user did not allow looking at the screen")
+                ctx.session.meta["screen_ok"] = True
+                ctx.session.save_meta()
+            cmd.append("--screen" if screen == "this" else "--remote-screen")
+        if a.get("read"):
+            cmd.append("--read")
+        region = a.get("region")
+        if region:
+            if not (isinstance(region, list) and len(region) == 4 and all(isinstance(v, int) and v >= 0 for v in region)):
+                raise ToolError("region is [x, y, width, height] in pixels")
+            cmd += ["--region", ",".join(map(str, region))]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            raise ToolError("the vision model took too long")
+        if r.returncode != 0:
+            return clip((r.stderr or r.stdout).strip() or "mirage-look failed", 2000), True, None
+        return clip(r.stdout, MAX_RESULT), False, {"output": clip(r.stdout, MAX_EVENT_OUTPUT)}
+    return _paired(ctx, "look", a, go)
+
+
+# ---------- plan / ask / subagent ----------
+def t_plan(ctx, a):
+    steps = a.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, dict) and isinstance(s.get("text"), str) for s in steps):
+        raise ToolError("steps must be a list of {text, state}")
+    clean = [{"text": s["text"][:200], "state": s.get("state") if s.get("state") in ("todo", "doing", "done", "dropped") else "todo"}
+             for s in steps[:30]]
+    ctx.emit("plan", data={"steps": clean})
+    note = ctx.brief.attach_plan(clean) if ctx.brief else ""
+    return "plan updated (%d steps)%s" % (len(clean), note), False
+
+
+def t_tasks(ctx, a):
+    if ctx.brief is None:
+        raise ToolError("there is no task list")
+    try:
+        number = int(a.get("number"))
+    except (TypeError, ValueError):
+        raise ToolError("number must be the task's number")
+    if a.get("state") not in ("todo", "doing", "done"):
+        raise ToolError("state must be todo, doing or done")
+    return ctx.brief.set_task(number, a["state"]), False
+
+
+def t_ask_user(ctx, a):
+    q = a.get("question")
+    if not isinstance(q, str) or not q.strip():
+        raise ToolError("question is required")
+    opts = [o for o in (a.get("options") or []) if isinstance(o, str)][:6]
+    answer = ctx.waiter("ask", {"detail": q, "data": {"options": opts} if opts else None}) if ctx.waiter else {}
+    if not answer.get("answer"):
+        return "The user did not answer.", True
+    return "The user answered: %s" % answer["answer"], False
+
+
+def t_spawn_subagent(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    if ctx.spawn is None:
+        raise ToolError("subagents cannot start their own subagents")
+    role = "review" if a.get("role") == "review" else "worker"
+    kind = "review" if role == "review" else "delegate"
+    sid = ctx.session.new_id()
+    agent_id = "%s-%s" % (role, sid)
+    ctx.emit(kind, "start", id=sid, target=task[:200], data={"agent": agent_id, "role": role})
+    try:
+        report, ok = ctx.spawn(task, role, agent_id)
+    except Exception as e:
+        ctx.emit(kind, "end", id=sid, exit=1, data={"output": str(e)})
+        return "subagent failed: %s" % e, True
+    data = {"output": clip(report or "", MAX_EVENT_OUTPUT)}
+    if role == "review":
+        m = re.search(r"\b(PASS|FAIL)\b", report or "")
+        if m:
+            data["verdict"] = m.group(1)
+    ctx.emit(kind, "end", id=sid, exit=0 if ok else 1, data=data)
+    return "Subagent report:\n" + (report or "(empty)"), not ok

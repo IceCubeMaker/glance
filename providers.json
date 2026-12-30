@@ -1,0 +1,99 @@
+{
+  "claude-code": {
+    "label": "Claude Code (subscription)",
+    "api": "claude-code",
+    "models": [
+      "sonnet",
+      "opus",
+      "haiku",
+      "fable"
+    ],
+    "context": 200000
+  },
+  "_comment": "Providers for glance. Add your own (local llama.cpp/vLLM/Ollama servers, other APIs) or override these in ~/.config/glance/providers.json, or in ~/.config/glance/providers.d/*.json (for files written by a config manager such as Nix). Example: {\"mybox\": {\"label\": \"My box\", \"api\": \"openai\", \"base_url\": \"http://HOST:8080/v1\", \"models\": [\"model\"], \"host\": \"mybox\", \"slots\": 1}}. Keys: ~/.config/glance/keys.json {\"openrouter\": \"...\"}, env vars, or opencode's auth.json.",
+  "opencode-go": {
+    "label": "OpenCode Go",
+    "api": "openai",
+    "base_url": "https://opencode.ai/inference/go/v1",
+    "models": [
+      "deepseek-v4.1-flash",
+      "qwen3.8-flash",
+      "kimi-k2.7-code",
+      "qwen3.8-max"
+    ],
+    "key": {
+      "auth": [
+        "opencode-go",
+        "opencode"
+      ]
+    },
+    "headers": {
+      "x-opencode-session": "@session"
+    },
+    "context": 128000
+  },
+  "anthropic": {
+    "label": "Anthropic",
+    "api": "anthropic",
+    "models": [
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-fable-5-1"
+    ],
+    "key": {
+      "env": "ANTHROPIC_API_KEY",
+      "file": "~/.config/glance/anthropic.key"
+    },
+    "effort": "medium",
+    "max_tokens": 16000,
+    "context": 1000000
+  },
+  "gemini": {
+    "label": "Google Gemini",
+    "api": "openai",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "models": [
+      "gemini-flash-latest",
+      "gemini-3-flash-preview"
+    ],
+    "key": {
+      "auth": [
+        "google"
+      ],
+      "env": "GEMINI_API_KEY"
+    },
+    "context": 1000000
+  },
+  "openrouter": {
+    "label": "OpenRouter (free models)",
+    "api": "openai",
+    "base_url": "https://openrouter.ai/api/v1",
+    "models": [
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "nvidia/nemotron-3.5-super-vl:free",
+      "google/gemma-4-31b-it:free"
+    ],
+    "key": {
+      "auth": [
+        "openrouter"
+      ],
+      "env": "OPENROUTER_API_KEY"
+    },
+    "context": 128000
+  },
+  "ollama": {
+    "label": "Ollama (local)",
+    "api": "openai",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "models": [
+      "qwen2.5-coder:3b",
+      "qwen3:0.6b"
+    ],
+    "host": "laptop",
+    "slots": 1,
+    "tools": false,
+    "timeout": 600,
+    "context": 8000
+  }
+}

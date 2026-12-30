@@ -1,0 +1,59 @@
+{"kind":"start","dt":0,"data":{"title":"Add loop detection","root":"@glance","provider":"dory","model":"dory-fast","prompt":"Add loop detection to the agent loop, with tests"}}
+{"kind":"wait-model","phase":"start","id":"m1","dt":0.3}
+{"kind":"wait-model","phase":"end","id":"m1","dt":1.2}
+{"kind":"plan","data":{"steps":[{"text":"Read the event code","state":"doing"},{"text":"Write loop.py","state":"todo"},{"text":"Add tests","state":"todo"},{"text":"Run tests","state":"todo"},{"text":"Review","state":"todo"},{"text":"Rebuild + commit","state":"todo"}]}}
+{"kind":"explore","phase":"start","id":"t1","target":"glance/events.py"}
+{"kind":"explore","phase":"end","id":"t1","exit":0,"dt":0.3}
+{"kind":"explore","phase":"start","id":"t2","target":"glance/classify.py"}
+{"kind":"explore","phase":"end","id":"t2","exit":0,"dt":0.3}
+{"kind":"explore","phase":"start","id":"t3","target":"glance/server.py","detail":"grep: emit("}
+{"kind":"explore","phase":"end","id":"t3","exit":0,"dt":0.3}
+{"kind":"say","detail":"The event log already pairs start/end by id, so loop detection can look at the last N tool events per agent."}
+{"kind":"plan","data":{"steps":[{"text":"Read the event code","state":"done"},{"text":"Write loop.py","state":"doing"},{"text":"Add tests","state":"todo"},{"text":"Run tests","state":"todo"},{"text":"Review","state":"todo"},{"text":"Rebuild + commit","state":"todo"}]}}
+{"kind":"write","phase":"start","id":"t4","icon":"write-new","target":"glance/loop.py"}
+{"kind":"write","phase":"end","id":"t4","exit":0,"data":{"adds":42,"dels":0,"new":true,"lines":42,"diff":"+\"\"\"Spot an agent going in circles.\"\"\"\n+def looping(events, n=3):\n+    ..."}}
+{"kind":"write","phase":"start","id":"t5","target":"glance/events.py"}
+{"kind":"write","phase":"end","id":"t5","exit":0,"data":{"adds":6,"dels":2,"diff":"-    def emit(self, kind, phase=None, agent=\"main\", **fields):\n+    def emit(self, kind, phase=None, agent=\"main\", **fields):\n+        loop.note(self, kind, fields)"}}
+{"kind":"download","phase":"start","id":"t6","target":"https://docs.python.org/3/library/collections.html"}
+{"kind":"download","phase":"end","id":"t6","exit":0,"dt":0.8}
+{"kind":"plan","data":{"steps":[{"text":"Read the event code","state":"done"},{"text":"Write loop.py","state":"done"},{"text":"Add tests","state":"doing"},{"text":"Run tests","state":"todo"},{"text":"Review","state":"todo"},{"text":"Rebuild + commit","state":"todo"}]}}
+{"kind":"write","phase":"start","id":"t7","icon":"write-new","target":"tests/test_loop.py"}
+{"kind":"write","phase":"end","id":"t7","exit":0,"data":{"adds":31,"dels":0,"new":true,"lines":31}}
+{"kind":"plan","data":{"steps":[{"text":"Read the event code","state":"done"},{"text":"Write loop.py","state":"done"},{"text":"Add tests","state":"done"},{"text":"Run tests","state":"doing"},{"text":"Review","state":"todo"},{"text":"Rebuild + commit","state":"todo"}]}}
+{"kind":"test","phase":"start","id":"t8","target":"python -m unittest discover -s tests"}
+{"kind":"test","phase":"end","id":"t8","exit":1,"dt":2.0,"data":{"passed":12,"failed":2,"output":"FAIL: test_three_repeats (tests.test_loop.Loop)\nAssertionError: None is not true"}}
+{"kind":"error","detail":"2 tests failed","data":{"ref":"t8"}}
+{"kind":"write","phase":"start","id":"t9","target":"glance/loop.py"}
+{"kind":"write","phase":"end","id":"t9","exit":0,"data":{"adds":3,"dels":3}}
+{"kind":"test","phase":"start","id":"t10","target":"python -m unittest discover -s tests"}
+{"kind":"test","phase":"end","id":"t10","exit":1,"dt":2.0,"data":{"passed":12,"failed":2}}
+{"kind":"write","phase":"start","id":"t11","target":"glance/loop.py"}
+{"kind":"write","phase":"end","id":"t11","exit":0,"data":{"adds":3,"dels":3}}
+{"kind":"test","phase":"start","id":"t12","target":"python -m unittest discover -s tests"}
+{"kind":"test","phase":"end","id":"t12","exit":1,"dt":2.0,"data":{"passed":12,"failed":2}}
+{"kind":"loop","detail":"Same test failed 3 times after near-identical edits to glance/loop.py","data":{"target":"glance/loop.py","count":3}}
+{"kind":"wait-model","phase":"start","id":"m2","dt":0.3}
+{"kind":"wait-model","phase":"end","id":"m2","dt":2.5}
+{"kind":"say","detail":"The window counted end events twice. Counting only start events."}
+{"kind":"write","phase":"start","id":"t13","target":"glance/loop.py"}
+{"kind":"write","phase":"end","id":"t13","exit":0,"data":{"adds":5,"dels":8}}
+{"kind":"test","phase":"start","id":"t14","target":"python -m unittest discover -s tests"}
+{"kind":"test","phase":"end","id":"t14","exit":0,"dt":2.0,"data":{"passed":14,"failed":0}}
+{"kind":"plan","data":{"steps":[{"text":"Read the event code","state":"done"},{"text":"Write loop.py","state":"done"},{"text":"Add tests","state":"done"},{"text":"Run tests","state":"done"},{"text":"Review","state":"doing"},{"text":"Rebuild + commit","state":"todo"}]}}
+{"kind":"review","phase":"start","id":"d1","target":"Review glance/loop.py and its tests","data":{"agent":"rev1","role":"review"}}
+{"kind":"explore","phase":"start","id":"r1","agent":"rev1","target":"glance/loop.py"}
+{"kind":"explore","phase":"end","id":"r1","agent":"rev1","exit":0}
+{"kind":"explore","phase":"start","id":"r2","agent":"rev1","target":"tests/test_loop.py"}
+{"kind":"explore","phase":"end","id":"r2","agent":"rev1","exit":0}
+{"kind":"test","phase":"start","id":"r3","agent":"rev1","target":"python -m unittest tests.test_loop"}
+{"kind":"test","phase":"end","id":"r3","agent":"rev1","exit":0,"dt":1.5,"data":{"passed":4,"failed":0}}
+{"kind":"say","agent":"rev1","detail":"PASS: loop detection fires after 3 repeats, resets on progress."}
+{"kind":"review","phase":"end","id":"d1","exit":0,"data":{"verdict":"PASS"}}
+{"kind":"plan","data":{"steps":[{"text":"Read the event code","state":"done"},{"text":"Write loop.py","state":"done"},{"text":"Add tests","state":"done"},{"text":"Run tests","state":"done"},{"text":"Review","state":"done"},{"text":"Rebuild + commit","state":"doing"}]}}
+{"kind":"rebuild","phase":"start","id":"t15","target":"nix build .#nixosConfigurations.myhost.config.system.build.toplevel"}
+{"kind":"rebuild","phase":"end","id":"t15","exit":0,"dt":5.0}
+{"kind":"commit","phase":"start","id":"t16","target":"git commit -m 'glance: loop detection'"}
+{"kind":"commit","phase":"end","id":"t16","exit":0}
+{"kind":"ask","phase":"start","id":"a1","detail":"Also deploy to the server?","data":{"options":["Yes","Not now"]}}
+{"kind":"ask","phase":"end","id":"a1","dt":2.0,"data":{"answer":"Not now"}}
+{"kind":"gate","phase":"start","id":"g1","target":"git push origin glance","detail":"publishes to a remote"}
