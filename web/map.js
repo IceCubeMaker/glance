@@ -107,22 +107,121 @@ function createMap(canvas, hooks) {
     n.children = kids;
     n.info.n = d.entries.length + (d.more || 0);   // the folder's own listing is fresher than its parent's count
     if (n === world) return layoutWorld(kids);
+    n.order = refOrder(n);
     const [x, y, w, h] = n.rect;
     const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
-    squarify(kids, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head);
+    squarify(n.order || kids, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head, !!n.order);
   }
-  // the map is This PC, filling it; servers (files over ssh) and GitHub repos (files from GitHub) sit beside it,
-  // opened from the devices dock; devices hold no files: they are only in the dock, not on the map
+  // the map is This PC; servers (files over ssh) and GitHub repos (files from GitHub) sit beside it on the right as
+  // folders; devices hold no files, so they are not tiles: they are round icons in a column on the left, one band per
+  // kind, each tied to the PC by a line (see drawDevices)
+  const DEV_AREA = [-WW * 0.34, 0, WW * 0.3, WH], AROUND = [-WW * 0.36, 0, WW * 1.76, WH];
+  let devGroups = [], devNodes = [], devBands = [], devHits = [];
+  function layoutDevices() {
+    devNodes = []; devBands = [];
+    const groups = devGroups.filter(gr => gr.path.startsWith("@/devices") && gr.items.length);
+    const total = groups.reduce((s, gr) => s + Math.max(2, gr.items.length), 0);
+    let y = DEV_AREA[1];
+    for (const gr of groups) {
+      const n = gr.items.length, x = DEV_AREA[0], w = DEV_AREA[2], h = DEV_AREA[3] * Math.max(2, n) / total;
+      const head = Math.min(h * 0.18, 40), cols = Math.max(1, Math.ceil(Math.sqrt(n * w / Math.max(1, h - head))));
+      const rows = Math.ceil(n / cols), cw2 = w / cols, chh = (h - head) / rows;
+      devBands.push({title: gr.title, rect: [x, y, w, h]});
+      gr.items.forEach((e, i) => {
+        const cx2 = x + (i % cols + 0.5) * cw2, cy2 = y + head + (Math.floor(i / cols) + 0.5) * chh, s = Math.min(cw2, chh) * 0.5;
+        devNodes.push({path: gr.path + "/" + e.name, name: e.name, dir: false, info: e, parent: null, rect: [cx2 - s / 2, cy2 - s / 2, s, s]});
+      });
+      y += h;
+    }
+  }
+  function drawDevices() {
+    devHits = [];
+    const k = cam.k, edge = (0 - cam.x) * k;   // This PC's left edge on screen
+    g.textBaseline = "top";
+    for (const b of devBands) {
+      const [x, y] = [(b.rect[0] - cam.x) * k, (b.rect[1] - cam.y) * k];
+      if (y > ch || y + b.rect[3] * k < 0 || x > cw || x + b.rect[2] * k < 0) continue;
+      g.font = "600 12px system-ui, sans-serif"; g.fillStyle = pal.dim;
+      g.fillText(b.title.toUpperCase(), x + 4, Math.max(4, y + 4));
+    }
+    for (const d of devNodes) {
+      const dv = d.info.device, cx2 = (d.rect[0] + d.rect[2] / 2 - cam.x) * k, cy2 = (d.rect[1] + d.rect[3] / 2 - cam.y) * k;
+      const r = Math.max(7, Math.min(20, d.rect[2] * k / 2));
+      if (cx2 + r < 0 || cy2 + r < 0 || cx2 - r > cw || cy2 - r > ch) continue;
+      if (edge > cx2 + r) {   // its tie to the PC
+        g.globalAlpha = dv.online ? 0.25 : 0.12;
+        g.beginPath(); g.moveTo(cx2 + r, cy2); g.lineTo(edge, cy2); g.strokeStyle = dv.online ? pal.fg : pal.dim; g.lineWidth = 1;
+        if (!dv.online) g.setLineDash([3, 4]);
+        g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+      }
+      g.beginPath(); g.arc(cx2, cy2, r, 0, Math.PI * 2); g.fillStyle = pal.panel; g.fill();
+      g.strokeStyle = dv.online ? pal.fg : pal.dim; g.lineWidth = dv.online ? 1.5 : 1; g.stroke();
+      if (dv.online) { g.beginPath(); g.arc(cx2 + r * 0.72, cy2 - r * 0.72, Math.max(2.5, r * 0.18), 0, Math.PI * 2); g.fillStyle = "#a6e3a1"; g.fill(); }
+      drawIcon(DEVICE_ICON[dv.kind] || "lan", cx2, cy2, r * 1.15, dv.online ? pal.fg : pal.dim);
+      if (r >= 11) {
+        g.font = "11px system-ui, sans-serif"; g.fillStyle = dv.online ? pal.sub : pal.dim; g.textAlign = "center";
+        g.fillText(d.name.length > 16 ? d.name.slice(0, 15) + "…" : d.name, cx2, cy2 + r + 3);
+        g.textAlign = "start";
+      }
+      devHits.push({node: d, x: cx2, y: cy2, r});
+    }
+  }
   function layoutWorld(kids) {
     for (const c of kids) {
       c.rect = c.path === "/" ? [0, 0, WW, WH] : c.name === "servers" ? [WW * 1.06, 0, WW * 0.32, WH * 0.48]
         : c.name === "github" ? [WW * 1.06, WH * 0.52, WW * 0.32, WH * 0.48] : null;
     }
   }
+  // code references inside a project (glance/refs.py), asked once per project when one of its code folders opens:
+  // they order the tiles (a file before the files it uses: top left to bottom right) and draw arrows between them
+  const CODE_RE = /\.(nix|lua|py|m?js|cjs|jsx|tsx?|c|h|cc|cpp|hpp|sh|bash|html?)$/i;
+  const refRoots = new Map();   // project root -> [[from, to], ...]
+  const refAsked = new Set();
+  function edgesUnder(path) {
+    for (const [root, edges] of refRoots) if (path === root || path.startsWith(root + "/")) return edges;
+    return null;
+  }
+  // the folder's children in reference order (users first), the files without references after them by size; null
+  // when nothing in it uses anything else in it
+  function refOrder(n) {
+    const edges = n.children && n.dir && n.path[0] === "/" ? edgesUnder(n.path) : null;
+    if (!edges || !edges.length) return null;
+    const pre = n.path === "/" ? "/" : n.path + "/", byName = new Map(n.children.map(c => [c.name, c]));
+    const deps = [];
+    for (const [a, b] of edges) {
+      if (!a.startsWith(pre) || !b.startsWith(pre)) continue;
+      const ca = byName.get(a.slice(pre.length).split("/")[0]), cb = byName.get(b.slice(pre.length).split("/")[0]);
+      if (ca && cb && ca !== cb) deps.push([ca, cb]);
+    }
+    if (!deps.length) return null;
+    const depth = new Map(), part = new Set();
+    for (const [a, b] of deps) { part.add(a); part.add(b); depth.set(a, 0); depth.set(b, 0); }
+    for (let i = 0; i < part.size; i++) {   // longest way from a file nobody uses (bounded: cycles stop)
+      let moved = false;
+      for (const [a, b] of deps) if (depth.get(b) < depth.get(a) + 1 && depth.get(a) + 1 < part.size) { depth.set(b, depth.get(a) + 1); moved = true; }
+      if (!moved) break;
+    }
+    const used = [...part].sort((a, b) => depth.get(a) - depth.get(b) || b.weight - a.weight);
+    const rest = n.children.filter(c => !part.has(c)).sort((a, b) => b.weight - a.weight);
+    return used.concat(rest);
+  }
+  function askRefs(n) {
+    if (refAsked.has(n.path) || edgesUnder(n.path) || !(n.children || []).some(c => !c.dir && CODE_RE.test(c.name))) return;
+    refAsked.add(n.path);
+    fetch("/api/refs?path=" + encodeURIComponent(n.path)).then(r => r.ok ? r.json() : null).then(d => {
+      if (!d || !d.edges || !d.edges.length) return;
+      refRoots.set(d.root, d.edges);
+      for (const m of nodes.values()) if (m.dir && m.children && m.rect && (m.path === d.root || m.path.startsWith(d.root + "/"))) {
+        if (refOrder(m)) layoutTree(m);   // the project's folders: laid out again in reference order
+      }
+      dirty = true; schedule();
+    }).catch(() => {});
+  }
   // the band above a folder's contents that holds its name (layout and drawing use the same proportions)
   function headOf(w, h) { return Math.min(h * 0.1, w * 0.12, 8 + Math.min(w, h) * 0.04); }   // big tiles: no huge bands
-  function squarify(items, x, y, w, h) {
-    const list = items.filter(n => n.weight > 0).sort((a, b) => b.weight - a.weight);
+  function squarify(items, x, y, w, h, ordered) {   // ordered: keep the items' order (else biggest first)
+    const list = items.filter(n => n.weight > 0);
+    if (!ordered) list.sort((a, b) => b.weight - a.weight);
     const total = list.reduce((s, n) => s + n.weight, 0);
     if (!total || w <= 0 || h <= 0) return;
     const scale = w * h / total;
@@ -203,7 +302,8 @@ function createMap(canvas, hooks) {
     else {
       const [x, y, w, h] = n.rect;
       const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
-      squarify(n.children, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head);
+      n.order = refOrder(n);
+      squarify(n.order || n.children, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head, !!n.order);
     }
     for (const c of n.children) if (c.children && c.rect) layoutTree(c);
   }
@@ -227,10 +327,12 @@ function createMap(canvas, hooks) {
   // a path still missing after its folder was listed again (deleted, moved away) is not chased again, unless it is
   // in `fresh` (just created or moved there)
   const chased = new Set();
-  function refreshPaths(paths, fresh = []) {
+  // `changed`: files written since the last call, whose previews are out of date (only those: forgetting every touched
+  // file's preview on every refresh made previewed tiles blink to their plain fill every 2 s while they reloaded)
+  function refreshPaths(paths, fresh = [], changed = []) {
     const stale = new Set();
     for (const p of fresh) chased.delete(p);
-    for (const p of paths) previews.forget(p);
+    for (const p of changed) previews.forget(p);
     for (const p of paths) {
       if (nodes.has(p) || chased.has(p)) continue;
       // the deepest listed folder on the way to p
@@ -283,15 +385,17 @@ function createMap(canvas, hooks) {
     const ov = hooks.overlay();
     drawNode(world, 0, ov);
     placeLabels();
+    drawDevices();
     drawTrails(ov);
     drawTalks(ov);
     drawLinks();
+    drawAutoRefs();
     drawRefs();
     drawTriggers(ov);
     drawFileOps(ov);
     // each agent is the icon of what it is doing now, in its colour, on the tile of the file it is at; agents
     // that are not working sit dimmed where they stopped
-    let moving = false, sleeping = false;
+    let moving = false;
     for (const c of ov.cursors || []) {
       const n = placeOf(c.path);
       if (!n) continue;
@@ -341,7 +445,7 @@ function createMap(canvas, hooks) {
       }
       g.beginPath(); g.arc(cx, cy, 16, 0, Math.PI * 2); g.fillStyle = pal.bg; g.fill();
       g.strokeStyle = c.colour; g.lineWidth = 1.5; g.stroke();
-      drawIcon(c.icon || "start", cx, cy, 22, c.colour);
+      drawIcon(c.asleep ? "sleep" : c.icon || "start", cx, cy, 22, c.colour);   // asleep: its icon is a Z
       if (c.label) {   // the task it is on
         g.font = "600 11px system-ui, sans-serif"; g.textBaseline = "middle";
         const tw = g.measureText(c.label).width + 8;
@@ -349,14 +453,12 @@ function createMap(canvas, hooks) {
         g.fillStyle = "#140c0a"; g.fillText(c.label, cx - tw / 2 + 4, cy - 28);
       }
       g.globalAlpha = 1;
-      if (c.asleep) { sleeping = true; drawZs(cx, cy, c.colour); }
       if (!c.idle) drawCommands(c, cx, cy);
       if (!c.idle && c.seeing && r[2] >= 200 && r[3] >= 120) drawSeeing(c, cx, cy);
       if (!c.idle && c.thought && c.thought.text && r[2] >= 240 && r[3] >= 120) drawThought(c, cx, cy);
     }
     if (moving) { dirty = true; schedule(); }   // every frame while one glides
     else if ((ov.cursors || []).some(c => !c.idle)) setTimeout(() => { dirty = true; schedule(); }, 60);
-    else if (sleeping) setTimeout(() => { dirty = true; schedule(); }, 120);
     if (sel) {
       const r = screenRect(sel);
       if (r) { g.strokeStyle = pal.fg; g.lineWidth = 2; g.setLineDash([5, 4]); g.strokeRect(r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 2); g.setLineDash([]); }
@@ -385,18 +487,6 @@ function createMap(canvas, hooks) {
     if (going && (!lastPt || lastPt.x !== x || lastPt.y !== y)) m.trail.push({x, y, t: now});
     while (m.trail.length && now - m.trail[0].t > 450) m.trail.shift();
     return {x, y, moving: going || m.trail.length > 0, trail: m.trail};
-  }
-  // asleep: z's drifting up from the agent's dot
-  function drawZs(cx, cy, colour) {
-    const t = performance.now() / 1800;
-    g.textBaseline = "middle"; g.fillStyle = colour;
-    for (let i = 0; i < 3; i++) {
-      const p = (t + i / 3) % 1;
-      g.globalAlpha = 0.9 * (1 - p);
-      g.font = "italic 700 " + Math.round(9 + 6 * p) + "px system-ui, sans-serif";
-      g.fillText("z", cx + 13 + 10 * p, cy - 14 - 20 * p);
-    }
-    g.globalAlpha = 1;
   }
   // an agent's commands: the command line in a terminal box beside it (its colour while running with the seconds
   // it takes, then green / red as it ended, fading), and a dotted line to where each program it runs lives on disk,
@@ -524,7 +614,10 @@ function createMap(canvas, hooks) {
     // layout keeps free above them (same proportions as setChildren)
     const head = headOf(w, h);
     const open = n.dir && n.children && w > 110 && h > 70;
-    if (open) for (const c of n.children) drawNode(c, depth + 1, ov);
+    if (open) {
+      for (const c of n.children) drawNode(c, depth + 1, ov);
+      if (n.path[0] === "/") askRefs(n);   // a code folder on screen: which of its files use which
+    }
     else if (n.dir && !n.children && n.state === "idle" && w > 110 && h > 70) load(n);
     // activity inside a folder too small (or not yet loaded) to show it: one dot per agent colour
     if (n.dir && !open && w > 10 && h > 8) {
@@ -584,6 +677,8 @@ function createMap(canvas, hooks) {
   // where a path really is on screen: its own tile even when too small to draw (a folder's middle is usually some
   // other file), else its nearest laid-out folder (may be off screen)
   function placeOf(path) {
+    const dn = path[0] === "@" && devNodes.find(d => d.path === path);
+    if (dn) return dn;   // a device's round icon
     for (let q = path; q;) {
       const n = nodes.get(q);
       if (n && n.rect && n !== world) return n;   // (devices and repos are not on the map: no place)
@@ -694,6 +789,40 @@ function createMap(canvas, hooks) {
   // code references: an arrow from the file that imports / requires / includes to the file it uses. The selected
   // file's own: what it uses in blue, what uses it in yellow; a selected folder's: all of them, faint
   const REF_COLOUR = {out: "#89b4fa", in: "#f9e2af"};
+  // without clicking: an arrow between every two file boxes where one uses the other, once both are big enough on
+  // screen to read (across the border between them, arrowhead in the used file)
+  function border(r, tx, ty) {   // where the line from the box's middle towards (tx, ty) leaves the box
+    const cx2 = r[0] + r[2] / 2, cy2 = r[1] + r[3] / 2, dx = tx - cx2, dy = ty - cy2;
+    const s = Math.min(dx ? Math.abs(r[2] / 2 / dx) : Infinity, dy ? Math.abs(r[3] / 2 / dy) : Infinity);
+    return [cx2 + dx * s, cy2 + dy * s];
+  }
+  function drawAutoRefs() {
+    if (!refRoots.size) return;
+    const drawn = new Map();
+    for (const n of hits) if (!n.dir) { const r = screenRect(n); if (r[2] >= 24 && r[3] >= 16) drawn.set(n.path, r); }
+    if (drawn.size < 2) return;
+    let count = 0;
+    g.strokeStyle = pal.sub; g.fillStyle = pal.sub; g.lineWidth = 1.5;
+    for (const edges of refRoots.values()) for (const [from, to] of edges) {
+      const ra = drawn.get(from), rb = drawn.get(to);
+      if (!ra || !rb || ++count > 500) continue;
+      // boxes touch each other: the arrow crosses between them, from inside the user into the used file
+      const ca = [ra[0] + ra[2] / 2, ra[1] + ra[3] / 2], cb = [rb[0] + rb[2] / 2, rb[1] + rb[3] / 2];
+      const ea = border(ra, cb[0], cb[1]), eb = border(rb, ca[0], ca[1]);
+      const a = [ca[0] + (ea[0] - ca[0]) * 0.55, ca[1] + (ea[1] - ca[1]) * 0.55], b = [cb[0] + (eb[0] - cb[0]) * 0.55, cb[1] + (eb[1] - cb[1]) * 0.55];
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 8) continue;
+      const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+      const tip = [b[0] - Math.cos(ang) * 5, b[1] - Math.sin(ang) * 5];
+      g.globalAlpha = 0.5; g.strokeStyle = pal.bg; g.lineWidth = 4;   // a dark halo: readable over file previews
+      g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(tip[0], tip[1]); g.stroke();
+      g.globalAlpha = 0.85; g.strokeStyle = pal.sub; g.lineWidth = 1.5;
+      g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(tip[0], tip[1]); g.stroke();
+      g.save(); g.translate(b[0], b[1]); g.rotate(ang);
+      g.beginPath(); g.moveTo(0, 0); g.lineTo(-8, -4.5); g.lineTo(-8, 4.5); g.closePath(); g.fill();
+      g.restore();
+    }
+    g.globalAlpha = 1;
+  }
   function drawRefs() {
     for (const r of refs) {
       const a = centre(r.from), b = centre(r.to);
@@ -730,6 +859,10 @@ function createMap(canvas, hooks) {
       g.beginPath(); g.arc(a[0] - 10, a[1] - 10, 8, 0, Math.PI * 2); g.fillStyle = pal.bg; g.fill();
       g.strokeStyle = w.colour; g.lineWidth = 1.5; g.stroke();
       drawIcon("trigger", a[0] - 10, a[1] - 10, 11, w.colour);
+      if (b && Math.hypot(b[0] - a[0], b[1] - a[1]) > 90) {   // the signal's name where the wire leaves
+        g.font = "10px ui-monospace, monospace"; g.textBaseline = "middle"; g.fillStyle = w.colour;
+        g.fillText(w.signal, a[0] + 2, a[1] - 10);
+      }
       g.globalAlpha = 1;
     }
     let live = false;
@@ -857,6 +990,7 @@ function createMap(canvas, hooks) {
     return best;
   }
   function hitAt(px, py) {
+    for (const d of devHits) if (Math.hypot(px - d.x, py - d.y) <= d.r + 3) return d.node;   // a device's round icon
     for (let i = hits.length - 1; i >= 0; i--) {
       const r = screenRect(hits[i]);
       if (px >= r[0] && py >= r[1] && px <= r[0] + r[2] && py <= r[1] + r[3]) return hits[i];
@@ -908,6 +1042,12 @@ function createMap(canvas, hooks) {
   }
   const targets = [];
   async function zoomTo(path, ms) {
+    const dn = devNodes.find(d => d.path === path);
+    if (dn) {   // a device: its band, with it in the middle
+      const s = Math.max(dn.rect[2] * 6, DEV_AREA[2] * 0.6);
+      fitRect([dn.rect[0] + dn.rect[2] / 2 - s / 2, dn.rect[1] + dn.rect[3] / 2 - s / 2, s, s], ms);
+      return dn;
+    }
     targets.push(path);
     try {
       // "@/devices/…" walks down from the world; any other path from This PC ("/")
@@ -1041,9 +1181,11 @@ function createMap(canvas, hooks) {
   new ResizeObserver(() => { dirty = true; schedule(); }).observe(canvas);
 
   cw = canvas.clientWidth; ch = canvas.clientHeight;
-  fitRect(world.rect, 0);
+  fitRect(AROUND, 0);   // opens on everything: devices (left), This PC, servers and repos (right)
   return {
-    zoomTo, fit: () => fitRect(world.rect), fitPC: () => zoomTo("/"),
+    zoomTo, fit: () => fitRect(AROUND), fitPC: () => fitRect(world.rect),
+    setDevices: groups => { devGroups = groups || []; layoutDevices(); dirty = true; schedule(); },
+    isDevice: path => devNodes.some(d => d.path === path),
     zoomBy: f => zoomAt(cw / 2, ch / 2, f),
     select: async path => { const n = await zoomTo(path, 0); sel = n; dirty = true; schedule(); hooks.onSelect && hooks.onSelect(n); return n; },
     selected: () => sel,

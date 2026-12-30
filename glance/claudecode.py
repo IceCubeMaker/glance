@@ -32,7 +32,7 @@ FILE_WRITE = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebo
 NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit": "edit", "NotebookEdit": "edit",
          "Bash": "bash", "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "plan"}
 # glance's own tools offered to Claude Code (an in-process MCP server answered over the same stdin/stdout)
-GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks",) + agent.NEEDS_USER]
+GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks", "give_task") + agent.NEEDS_USER]
 MCP_PREFIX = "mcp__glance__"
 SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
 folders the user granted; a refused tool call means no access: ask for it with the glance request_access tool instead of
@@ -140,6 +140,7 @@ class ClaudeCodeRunner(agent.Runner):
         self.nreq = 0
         self.unboxed = {}             # tool_use_id -> the approved command that call may run outside the sandbox
         self.approved = {}            # tool_use_id -> an approved command that still runs in the sandbox (asked for by the user's rules)
+        self.repo_ok = set()          # tool_use_ids allowed by a GitHub repo grant (run outside the sandbox with git hooks off)
         self.limit = None             # usage limit hit in this round: unix time it ends, or True
 
     # ---------- the process ----------
@@ -240,6 +241,7 @@ class ClaudeCodeRunner(agent.Runner):
             self.tools.clear()
             self.unboxed.clear()
             self.approved.clear()
+            self.repo_ok.clear()
 
     def _run(self, text):
         self._send({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None,
@@ -445,7 +447,8 @@ class ClaudeCodeRunner(agent.Runner):
                 ctx.claim(full)
             elif name == "Bash":
                 cmd = args.get("command") or ""
-                if tid and cmd in (self.unboxed.get(tid), self.approved.get(tid)):
+                bare = cmd[len(tools.NO_HOOKS_PREFIX):] if cmd.startswith(tools.NO_HOOKS_PREFIX) else cmd
+                if tid and bare in (self.unboxed.get(tid), self.approved.get(tid)) and (bare == cmd or tid in self.repo_ok):
                     return None   # approved a moment ago (Claude Code asks a second time for the same call)
                 if args.get("dangerouslyDisableSandbox"):
                     return "commands run in the sandbox; leave dangerouslyDisableSandbox out"
@@ -455,7 +458,12 @@ class ClaudeCodeRunner(agent.Runner):
                 if rule == "deny":
                     return tools.command_refusal(which)
                 why = one_way(cmd)
-                if why or rule == "ask":
+                if why and rule != "ask" and tools.repo_covered(self.session.meta, cmd, self.root):
+                    if tid:   # a GitHub repo the user gave it: no question, runs as the user with git hooks off
+                        self.unboxed[tid] = cmd
+                        self.repo_ok.add(tid)
+                    why = None
+                elif why or rule == "ask":
                     detail = why or "the user wants to be asked before %s runs" % ", ".join(which)
                     ans = tools.ask(ctx, "gate", {"icon": classify_command(cmd), "target": cmd, "detail": detail,
                                                   "data": {"request": "command", "cwd": str(self.root)}})
@@ -484,7 +492,8 @@ class ClaudeCodeRunner(agent.Runner):
                                     "capabilities": {"tools": {}}, "serverInfo": {"name": "glance", "version": "1"}})
         if method == "tools/list":
             return _mcp_reply(mid, {"tools": [{"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]}
-                                              for t in GLANCE_TOOLS if not (self.alone() and t["name"] in agent.NEEDS_USER)]})
+                                              for t in GLANCE_TOOLS if not (self.alone() and t["name"] in agent.NEEDS_USER)
+                                              and not (t["name"] == "give_task" and not self.session.meta.get("can_task"))]})
         if method == "tools/call":
             p = m.get("params") or {}
             if p.get("name") not in {t["name"] for t in GLANCE_TOOLS}:
@@ -508,6 +517,8 @@ class ClaudeCodeRunner(agent.Runner):
             out["permissionDecisionReason"] = "glance: " + why
         elif tid and args.get("command") and self.unboxed.get(tid) == args["command"]:   # approved: runs as the user, like glance's own engine (git push needs ~/.ssh)
             out["updatedInput"] = dict(args, dangerouslyDisableSandbox=True)
+            if tid in self.repo_ok:   # allowed by a repo grant, not by the user's eyes: git hooks stay off
+                out["updatedInput"]["command"] = tools.NO_HOOKS_PREFIX + args["command"]
         return {"hookSpecificOutput": out}
 
     def _can_use(self, req):

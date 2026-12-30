@@ -14,7 +14,7 @@ const NAMES = {"explore": "reading / searching", "write": "editing code", "write
   "review": "reviewing", "plan": "planning", "delegate": "delegating to a subagent", "commit": "committing",
   "say": "model message", "wait-model": "waiting for the model", "wait-command": "waiting on a command",
   "wait-user": "waiting for you", "ask": "waiting for you", "gate": "one-way door: needs approval",
-  "error": "error", "loop": "going in circles", "done": "done", "start": "session start",
+  "error": "error", "loop": "going in circles", "done": "done", "start": "session start", "sleep": "asleep",
   "access": "access", "tasks": "tasks changed", "continue": "tasks still open: going on"};
 
 let S;
@@ -122,6 +122,14 @@ function overlay() {
       if (!outlines.has(g.path)) outlines.set(g.path, []);
       outlines.get(g.path).push({mode: g.mode, colour: c});
     }
+    // GitHub repos it was given: outlined like its folders (solid = it may push, dashed = pull requests / issues only)
+    const gh = (DOCK || []).find(gr => gr.path === "@/github");
+    if (gh && s.repos) for (const e of gh.items) {
+      const p = s.repos[repoFull(e.device.detail.url)], at = "@/github/" + e.name;
+      if (!p) continue;
+      if (!outlines.has(at)) outlines.set(at, []);
+      outlines.get(at).push({mode: p.push ? "rw" : "ro", colour: c});
+    }
     const steps = s.touched.slice(-60).map(t => t.path);
     if (steps.length > 1 && (s.status === "working" || s.status === "waiting" || s.id === sessionId)) trails.push({colour: c, steps});
     const last = s.touched.length ? s.touched[s.touched.length - 1].path : null;
@@ -139,7 +147,7 @@ function overlay() {
   const wires = [], sparks = [], now = Date.now() / 1000;
   for (const s of agents) {
     const c = colourOf(s), at = pos[s.id] || s.root;
-    for (const t of s.triggers || []) wires.push({path: t.path, to: at, colour: c, on: t.on, text: t.text});
+    for (const t of s.triggers || []) wires.push({path: t.path, to: at, colour: c, on: t.on, text: t.text, signal: t.signal || "changed"});
     for (const f of s.fires || []) {
       const key = s.id + f.ts;
       if (!fireSeen.has(key)) fireSeen.set(key, overviewSeen ? now : 0);
@@ -148,6 +156,13 @@ function overlay() {
       const by = f.by && OV.find(x => x.id === f.by);
       sparks.push({path: f.path, file: (f.changed || [])[0] || f.path, to: at, colour: c, age,
         from: by ? pos[by.id] : null, fromColour: by ? colourOf(by) : null});
+    }
+    // a task it gave another agent: a spark from it to that agent
+    for (const gv of s.gives || []) {
+      const key = s.id + gv.ts + "give";
+      if (!fireSeen.has(key)) fireSeen.set(key, overviewSeen ? now : 0);
+      const age = now - fireSeen.get(key), to = pos[gv.to];
+      if (age <= 6 && at && to) sparks.push({path: at, file: at, to, colour: c, age, from: null, fromColour: null});
     }
   }
   // which programs the selected agent may run, for the marks on program tiles (bin/ folders)
@@ -192,12 +207,13 @@ const STATUS_ICON = {working: "wait-model", waiting: "wait-user", done: "done", 
 function renderSidebar() {
   const list = $("#agent-list");
   const act = OV.filter(s => !s.closed);
-  // asleep: nothing to do, or resting until a set time (usage limit): a zZ beside it, the time in its tooltip
-  const zz = s => s.asleep ? `<span class="zz" title="${esc(s.sleep_until ? "resting until " + fmtTime(s.sleep_until) : "asleep: nothing to do")}">z<sup>z</sup></span>` : "";
+  // asleep (nothing to do, or resting until a set time: usage limit): its status icon is a Z, the time in its tooltip
+  const icon = s => s.asleep ? `<span class="zz" title="${esc(s.sleep_until ? "asleep: resting until " + fmtTime(s.sleep_until) : "asleep: nothing to do")}">${iconSvg("sleep", "k-sleep")}</span>`
+    : iconSvg(STATUS_ICON[s.status] || "start", "k-" + (STATUS_ICON[s.status] || "start"));
   const item = s => `<li class="agent${s.id === sessionId ? " sel" : ""}${s.active ? "" : " old"}${s.asleep ? " asleep" : ""}" data-id="${esc(s.id)}" style="--c:${colourOf(s)}">
-      <span class="sw"></span>${iconSvg(STATUS_ICON[s.status] || "start", "k-" + (STATUS_ICON[s.status] || "start"))}
+      <span class="sw"></span>${icon(s)}
       <span class="nm"><b>${esc(s.title || s.id)}</b><small>${s.current_task ? esc("on task " + s.current_task + ": " + (s.tasks[s.current_task - 1] || {}).text)
-        : esc([s.provider, s.model].filter(Boolean).join(" / "))}</small></span>${zz(s)}
+        : esc([s.provider, s.model].filter(Boolean).join(" / "))}</small></span>
       <button class="close${armed(s.id) ? " sure" : ""}" title="delete this agent: it stops and gives up its access and claims">${armed(s.id) ? "delete?" : "✕"}</button></li>` +
     // its subagents, hung under it in its colour (the same dots on leashes on the map)
     (s.subagents || []).map(sb => `<li class="sub${sb.active ? "" : " old"}" style="--c:${colourOf(s)}" title="${esc(sb.task || "")}">
@@ -243,8 +259,15 @@ function renderSidebar() {
   });
 }
 
+// overview answers can arrive out of order (a periodic one started before a save ends after it): only the newest counts
+let ovAsked = 0, ovShown = 0;
 async function refreshOverview() {
-  try { OV = await (await fetch("/api/overview")).json(); } catch (e) { return; }
+  const mine = ++ovAsked;
+  let got;
+  try { got = await (await fetch("/api/overview")).json(); } catch (e) { return; }
+  if (mine < ovShown) return;   // an older answer than the one already shown
+  ovShown = mine;
+  OV = got;
   renderSidebar();
   renderNeeds();
   renderSelPanel();
@@ -256,9 +279,17 @@ async function refreshOverview() {
       const k = s.id + o.ts + o.to;
       if (!opSeen.has(k)) { opSeen.set(k, overviewSeen ? Date.now() / 1000 : o.ts); fresh.push(o.to); }
     }
+    // files written since the last look: only their previews are out of date
+    const written = [];
+    for (const s of OV) for (const t of s.touched || []) {
+      if (t.kind !== "write") continue;
+      const k = s.id + t.ts + t.path;
+      if (!writeSeen.has(k)) { writeSeen.add(k); if (overviewSeen) written.push(t.path); }
+    }
     overviewSeen = true;
     // files agents created after their folder was listed: list that folder again
-    MAP.refreshPaths([].concat(...OV.filter(s => s.active || s.id === sessionId).map(s => s.touched.map(t => t.path))), fresh);
+    MAP.refreshPaths([].concat(...OV.filter(s => s.active || s.id === sessionId).map(s => s.touched.map(t => t.path))), fresh,
+      written.concat(fresh));
     // files moved away since: once the map has flown them over, list the folder they left again so the old tile goes
     for (const s of OV) for (const o of s.fileops || []) {
       const key = s.id + o.ts + o.from;
@@ -273,7 +304,7 @@ async function refreshOverview() {
   if (s) S.meta = Object.assign({}, S.meta, {title: s.title, provider: s.provider, model: s.model, root: s.root});
   schedule();
 }
-const movesSeen = new Set(), opSeen = new Map();
+const movesSeen = new Set(), opSeen = new Map(), writeSeen = new Set();
 let overviewSeen = false;
 let ovTimer = null;
 function refreshSoon() { clearTimeout(ovTimer); ovTimer = setTimeout(refreshOverview, 250); }
@@ -315,7 +346,8 @@ function renderAgentPanel(force) {
   const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea");
   if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group,
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task,
+    OV.filter(x => !x.closed && x.id !== s.id).map(x => [x.id, x.title]),
     s.deadline, s.deadline && Math.round((s.deadline - Date.now() / 1000) / 60)]);   // (minutes left: redrawn each minute)
   if (!force && brief.id === s.id && brief.sig === sig) return;
   const openLists = new Set([...box.querySelectorAll("details.chg[open]")].map(d => d.closest("li").dataset.i));
@@ -325,15 +357,19 @@ function renderAgentPanel(force) {
   const STATE = {todo: "to do", doing: "doing", review: "done? review it", accepted: "accepted", redo: "redo"};
   box.style.setProperty("--c", colourOf(s));
   const groupNames = [...new Set(OV.filter(x => !x.closed && x.group).map(x => x.group))];
+  const others = OV.filter(x => !x.closed && x.id !== s.id);
   box.innerHTML = `<input class="title" value="${esc(s.title)}" title="name">
     <label class="grouprow">Group <input class="group" list="group-names" value="${esc(s.group || "")}" placeholder="none: type a name to group agents in the left bar" autocomplete="off">
       <datalist id="group-names">${groupNames.map(g => `<option value="${esc(g)}">`).join("")}</datalist></label>
+    ${others.length ? `<div class="cantask" title="which agents this one may give tasks to (with its give_task tool)"><span>May give tasks to</span>
+      ${others.map(o => `<button class="chip${(s.can_task || []).includes(o.id) ? " on" : ""}" data-to="${esc(o.id)}" style="--c:${colourOf(o)}">${esc(o.title || o.id)}</button>`).join("")}</div>` : ""}
     <label>Identity <textarea class="identity" rows="3" placeholder="who this agent is and what it is for">${esc(s.identity || "")}</textarea></label>
     <div class="tasks-hd">Tasks${s.current_task ? ` <small>on #${s.current_task}</small>` : ""}</div>
     <ol class="tasks">${(s.tasks || []).map((t, i) => `<li class="t-${t.state}" data-i="${i}">
       <button class="st" title="${esc(STATE[t.state] || t.state)}">${t.state === "accepted" ? "✓" : t.state === "review" ? "?" : t.state === "doing" ? "▶" : t.state === "redo" ? "↺" : "○"}</button>
       <span class="tx"><textarea rows="1">${esc(t.text)}</textarea><small>${[T[i] && T[i].doing ? "started " + fmtTime(T[i].doing) : "", T[i] && T[i].review ? "crossed off " + fmtTime(T[i].review) : "",
-        T[i] && T[i].accepted ? "accepted " + fmtTime(T[i].accepted) : "", t.state === "redo" && t.feedback ? "feedback: " + esc(t.feedback) : ""].filter(Boolean).join(" · ")}</small>
+        T[i] && T[i].accepted ? "accepted " + fmtTime(T[i].accepted) : "", t.state === "redo" && t.feedback ? "feedback: " + esc(t.feedback) : "",
+        t.from ? "from " + esc((OV.find(x => x.id === t.from) || {}).title || "another agent") : ""].filter(Boolean).join(" · ")}</small>
       ${(t.subtasks || []).length ? `<ul class="subs">${t.subtasks.map(st => `<li class="s-${esc(st.state)}">${st.state === "done" ? "✓" : st.state === "doing" ? "▶" : st.state === "dropped" ? "–" : "○"} ${esc(st.text)}</li>`).join("")}</ul>` : ""}
       ${(s.task_changes || [])[i] && s.task_changes[i].length && ["review", "accepted", "redo", "doing"].includes(t.state) ? `<details class="chg"><summary>${s.task_changes[i].length} file${s.task_changes[i].length > 1 ? "s" : ""} changed</summary>
         <ul>${s.task_changes[i].map((c, j) => `<li><a href="#" data-diff="${j}" title="${esc(c.path)}">${esc(c.path.split("/").pop())}</a>${c.new ? " <em>new</em>" : ""} <span class="add">+${c.adds}</span> <span class="del">−${c.dels}</span> <button class="mini" data-show="${j}" title="show on the map">map</button></li>`).join("")}</ul></details>` : ""}
@@ -363,6 +399,15 @@ function renderAgentPanel(force) {
     refreshSoon();
   };
   grp.onchange = saveGroup;
+  box.querySelectorAll(".cantask .chip").forEach(b => b.onclick = async () => {
+    const now = new Set(s.can_task || []), id = b.dataset.to;
+    now.has(id) ? now.delete(id) : now.add(id);
+    const r = await post("/api/cantask", {session: s.id, to: [...now]});
+    if (!r.ok) { flash(r.data.error || "could not change it"); return; }
+    s.can_task = r.data.can_task;
+    renderAgentPanel(true);
+    refreshSoon();
+  });
   grp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); grp.blur(); } };
   box.querySelectorAll("details.chg").forEach(d => { if (openLists.has(d.closest("li").dataset.i)) d.open = true; });
   const tasks = () => [...box.querySelectorAll(".tasks > li")].map(li => {
@@ -371,9 +416,19 @@ function renderAgentPanel(force) {
   });
   const save = async (extra) => {
     const body = Object.assign({session: s.id, title: box.querySelector(".title").value, identity: box.querySelector(".identity").value, tasks: tasks()}, extra || {});
+    // one save at a time: a second click before the redraw would work from the old list (and its old numbers)
+    box.querySelectorAll(".tasks button, .add-task button").forEach(b => { b.disabled = true; });
     const r = await post("/api/agent", body);
-    if (!r.ok) { flash(r.data.error || "could not save"); return r; }
+    if (!r.ok) {
+      box.querySelectorAll(".tasks button, .add-task button").forEach(b => { b.disabled = false; });
+      flash(r.data.error || "could not save");
+      return r;
+    }
     brief.dirty = false;
+    // drawn from what the server saved, at once (not only after the next overview, which may fail or be older)
+    const cur = current();
+    if (cur && cur.id === s.id) Object.assign(cur, {tasks: r.data.tasks, title: r.data.title, identity: r.data.identity});
+    renderAgentPanel(true);
     await refreshOverview();
     renderAgentPanel(true);
     return r;
@@ -464,11 +519,37 @@ function renderWorldPanel(box, n) {
   const facts = dv ? [["status", dv.online ? "online" : "offline"], dv.address ? ["address", dv.address] : null]
     .concat(Object.entries(dv.detail || {}).filter(([, v]) => v)).filter(Boolean) : [];
   const url = dv && dv.detail && /^https:\/\/github\.com\//.test(dv.detail.url || "") ? dv.detail.url : "";
+  const signals = dv && dv.kind !== "repo";   // devices and servers emit online / offline
+  // a GitHub repo: what the selected agent may do on it without asking (pushes with your git / gh login)
+  const full = dv && dv.kind === "repo" ? repoFull(url) : null, ag = current();
+  let repoHtml = "";
+  if (full && ag && !ag.closed) {
+    const perms = (ag.repos || {})[full] || {};
+    const tb = (k, label) => `<button data-rp="${k}" class="${perms[k] ? "on" : ""}">${label}</button>`;
+    repoHtml = `<div class="acc" style="--c:${colourOf(ag)}"><span class="who"><span class="sw"></span>${esc(ag.title || ag.id)} on ${esc(full)}</span>
+      <div class="seg">${tb("push", "Push")}${tb("force", "Force push")}${tb("prs", "Pull requests")}${tb("issues", "Issues")}</div>
+      <small>${Object.keys(perms).length ? "it does these without asking you, with your git / gh login" : "nothing: pushing and pull requests ask you first"}</small></div>`;
+  }
+  const draft = signals ? signalDraft(box, n) : null;
   box.innerHTML = `<div class="hd">${iconSvg(icon, dv && dv.online ? "k-review" : "k-wait-model")}<code title="${esc(n.path)}">${esc(n.name)}</code><button class="x" title="close">✕</button></div>
     <div class="meta">${esc(kind)}${n.dir && n.children ? " · " + n.children.length + " inside" : ""}</div>
     ${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` : ""}
+    ${signals ? signalsHtml(n) : ""}${repoHtml}
     <div class="btns">${n.dir ? `<button data-zoom>Zoom in</button>` : ""}${dv && dv.kind === "drive" && dv.detail.mount ? `<button data-mount>Show its files</button>` : ""}${url ? `<a class="btnlink" href="${esc(url)}" target="_blank" rel="noopener">Open on GitHub</a>` : ""}</div>`;
   box.querySelector(".x").onclick = () => { SEL = null; renderSelPanel(); };
+  if (signals) wireSignals(box, n, draft);
+  box.querySelectorAll("[data-rp]").forEach(b => b.onclick = async () => {
+    const perms = Object.assign({}, (ag.repos || {})[full] || {}), k = b.dataset.rp;
+    perms[k] = !perms[k];
+    if (k === "force" && perms.force) perms.push = true;    // force push is a kind of push
+    if (k === "push" && !perms.push) perms.force = false;
+    const r = await post("/api/repos", {session: ag.id, repo: full, perms: Object.fromEntries(Object.entries(perms).map(([x, v]) => [x, !!v]))});
+    if (!r.ok) { flash(r.data.error || "could not change it"); return; }
+    ag.repos = r.data.repos;
+    renderSelPanel();
+    MAP.redraw();
+    refreshSoon();
+  });
   const z = box.querySelector("[data-zoom]");
   if (z) z.onclick = () => MAP.zoomTo(n.path);
   if (dv && dv.kind === "repo") showRepoPlaces(box, n);
@@ -493,6 +574,7 @@ async function loadDock() {
     } catch (e) { return null; }
   }));
   DOCK = got.filter(g => g && g.items.length);
+  if (MAP) MAP.setDevices(DOCK);   // drawn on the map too: round icons left of This PC
   renderDock();
 }
 function renderDock() {
@@ -506,7 +588,7 @@ function renderDock() {
   box.querySelectorAll(".chip").forEach(b => b.onclick = () => {
     const grp = DOCK[+b.dataset.g], e = grp.items[+b.dataset.i], path = grp.path + "/" + e.name;
     SEL = (MAP && MAP.nodeOf(path)) || {path, name: e.name, dir: !!e.dir, info: e, children: null};
-    if (e.dir && MAP) MAP.select(path);   // a server with files: its files on the map
+    if (MAP && (e.dir || MAP.isDevice(path))) MAP.select(path);   // a server's files, or the device's icon, on the map
     renderSelPanel();
     renderDock();
   });
@@ -515,10 +597,13 @@ function setupDock() {
   const box = $("#dock"), btn = $("#dock-toggle");
   const show = on => { box.hidden = !on; btn.classList.toggle("on", on); localStorage.setItem("glance-dock", on ? "1" : "0"); if (on) renderDock(); };
   btn.onclick = () => show(box.hidden);
-  show(localStorage.getItem("glance-dock") === "1" || (localStorage.getItem("glance-dock") === null && !matchMedia("(max-width: 700px)").matches));
+  show(localStorage.getItem("glance-dock") === "1");   // (closed at first: the devices are on the map too)
   loadDock();
   setInterval(loadDock, 30000);   // devices come and go (phones, Bluetooth, USB)
 }
+
+// owner/name (lower case) of a GitHub URL, the key of an agent's repo access
+const repoFull = url => { const m = /github\.com[:/]+([\w.-]+)\/([\w.-]+?)(\.git)?\/?$/i.exec(url || ""); return m ? (m[1] + "/" + m[2]).toLowerCase() : null; };
 
 // where a GitHub repo is cloned and referenced: listed in its panel and drawn as lines on the map
 const PLACES = new Map();   // repo -> {t, d}: the panel is redrawn every 2 s, the answer is reused for 30 s
@@ -591,9 +676,7 @@ function renderSelPanel(msg) {
   box.hidden = false;
   if (SEL.path[0] === "@") return renderWorldPanel(box, SEL);
   const n = SEL, s = current(), info = n.info || {};
-  // a half-typed trigger survives the panel's redraws
-  const oldT = box.querySelector(".tadd input");
-  const tDraft = oldT && box.dataset.path === n.path ? oldT.value : "", tFocus = oldT && document.activeElement === oldT;
+  const draft = signalDraft(box, n);
   const what = n.dir ? [info.used != null ? (info.measuring ? "≈ " : "") + fmtSize(info.used) + (info.measuring ? " (measuring)" : " on disk") : "",
       info.n != null ? info.n + (info.n >= 1000 ? "+" : "") + " entries" : ""].filter(Boolean).join(" · ") || "folder"
     : info.link ? "link" : fmtSize(info.size || 0) + (info.used != null && Math.abs(info.used - (info.size || 0)) > 8192 ? " (" + fmtSize(info.used) + " on disk)" : "");
@@ -612,12 +695,6 @@ function renderSelPanel(msg) {
     const note = busy ? `<small class="waitmsg">checking the folder…</small>` : wait ? `<small class="waitmsg">still checking ${esc(name)}…</small>` : from;
     accessHtml = `<div class="acc" style="--c:${colourOf(s)}"><span class="who"><span class="sw"></span>${esc(s.title || s.id)}</span>
       <div class="seg">${btn("none", "No access")}${btn("ro", "Read")}${btn("rw", "Read + write")}</div>${note}</div>`;
-    // file triggers: when this changes, the agent gets to work
-    const mine = (s.triggers || []).filter(t => t.path === n.path);
-    accessHtml += `<div class="acc trig" style="--c:${colourOf(s)}"><span class="who">${iconSvg("trigger", "k-run")} when this ${n.dir ? "folder" : "file"} changes</span>
-      ${mine.map(t => `<div class="trow${t.on ? "" : " off"}" data-tid="${esc(t.id)}"><span>${esc(t.text)}</span>
-        <button class="mini" data-ton>${t.on ? "on" : "off"}</button><button class="mini" data-tdel title="remove">✕</button></div>`).join("")}
-      <form class="tadd"><input placeholder="${esc(s.title || "the agent")} should… (e.g. update the docs)" autocomplete="off"><button>Add trigger</button></form></div>`;
     if (!n.dir && info.exec) {   // a program: may this agent run it?
       const rules = s.command_rules || {}, def = rules.default || "allow", own = (rules.programs || {})[n.name];
       const eff = own || def;
@@ -632,7 +709,7 @@ function renderSelPanel(msg) {
   const err = msg || (s && accessError && accessError.session === s.id && accessError.path === n.path ? accessError.error : "");
   box.innerHTML = `<div class="hd">${iconSvg(n.dir ? "folder" : "write", n.dir ? "k-download" : "k-explore")}<code title="${esc(n.path)}">${esc(n.path)}</code><button class="x" title="close">✕</button></div>
     <div class="meta">${esc(what)}${info.net ? " · network mount" : ""}${info.virtual ? " · system (virtual)" : ""}</div>
-    ${accessHtml}${err ? `<p class="err">${esc(err)}</p>` : ""}
+    ${accessHtml}${info.protected || info.more ? "" : signalsHtml(n)}${err ? `<p class="err">${esc(err)}</p>` : ""}
     <div class="btns">${n.path !== "/" ? `<button data-up title="select the folder this is in">Parent</button>` : ""}<button data-zoom>Zoom in</button>${S.events.length ? `<button data-act>Activity</button>` : ""}</div>
     ${info.protected ? "" : `<div class="btns files">${n.dir ? `<button data-new="touch">New file</button><button data-new="mkdir">New folder</button>` : ""}<button class="danger" data-trash>Move to trash</button></div>
     <form class="newname" hidden><input placeholder="name" autocomplete="off"><button class="yes">Create</button></form>`}`;
@@ -644,19 +721,7 @@ function renderSelPanel(msg) {
   if (act) act.onclick = () => openFile(n.path);
   box.querySelectorAll("[data-m]").forEach(b => b.onclick = () => setAccess(n.path, b.dataset.m));
   if (info.protected || info.more) MAP.setRefs([]); else showRefs(box, n);
-  box.dataset.path = n.path;
-  const tadd = box.querySelector(".tadd");
-  if (tadd && tDraft) { tadd.querySelector("input").value = tDraft; if (tFocus) tadd.querySelector("input").focus(); }
-  if (tadd) tadd.onsubmit = e => {
-    e.preventDefault();
-    const text = tadd.querySelector("input").value.trim();
-    if (text) setTriggers(ts => ts.concat([{path: n.path, text, on: true}]));
-  };
-  box.querySelectorAll(".trow").forEach(row => {
-    const id = row.dataset.tid;
-    row.querySelector("[data-ton]").onclick = () => setTriggers(ts => ts.map(t => t.id === id ? Object.assign({}, t, {on: !t.on}) : t));
-    row.querySelector("[data-tdel]").onclick = () => setTriggers(ts => ts.filter(t => t.id !== id));
-  });
+  wireSignals(box, n, draft);
   box.querySelectorAll("[data-run]").forEach(b => b.onclick = () => setRun({program: n.name, mode: b.dataset.run}));
   box.querySelectorAll("[data-rundef]").forEach(b => b.onclick = () => setRun({default: b.dataset.rundef}));
   const rr = box.querySelector("[data-runreset]");
@@ -695,19 +760,66 @@ function flash(text) {
   clearTimeout(flash.t); flash.t = setTimeout(() => { f.hidden = true; }, 6000);
 }
 
-// the selected agent's file triggers, changed as a whole (the server checks each: a path it may read, a text)
-async function setTriggers(change) {
-  const s = current();
-  if (!s) return;
-  const list = change((s.triggers || []).map(t => ({id: t.id, path: t.path, text: t.text, on: t.on})));
-  const r = await post("/api/triggers", {session: s.id, triggers: list});
-  if (!r.ok) { renderSelPanel(r.data.error || "could not change the triggers"); return; }
+// ---------- signals (like Godot's): what this emits, and which agents are connected to it ----------
+// Files, folders and devices emit signals (glance/triggers.py); an agent connected to one gets its task when it is
+// emitted. The panel lists each signal with its connections (any agent, in its colour) and connects a new one.
+const SIGNALS = {file: {changed: "its content changes", deleted: "it is deleted"},
+  folder: {changed: "anything in it changes", file_added: "a file appears in it", file_removed: "a file goes from it"},
+  device: {online: "it comes online", offline: "it goes offline"}};
+const kindOfNode = n => n.path[0] === "@" ? "device" : n.dir ? "folder" : "file";
+function signalsHtml(n) {
+  const kind = kindOfNode(n), sigs = SIGNALS[kind], agents = OV.filter(s => !s.closed);
+  const conns = sig => agents.flatMap(s => (s.triggers || []).filter(t => t.path === n.path && (t.signal || "changed") === sig).map(t => ({s, t})));
+  const pick = (current() && !current().closed ? current().id : (agents[0] || {}).id);
+  return `<div class="acc sig"><span class="who">${iconSvg("trigger", "k-run")} signals</span>
+    ${Object.entries(sigs).map(([sig, when]) => `<div class="sg"><code title="emitted when ${esc(when)}">${sig}</code><small>${esc(when)}</small>
+      ${conns(sig).map(({s, t}) => `<div class="trow${t.on ? "" : " off"}" data-sid="${esc(s.id)}" data-tid="${esc(t.id)}"><i style="--c:${colourOf(s)}"></i>
+        <span title="${esc(t.text)}">${esc(s.title || s.id)}: ${esc(t.text)}</span>
+        <button class="mini" data-ton>${t.on ? "on" : "off"}</button><button class="mini" data-tdel title="disconnect">✕</button></div>`).join("")}</div>`).join("")}
+    ${agents.length ? `<form class="sigadd"><div class="row"><select name="sig">${Object.keys(sigs).map(k => `<option>${k}</option>`).join("")}</select>→
+      <select name="agent">${agents.map(s => `<option value="${esc(s.id)}"${s.id === pick ? " selected" : ""}>${esc(s.title || s.id)}</option>`).join("")}</select></div>
+      <div class="row"><input name="text" placeholder="task when it is emitted (e.g. update the docs)" autocomplete="off"><button>Connect</button></div></form>`
+      : `<small>make an agent first, then connect it here</small>`}</div>`;
+}
+// what was being typed into the connect form survives the panel's redraws (every 2 s)
+function signalDraft(box, n) {
+  const f = box.querySelector(".sigadd");
+  if (!f || box.dataset.path !== n.path) return null;
+  return {sig: f.sig.value, agent: f.agent.value, text: f.text.value, focus: document.activeElement === f.text};
+}
+function wireSignals(box, n, draft) {
+  box.dataset.path = n.path;
+  const f = box.querySelector(".sigadd");
+  if (f && draft) {
+    if ([...f.sig.options].some(o => o.value === draft.sig)) f.sig.value = draft.sig;
+    if ([...f.agent.options].some(o => o.value === draft.agent)) f.agent.value = draft.agent;
+    f.text.value = draft.text;
+    if (draft.focus) f.text.focus();
+  }
+  if (f) f.onsubmit = async e => {
+    e.preventDefault();
+    const text = f.text.value.trim();
+    if (!text) { f.text.focus(); return; }
+    if (await setTriggersFor(f.agent.value, ts => ts.concat([{path: n.path, signal: f.sig.value, text, on: true}]))) f.text.value = "";
+    renderSelPanel();
+  };
+  box.querySelectorAll(".sig .trow").forEach(row => {
+    const sid = row.dataset.sid, id = row.dataset.tid;
+    row.querySelector("[data-ton]").onclick = async () => { await setTriggersFor(sid, ts => ts.map(t => t.id === id ? Object.assign({}, t, {on: !t.on}) : t)); renderSelPanel(); };
+    row.querySelector("[data-tdel]").onclick = async () => { await setTriggersFor(sid, ts => ts.filter(t => t.id !== id)); renderSelPanel(); };
+  });
+}
+// one agent's connections, changed as a whole (the server checks each: an emitter it may read, a signal, a task)
+async function setTriggersFor(sid, change) {
+  const s = OV.find(x => x.id === sid);
+  if (!s) return false;
+  const list = change((s.triggers || []).map(t => ({id: t.id, path: t.path, signal: t.signal, text: t.text, on: t.on})));
+  const r = await post("/api/triggers", {session: sid, triggers: list});
+  if (!r.ok) { flash(r.data.error || "could not change the connections"); return false; }
   s.triggers = r.data.triggers;
-  const typed = document.querySelector("#selpanel .tadd input");
-  if (typed) typed.value = "";   // (added: not kept as a draft)
-  renderSelPanel();
   MAP.redraw();
   refreshSoon();
+  return true;
 }
 
 // which programs the selected agent may run (applies to its next command)
@@ -1058,7 +1170,8 @@ async function boot() {
     interesting: () => [info.home].concat(...OV.filter(s => s.active || s.id === sessionId).map(s => [s.root].concat(s.grants.map(g => g.path)))).filter(Boolean),
   });
   window.glanceMap = MAP;   // for the end-to-end tests
-  $("#map-fit").onclick = () => MAP.fit();
+  $("#map-fit").onclick = () => MAP.fitPC();
+  $("#map-all").onclick = () => MAP.fit();
   setupDock();
   $("#map-agent").onclick = () => { const s = current(); if (s && s.root) MAP.zoomTo(s.root); };
   $("#map-in").onclick = () => MAP.zoomBy(1.6);

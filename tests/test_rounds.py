@@ -314,6 +314,28 @@ class RoundsTest(unittest.TestCase):
         self.assertFalse(any(e["kind"] == "gate" for e in s.events))
         self.assertIn("already have this access", self.model.seen[2][0])
 
+    # ---------- agents giving each other tasks ----------
+    def test_an_agent_gives_another_a_task_only_when_allowed(self):
+        s, r = self.start([call("wait_for_user"), Reply("waiting")], ["one"])
+        self.until(lambda: r.waiting_user, "waiting")
+        b = self.agent.start(None, "p", None, None, "builder")
+        self.agent.set_grants(b.id, [{"path": str(self.other), "mode": "rw"}])
+        from glance import tools
+        with self.assertRaises(tools.ToolError):
+            r.give_task("builder", "build it")             # not allowed yet
+        self.assertEqual(self.agent.set_can_task(s.id, [b.id]), [b.id])
+        self.assertIn("builder", r.brief_text())
+        self.model.replies = [DONE[1](), Reply("built")]   # what the builder does with it
+        text = r.give_task("Builder", "build it")          # names are matched without case
+        self.assertIn("task 1 given to builder", text)
+        self.assertEqual((b.meta["tasks"][0]["text"], b.meta["tasks"][0]["from"]), ("build it", s.id))
+        self.assertTrue(any(e["kind"] == "give" and e["data"]["to"] == b.id for e in s.events))
+        self.until(lambda: any(e["kind"] == "done" for e in b.events), "the builder's run")
+        self.assertIn("gave you a task", self.model.seen[-2][0])
+        for bad in ([s.id], ["nobody"], "x"):
+            with self.assertRaises(ValueError):
+                self.agent.set_can_task(s.id, bad)
+
     # ---------- time limit ----------
     def test_it_stops_when_its_time_is_up(self):
         slow = lambda m: (time.sleep(0.2), call("write", path="a.txt", content="x"))[1]

@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
+from glance import classify
 from glance.classify import classify_tool, one_way, programs
 from glance.rounds import ALONE
 
@@ -54,6 +55,9 @@ SPECS = [
      "parameters": _obj({"steps": {"type": "array", "items": _obj({"text": S, "state": {"type": "string", "enum": ["todo", "doing", "done", "dropped"]}}, ["text", "state"])}}, ["steps"])},
     {"name": "tasks", "description": "Mark one of the tasks the user gave you (listed in [glance] notes, by number) as doing or done.",
      "parameters": _obj({"number": {"type": "integer"}, "state": {"type": "string", "enum": ["todo", "doing", "done"]}}, ["number", "state"])},
+    {"name": "give_task", "description": "Give another agent a task. Only the agents listed in your [glance] notes as ones you "
+                                         "may give tasks to; it works on it on its own (you are not told when it is done).",
+     "parameters": _obj({"agent": {"type": "string", "description": "its name"}, "task": S}, ["agent", "task"])},
     {"name": "ask_user", "description": "Ask the user a question. The answer comes later: go on with work that does not depend on it. "
                                         "Offer short options when possible.",
      "parameters": _obj({"question": S, "options": {"type": "array", "items": S}}, ["question"])},
@@ -879,6 +883,67 @@ def command_rule(meta, cmd):
     return worst, which
 
 
+# GitHub repos the user gave the agent (meta["repos"] = {"owner/name": {push, force, prs, issues}}): pushing to them,
+# their pull requests and issues need no approval. Only when the whole command is those operations plus harmless git
+# commands (anything else mixed in, a cd, or git -C: asked as before); the push target is checked where it really
+# goes (git remote get-url --push), and hooks are off for the run, which happens outside the sandbox like an approved one.
+REPO_PERMS = ("push", "force", "prs", "issues")
+REPO_SAFE = re.compile(r"^git (add|commit|status|log|diff|fetch|pull|checkout|switch|branch|show|rev-parse|tag|"
+                       r"remote( -v| get-url .*)?$|stash( push| pop| list)?$)(\s|$)|^(ls|cat|echo|pwd|true)(\s|$)")
+GITHUB_URL = re.compile(r"github\.com[:/]+([\w.-]+)/([\w.-]+?)(\.git)?/?$", re.I)
+NO_HOOKS_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null"}
+NO_HOOKS_PREFIX = "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; "
+
+
+def repo_name(url):
+    """owner/name (lower case) of a GitHub URL, else None."""
+    m = GITHUB_URL.search(url or "")
+    return ("%s/%s" % (m.group(1), m.group(2))).lower() if m else None
+
+
+def _remote_repo(cwd, remote):
+    if "://" in remote or remote.startswith("git@"):
+        return repo_name(remote)
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), "remote", "get-url", "--push", remote], capture_output=True, text=True, timeout=5,
+                           env=dict(os.environ, **NO_HOOKS_ENV))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return repo_name(r.stdout.strip()) if r.returncode == 0 else None
+
+
+def repo_covered(meta, cmd, cwd):
+    """True when every part of the command is a GitHub operation the user allowed on that repo, or harmless git."""
+    repos = {k.lower(): v for k, v in (meta.get("repos") or {}).items()}
+    if not repos or re.search(r"\bgit\s+(-C|--git-dir|--work-tree|-c)\b", cmd) or re.search(r"(^|[;&|(]\s*)(cd|pushd)\s", cmd):
+        return False
+    covered = False
+    for seg in classify.segments(cmd):
+        if not one_way(seg):
+            if not REPO_SAFE.search(seg):
+                return False   # something else mixed in: asked as before
+            continue
+        w = seg.split()
+        if w[:2] == ["git", "push"]:
+            args = w[2:]
+            pos = [a for a in args if not a.startswith("-")]
+            repo = _remote_repo(cwd, pos[0] if pos else "origin")
+            force = any(a in ("-f", "--force", "--delete", "-d", "--mirror") or a.startswith("--force") for a in args) \
+                or any(p.startswith("+") or p.startswith(":") for p in pos[1:])
+            need = ("push", "force") if force else ("push",)
+        elif w[:2] in (["gh", "pr"], ["gh", "issue"]):
+            rflag = next((w[i + 1] for i, a in enumerate(w[:-1]) if a in ("-R", "--repo")), None)
+            repo = (rflag.lower() if rflag and "/" in rflag and "://" not in rflag else repo_name(rflag)) if rflag else _remote_repo(cwd, "origin")
+            need = ("prs",) if w[1] == "pr" else ("issues",)
+        else:
+            return False   # another one-way command (rm -r, gh release, git reset --hard ...): asked as before
+        perms = repos.get(repo or "")
+        if not perms or not all(perms.get(p) for p in need):
+            return False
+        covered = True
+    return covered
+
+
 def command_refusal(which):
     return ("Not allowed: the user has not allowed you to run %s (they set which programs you may run on the map). Do not "
             "try to get around it; do it another way, or ask the user." % ", ".join(which))
@@ -892,7 +957,9 @@ def t_bash(ctx, a):
     if rule == "deny":
         return command_refusal(which), True
     why = one_way(cmd)
-    approved = False
+    approved = repo_ok = False
+    if why and rule != "ask" and repo_covered(ctx.session.meta, cmd, ctx.root):   # a GitHub repo the user gave it
+        why, approved, repo_ok = None, True, True
     if why or rule == "ask":
         detail = why or "the user wants to be asked before %s runs" % ", ".join(which)
         answer = ask(ctx, "gate", {"target": cmd, "detail": detail, "data": {"request": "command", "cwd": str(ctx.root)}})
@@ -909,7 +976,8 @@ def t_bash(ctx, a):
         locked = ctx.locked()
         argv = ["bash", "-c", cmd] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd]
         proc = subprocess.Popen(argv, cwd=ctx.root if ctx.root.is_dir() else "/tmp", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+                                stdin=subprocess.DEVNULL, start_new_session=True,
+                                env=dict(os.environ, **NO_HOOKS_ENV) if repo_ok else None)   # (no hooks outside the sandbox)
         deadline = time.time() + timeout
         out = b""
         try:
@@ -1071,6 +1139,18 @@ def t_tasks(ctx, a):
     if a.get("state") not in ("todo", "doing", "done"):
         raise ToolError("state must be todo, doing or done")
     return ctx.brief.set_task(number, a["state"]), False
+
+
+def t_give_task(ctx, a):
+    """Another agent gets a task (only agents the user allowed this one to give tasks to)."""
+    if ctx.brief is None or not hasattr(ctx.brief, "give_task"):
+        raise ToolError("only the main agent can give tasks")
+    agent, task = a.get("agent"), a.get("task")
+    if not isinstance(agent, str) or not agent.strip():
+        raise ToolError("agent is required: its name, as listed in your [glance] notes")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    return ctx.brief.give_task(agent.strip(), task.strip()), False
 
 
 def t_ask_user(ctx, a):

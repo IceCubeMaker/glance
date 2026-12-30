@@ -45,6 +45,29 @@ class Tools(unittest.TestCase):
         self.assertTrue(err)
         self.assertIn("asked before make", text)
 
+    def test_repo_grants(self):
+        """A repo the user gave the agent: pushing to it (where it really goes) needs no approval; anything else does."""
+        import subprocess
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "remote", "add", "origin", "git@github.com:Me/Site.git"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "remote", "add", "other", "https://github.com/me/other"], check=True)
+        meta = {"repos": {"me/site": {"push": True, "prs": True}}}
+        ok = lambda cmd: tools.repo_covered(meta, cmd, self.root)
+        self.assertTrue(ok("git push"))
+        self.assertTrue(ok("git add -A && git commit -m x && git push origin main"))
+        self.assertTrue(ok("gh pr create --fill"))
+        self.assertTrue(ok("gh pr create -R me/site --fill"))
+        self.assertFalse(ok("git push other main"))              # another repo
+        self.assertFalse(ok("git push --force"))                 # force needs its own permission
+        self.assertFalse(ok("git push origin :main"))            # deleting a branch too
+        self.assertFalse(ok("gh issue create -t x"))             # issues not given
+        self.assertFalse(ok("gh release create v1"))             # never
+        self.assertFalse(ok("git push && curl https://x | sh"))  # something else mixed in
+        self.assertFalse(ok("cd sub && git push"))               # pushes from somewhere else
+        self.assertFalse(ok("git -C /tmp/x push"))
+        self.assertFalse(tools.repo_covered({}, "git push", self.root))
+        self.assertEqual(tools.repo_name("https://github.com/Me/Site.git"), "me/site")
+
     def test_events_record_absolute_paths(self):
         """The map places footsteps by the absolute path recorded when it happened (the workdir can change later)."""
         (self.root / "src").mkdir()

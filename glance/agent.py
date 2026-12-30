@@ -7,6 +7,7 @@ through server.answer_handlers -> Runner.answer().
 import json
 import os
 import pathlib
+import re
 import threading
 import time
 
@@ -42,7 +43,7 @@ report with PASS or FAIL followed by the evidence."""
 
 MAX_STEPS = {"main": 80, "sub": 40}   # per round
 NEEDS_USER = ("ask_user", "request_access", "wait_for_user")   # not offered to an agent that works alone
-MAIN_ONLY = ("spawn_subagent", "tasks") + NEEDS_USER
+MAIN_ONLY = ("spawn_subagent", "tasks", "give_task") + NEEDS_USER
 
 
 def workdir_of(meta):
@@ -129,6 +130,8 @@ class Agent:
         loops = repair.Loops()
         for _ in range(MAX_STEPS[self.kind]):
             hidden = MAIN_ONLY if self.kind != "main" else NEEDS_USER if r.alone() else ()
+            if not r.session.meta.get("can_task"):   # the user allowed it to give tasks to nobody
+                hidden = tuple(hidden) + ("give_task",)
             specs = [s for s in tools.SPECS if s["name"] not in hidden]
             if r.stopping:
                 return "stopped by the user", "stopped"
@@ -346,6 +349,15 @@ class Runner(rounds.Rounds):
                         for i, t in enumerate(tasks)))
         if self.alone():
             out += "\n\n[glance] " + rounds.ALONE
+        if meta.get("repos"):
+            say = {"push": "push", "force": "force push", "prs": "pull requests", "issues": "issues"}
+            out += ("\n\n[glance] GitHub repos the user gave you (these run without approval, with the user's credentials; "
+                    "run them on their own or with plain git add/commit, not mixed with other commands): %s."
+                    % "; ".join("%s (%s)" % (k, ", ".join(say[p] for p in tools.REPO_PERMS if v.get(p))) for k, v in meta["repos"].items()))
+        names = [n for n in (title_of(x) for x in meta.get("can_task") or []) if n]
+        if names:
+            out += ("\n\n[glance] You may give tasks to these agents with give_task (by name): %s. Give a task when a "
+                    "part of the work is theirs; they work on it on their own." % ", ".join(names))
         if meta.get("deadline"):
             left = max(0, int((meta["deadline"] - time.time()) / 60))
             out += ("\n\n[glance] You have until %s (about %d minutes) for this work, then you are stopped. Work so that "
@@ -373,6 +385,8 @@ class Runner(rounds.Rounds):
                         item["schedule"] = t["schedule"][:40]
                     if isinstance(t.get("trigger"), str):
                         item["trigger"] = t["trigger"][:40]
+                    if isinstance(t.get("from"), str):   # given by another agent
+                        item["from"] = t["from"][:40]
                     clean.append(item)
             meta["tasks"] = clean
         if title is not None and str(title).strip():
@@ -381,6 +395,30 @@ class Runner(rounds.Rounds):
         self._tasks_changed("user")
         if no_questions:   # nobody answers from now on
             self.close_requests(auto=True)
+
+    def give_task(self, name, text):
+        """The give_task tool: another agent this one may give tasks to gets `text` as a task, and gets to work on it
+        now when it is free (else as soon as it is). Returns the text for the model; ToolError when not allowed."""
+        allowed = [x for x in self.session.meta.get("can_task") or [] if x != self.session.id]
+        hit = [sid for sid in allowed if sid == name or (title_of(sid) or "").lower() == name.lower()]
+        if not hit:
+            raise tools.ToolError("you may not give tasks to %r. You may give tasks to: %s"
+                                  % (name, ", ".join(filter(None, map(title_of, allowed))) or "nobody"))
+        r = runner_for(hit[0])
+        if r is None:
+            raise tools.ToolError("%s was deleted or cannot run" % name)
+        me = self.session.meta.get("title") or self.session.id
+        with r.lock:
+            tasks = r.session.meta.setdefault("tasks", [])
+            tasks.append({"text": text[:2000], "state": "todo", "from": self.session.id})
+            number = len(tasks)
+        r.brief_version += 1
+        r._tasks_changed("agent")
+        self.session.emit("give", icon="delegate", target=r.session.meta.get("title") or r.session.id, detail=text[:500],
+                          data={"to": r.session.id, "number": number})
+        started = not r.busy and r.begin("[glance] %s gave you a task (task %d).\n%s" % (me, number, r.go_on())) is True
+        return "task %d given to %s; it %s." % (number, r.session.meta.get("title") or r.session.id,
+                                                 "starts on it now" if started else "is busy and gets to it after its current work")
 
     def set_task(self, number, state):
         tasks = self.session.meta.get("tasks") or []
@@ -694,6 +732,63 @@ def _checked_grants(grants):
     return tools.normalize_grants(clean)
 
 
+def set_repos(sid, repo, perms):
+    """What the agent may do on one GitHub repo (owner/name) without asking: {push, force, prs, issues}; nothing true
+    = no access. Applies to its next command."""
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        raise ValueError("this agent was deleted")
+    if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise ValueError("repo must be owner/name")
+    if not isinstance(perms, dict) or any(k not in tools.REPO_PERMS or not isinstance(v, bool) for k, v in perms.items()):
+        raise ValueError("perms are true/false for: %s" % ", ".join(tools.REPO_PERMS))
+    clean = {k: True for k, v in perms.items() if v}
+    if clean.get("force") and not clean.get("push"):
+        raise ValueError("force push needs push")
+    repos = dict(s.meta.get("repos") or {})
+    if clean:
+        repos[repo.lower()] = clean
+    else:
+        repos.pop(repo.lower(), None)
+    s.meta["repos"] = repos
+    s.save_meta()
+    r = runners.get(sid)
+    if r is not None:
+        r.brief_version += 1   # told before its next step
+    return repos
+
+
+def title_of(sid):
+    """An agent's name (None: deleted or unknown)."""
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        return None
+    return s.meta.get("title") or sid
+
+
+def set_can_task(sid, to):
+    """Which agents this one may give tasks to (the user decides): a list of agent ids."""
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        raise ValueError("this agent was deleted")
+    if not isinstance(to, list) or not all(isinstance(x, str) for x in to):
+        raise ValueError("to must be a list of agent ids")
+    clean = []
+    for x in to:
+        if x == sid:
+            raise ValueError("an agent gives tasks to others, not to itself")
+        if title_of(x) is None:
+            raise ValueError("there is no agent %s" % x)
+        if x not in clean:
+            clean.append(x)
+    s.meta["can_task"] = clean
+    s.save_meta()
+    r = runners.get(sid)
+    if r is not None:
+        r.brief_version += 1   # told before its next step
+    return clean
+
+
 def set_deadline(sid, minutes, add=False):
     """Let the agent work only so long: it is stopped `minutes` from now (add=True: that much more than its current
     limit). 0 = no limit. The limit belongs to one stint of work: it is gone once the agent stops."""
@@ -837,8 +932,9 @@ def run_trigger(sid, trig, due):
     r.brief_version += 1
     r._tasks_changed("trigger")
     changed = "\n".join("- " + p for p in due.get("changed") or []) or "- " + trig["path"]
-    return r.begin("[glance] Triggered: %s changed%s. Changed:\n%s\nTask %d:\n%s" % (
-        trig["path"], " (by another agent)" if due.get("by") else "", changed, len(tasks) + 1, trig["text"])) is True
+    signal = trig.get("signal") or "changed"
+    return r.begin("[glance] Signal: %s emitted \"%s\"%s. Behind it:\n%s\nTask %d:\n%s" % (
+        trig["path"], signal, " (caused by another agent)" if due.get("by") else "", changed, len(tasks) + 1, trig["text"])) is True
 
 
 def review(sid, number, accept, feedback=""):

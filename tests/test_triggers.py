@@ -86,6 +86,70 @@ class Triggers(unittest.TestCase):
         self.assertFalse(t["on"])
         self.assertTrue(any("switched off" in (e.get("detail") or "") for e in self.s.events if e["kind"] == "error"))
 
+    def connect(self, path, signal):
+        self.s.meta["triggers"] = self.T.clean([{"path": path, "signal": signal, "text": "react"}], grants=self.s.meta["grants"])
+        self.T._snaps.clear()
+        self.started.clear()
+
+    def test_folder_signals(self):
+        self.connect(str(self.docs), "file_added")
+        self.tick()
+        self.touch(self.docs / "a.md")             # a change, not a new file: not this signal
+        self.tick()
+        self.assertEqual(self.started, [])
+        self.touch(self.docs / "new.md")
+        self.tick()
+        self.assertEqual(self.started[0]["changed"], [str(self.docs / "new.md")])
+        self.connect(str(self.docs), "file_removed")
+        self.tick()
+        (self.docs / "a.md").unlink()
+        self.tick()
+        self.assertEqual(self.started[0]["changed"], [str(self.docs / "a.md")])
+        ev = [e for e in self.s.events if e["kind"] == "trigger"][-1]
+        self.assertEqual(ev["data"]["signal"], "file_removed")
+
+    def test_file_deleted(self):
+        f = self.docs / "a.md"
+        self.connect(str(f), "deleted")
+        self.tick()
+        self.touch(f)
+        self.tick()
+        self.assertEqual(self.started, [])
+        f.unlink()
+        self.tick()
+        self.assertEqual(self.started[0]["changed"], [str(f)])
+
+    def test_device_online_offline(self):
+        state = {"v": False}
+        real = self.T.device_online
+        self.T.device_online = lambda path, memo: state["v"]
+        try:
+            self.connect("@/devices/tailnet/phone", "online")
+            now = time.time()
+            self.tick(now=now)
+            self.assertEqual(self.started, [])
+            state["v"] = True
+            self.tick(now=now + 1)                 # looked at every DEVICE_TICK only
+            self.assertEqual(self.started, [])
+            self.tick(now=now + self.T.DEVICE_TICK + 1)
+            self.assertEqual(self.started[0]["changed"], ["@/devices/tailnet/phone"])
+            state["v"] = False                     # going offline is not "online"
+            self.tick(now=now + 2 * self.T.DEVICE_TICK + self.T.COOLDOWN + 2)
+            self.assertEqual(len(self.started), 1)
+        finally:
+            self.T.device_online = real
+
+    def test_signals_are_checked(self):
+        g = self.s.meta["grants"]
+        with self.assertRaises(ValueError) as cm:
+            self.T.clean([{"path": str(self.docs / "a.md"), "signal": "file_added", "text": "x"}], grants=g)
+        self.assertIn("a file emits changed, deleted", str(cm.exception))
+        with self.assertRaises(ValueError):
+            self.T.clean([{"path": "@/devices/../../etc", "signal": "online", "text": "x"}], grants=g)
+        dev = self.T.clean([{"path": "@/servers/box", "signal": "offline", "text": "x"}], grants=g)[0]
+        self.assertEqual((dev["path"], dev["signal"]), ("@/servers/box", "offline"))
+        self.assertEqual(self.s.meta["triggers"][0]["signal"], "changed")   # the default, as triggers were before
+
     def test_clean(self):
         g = self.s.meta["grants"]
         for bad, why in (([{"path": "docs", "text": "x"}], "full path"), ([{"path": str(self.docs), "text": " "}], "should do"),

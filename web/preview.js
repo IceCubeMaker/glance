@@ -12,13 +12,15 @@ function createPreviews(redraw) {
   function want(n) {
     const key = keyOf(n);
     let e = cache.get(n.path);
+    // while a newer one loads, the old one is drawn on every frame (not only the first): a tile never blinks to its
+    // plain fill when its text is refreshed (every TEXT_TTL) or its file changed
     if (e && e.key === key && !(e.kind === "text" && e.state === "done" && performance.now() - e.t > TEXT_TTL)) {
       cache.delete(n.path); cache.set(n.path, e);   // most recently used last
-      return e.state === "done" ? e : null;
+      return e.state === "done" ? e : e.prev || null;
     }
-    if (e && e.state === "loading") return null;
-    const stale = e && e.state === "done" ? e : null;   // keep drawing the old one while the new one loads
-    e = {key, state: "queued", path: n.path};
+    if (e && e.state === "loading") return e.prev || null;
+    const stale = e && e.state === "done" ? e : e && e.prev || null;
+    e = {key, state: "queued", path: n.path, prev: stale};
     cache.set(n.path, e);
     queue.push(e);
     pump();
@@ -32,8 +34,10 @@ function createPreviews(redraw) {
       if (cache.get(e.path) !== e) continue;
       busy++;
       e.state = "loading";
-      load(e).then(() => { e.state = "done"; }, err => { e.state = "done"; e.kind = "none"; e.error = String(err.message || err); })
-        .finally(() => { e.t = performance.now(); busy--; redraw(); pump(); });
+      load(e).then(() => { e.state = "done"; }, err => {
+        e.state = "done"; e.kind = "none"; e.error = String(err.message || err);
+        if (e.prev && e.prev.kind !== "none") Object.assign(e, {kind: e.prev.kind, lines: e.prev.lines, marks: e.prev.marks, img: e.prev.img});   // a failed refresh keeps the last good one
+      }).finally(() => { e.prev = null; e.t = performance.now(); busy--; redraw(); pump(); });
     }
   }
 

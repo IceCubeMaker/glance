@@ -465,6 +465,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"deadline": agent.set_deadline(body.get("session"), body.get("minutes"), body.get("add") is True)})
             except ValueError as e:
                 return self.send(400, {"error": str(e)})
+        if path == "/api/repos":   # what an agent may do on a GitHub repo: {session, repo: owner/name, perms: {push, force, prs, issues}}
+            from glance import agent
+            try:
+                return self.send(200, {"repos": agent.set_repos(body.get("session"), body.get("repo"), body.get("perms"))})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+        if path == "/api/cantask":   # which agents this one may give tasks to: {session, to: [ids]}
+            from glance import agent
+            try:
+                return self.send(200, {"can_task": agent.set_can_task(body.get("session"), body.get("to"))})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
         if path == "/api/group":   # which group an agent is listed under in the agents bar
             from glance import agent
             try:
@@ -646,7 +658,7 @@ def overview():
             continue
         run = agent.runners.get(s.id)
         key = (s.id, len(s.events), json.dumps(s.meta.get("grants")), json.dumps(s.meta.get("claims")), s.meta.get("title"),
-               json.dumps(s.meta.get("commands")), json.dumps(s.meta.get("triggers")), s.meta.get("group"), s.meta.get("deadline"),
+               json.dumps(s.meta.get("commands")), json.dumps(s.meta.get("triggers")), s.meta.get("group"), s.meta.get("deadline"), json.dumps(s.meta.get("can_task")), json.dumps(s.meta.get("repos")),
                run and (run.busy, run.waiting_user),
                bool(s.meta.get("no_questions")), json.dumps(s.meta.get("schedules")),
                int(time.time() / 2) if s.events and s.events[-1].get("kind") != "done" else 0)
@@ -820,14 +832,20 @@ def overview():
             asleep = status in ("idle", "done") or rest is not None
             item = {"id": s.id, "title": s.meta.get("title"), "root": root, "provider": s.meta.get("provider"),
                     "group": s.meta.get("group") or "", "asleep": asleep, "deadline": s.meta.get("deadline"),
+                    # agents it may give tasks to, and the tasks it gave lately (lines between agents on the map)
+                    "can_task": s.meta.get("can_task") or [], "repos": s.meta.get("repos") or {},
+                    "gives": [{"to": (e.get("data") or {}).get("to"), "ts": e["ts"], "task": e.get("detail")}
+                              for e in evs if e.get("kind") == "give"][-5:],
                     "sleep_until": (rest.get("data") or {}).get("until") if rest else None,
                     "model": s.meta.get("model"), "colour": s.meta.get("colour", 0), "created": s.meta.get("created"),
                     "grants": s.meta["grants"] if "grants" in s.meta else ([{"path": root, "mode": "rw"}] if root else []),
                     "active": r is not None, "closed": bool(s.meta.get("closed")),
                     "status": status, "touched": touched[-400:], "action": action, "trail": trail, "subagents": subagents[-6:], "commands": commands[-4:], "seeing": seeing,
                     # file triggers (triggers.py) and when they last fired, for the wires and sparks on the map
-                    "triggers": [{k: t.get(k) for k in ("id", "path", "text", "on")} for t in s.meta.get("triggers") or []],
+                    "triggers": [dict({k: t.get(k) for k in ("id", "path", "text", "on")}, signal=t.get("signal") or "changed")
+                                 for t in s.meta.get("triggers") or []],
                     "fires": [{"path": e.get("target"), "ts": e["ts"], "by": (e.get("data") or {}).get("by"),
+                               "signal": (e.get("data") or {}).get("signal") or "changed",
                                "changed": ((e.get("data") or {}).get("changed") or [])[:5]}
                               for e in evs if e.get("kind") == "trigger"][-5:],
                     "command_rules": s.meta.get("commands") or {"default": "allow", "programs": {}},

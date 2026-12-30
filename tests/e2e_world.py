@@ -42,10 +42,14 @@ def main():
         p.call("Page.addScriptToEvaluateOnNewDocument",
                source="window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));")
         p.call("Page.navigate", url=BASE + "/")
-        check("the map opens on This PC filling the view (no world box)",
+        check("the map opens on This PC with what is around it (no world box)",
               p.wait("(() => { const r = window.glanceMap && window.glanceMap.rectOf('/'); const c = document.getElementById('map');"
-                     " return !!(r && (r[2] > 0.85 * c.clientWidth || r[3] > 0.85 * c.clientHeight)); })()", 15))
-        check("devices are not map areas", p.js("!window.glanceMap.rectOf('@/devices')"))
+                     " return !!(r && r[2] > 0.4 * c.clientWidth && r[0] > 0); })()", 15))
+        check("devices are not folder tiles", p.js("!window.glanceMap.rectOf('@/devices')"))
+        net0 = [e for e in api("@/devices/network")["entries"] if e.get("device")]
+        if net0:
+            check("network devices are drawn on the map as icons",
+                  p.wait("window.glanceMap.isDevice(%s)" % json.dumps("@/devices/network/" + net0[0]["name"]), 20))
         if p.js("document.getElementById('dock').hidden"):
             p.click("#dock-toggle")
         p.wait("document.querySelectorAll('#dock .chip').length > 0 || document.querySelector('#dock .hint') && !document.querySelector('#dock .hint').textContent.includes('looking')", 20)
