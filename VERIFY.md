@@ -80,6 +80,10 @@ browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope
     past the map's left edge stay in view, map drag/double-click/select-all paint no sidebar or top-bar text, the Identity
     box shows its whole text. Agent footsteps for grants-only sessions: `python3 -m unittest tests.test_server -k relative`.
 
+14. Agent icon, numbered footsteps, thought bubble (starts no model): replay server
+    `python3 -m glance.server --port PORT --replay fixtures/think.jsonl --instant`, then
+    `python3 tests/e2e_thought.py http://127.0.0.1:PORT OUT` — screenshots thought-steps.png, thought-near.png, thought-far.png.
+
 All browser suites in one go (scratch server on :47797, needs Dory awake): `bash tests/all-e2e.sh`, expect ALL PASS
 six times. The live test prints INFO instead of checking subtasks when the model skipped `plan`.
 

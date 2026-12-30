@@ -166,11 +166,23 @@ class Server(unittest.TestCase):
             self.assertEqual([t["path"] for t in item["touched"]], [str(base / "web/map.js"), str(base / "web/app.js")])
             self.assertEqual(item["cursor"], str(base / "web/app.js"))
             self.assertIn(str(base), [w["data"]["root"] for w in self.server._write_events() if w["session"] == s.id])
+            self.assertIsNone(item["thought"])   # nothing said or thought yet
+            s.emit("think", detail="first idea")
+            s.emit("say", detail="Reading the map code now.")
+            item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+            self.assertEqual((item["thought"]["kind"], item["thought"]["text"]), ("say", "Reading the map code now."))
+            s.emit("think", detail="x" * 5000)
+            item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+            self.assertEqual((item["thought"]["kind"], len(item["thought"]["text"])), ("think", 1200))
+            self.assertNotEqual(item["action"], "think")   # thinking is not an action on the map
         finally:
             agent.runners.pop(s.id, None)
         # glance restarted (no runner): the footsteps stay where they were
         item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
         self.assertEqual([t["path"] for t in item["touched"]], [str(base / "web/map.js"), str(base / "web/app.js")])
+        s.emit("done")
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertIsNone(item["thought"])   # finished: no bubble
 
     def test_sizes_match_du(self):
         """Tiles are sized by disk usage; a folder's measured total equals du's."""

@@ -30,6 +30,8 @@
 | Agents sidebar: colour per agent, live status, switch without reload, ✕ to stop and release | left |
 | Whole-PC zoomable map from /, folders load as you zoom, system folders included | main area |
 | Agent colours on files/folders they work on; dots for activity inside small folders; pulsing ring per working agent | map |
+| Each agent drawn as the icon of what it is doing now (dimmed where it stopped when not working); its last 8 places as numbered dots (1 = oldest) joined by arrows | map |
+| Thought bubble: zoom in on a working agent to read its latest thinking (italic) or message | map, zoomed in |
 | Select a file/folder: path, size/entries, Parent, Zoom in, Activity | panel bottom-left of the map |
 | Per-agent access on the fly: No access / Read / Read + write; selected agent's access outlined, rest dimmed; shows "checking the folder…" while saving and errors on failure | panel + map |
 | Read+write exclusive between active agents (also checked when starting an agent) | grants |

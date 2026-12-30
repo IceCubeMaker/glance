@@ -50,7 +50,7 @@ function apply(ev) {
   if (ev.phase === "start") S.byId.set(ev.id, ev);
   if (start) start.end = ev;
   const branch = S.branches.find(b => b.agent === ev.agent);
-  if (branch && ev.phase !== "end" && ev.kind !== "wait-model") branch.events.push(ev);
+  if (branch && ev.phase !== "end" && ev.kind !== "wait-model" && ev.kind !== "think") branch.events.push(ev);
 
   switch (ev.kind) {
     case "start":
@@ -123,7 +123,9 @@ function overlay() {
     }
     const steps = s.touched.slice(-60).map(t => t.path);
     if (steps.length > 1 && (s.status === "working" || s.status === "waiting" || s.id === sessionId)) trails.push({colour: c, steps});
-    if (s.cursor) cursors.push({path: s.cursor, colour: c, icon: s.action, trail: s.trail, label: s.current_task ? "#" + s.current_task : ""});
+    const last = s.touched.length ? s.touched[s.touched.length - 1].path : null;
+    if (s.cursor) cursors.push({path: s.cursor, colour: c, icon: s.action, label: s.current_task ? "#" + s.current_task : "", thought: s.thought});
+    else if (last) cursors.push({path: last, colour: c, idle: true, icon: s.status === "done" ? "done" : s.status === "error" ? "error" : s.action || "start"});
     pos[s.id] = s.cursor || (s.touched.length ? s.touched[s.touched.length - 1].path : null);
   }
   for (const s of agents) for (const k of s.talks || []) for (const to of k.to) {

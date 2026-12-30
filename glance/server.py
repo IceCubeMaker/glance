@@ -586,7 +586,7 @@ def overview():
                         cursor = pth
             # what the agent is doing right now (icon on its dot on the map) and its last few actions
             open_evs = [e for e in evs if e.get("phase") == "start" and e.get("id") not in ended]
-            acts = [e for e in evs if e.get("phase") != "end" and e.get("kind") not in ("wait-model", "start", "done", "access")]
+            acts = [e for e in evs if e.get("phase") != "end" and e.get("kind") not in ("wait-model", "start", "done", "access", "think")]
             if "gate" in open_kinds:
                 action = "gate"
             elif "ask" in open_kinds:
@@ -599,6 +599,9 @@ def overview():
             else:
                 action = acts[-1].get("icon", acts[-1]["kind"]) if acts else "start"
             trail = [e.get("icon", e["kind"]) for e in acts[-6:]]
+            # what it is thinking now (its latest thinking, else its latest message): the bubble on the map
+            last_thought = next((e for e in reversed(evs) if e.get("kind") in ("think", "say") and e.get("detail")), None)
+            thought = last_thought and {"text": last_thought["detail"][:1200], "ts": last_thought["ts"], "kind": last_thought["kind"]}
             # tasks: which one it is on, and when each was started / crossed off / accepted
             tasks = s.meta.get("tasks") or []
             times = [{} for _ in tasks]
@@ -654,7 +657,8 @@ def overview():
                     "identity": s.meta.get("identity", ""), "tasks": tasks, "task_times": times, "current_task": current,
                     "task_changes": changes,
                     "claims": s.meta.get("claims", []), "talks": talks[-20:],
-                    "cursor": (cursor or root) if status in ("working", "waiting") else None}
+                    "cursor": (cursor or root) if status in ("working", "waiting") else None,
+                    "thought": thought if status in ("working", "waiting") else None}
             _overview_cache[s.id] = (key, item)
         out.append(item)
     return out
