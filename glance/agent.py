@@ -1,7 +1,8 @@
 """The agent loop: ask the model, run the tools it calls, repeat until it answers without tools.
 
 Runner = one session's conversation. start() opens a session; say() continues it after a turn ends;
-stop() interrupts. Answers to gates/questions arrive through server.answer_handlers -> Runner.answer().
+stop() interrupts. A turn repeats rounds until no task is open (rounds.py). Answers to gates/questions arrive
+through server.answer_handlers -> Runner.answer().
 """
 import json
 import os
@@ -9,12 +10,12 @@ import pathlib
 import threading
 import time
 
-from glance import events, providers, server, tools
+from glance import events, providers, rounds, server, tools
 
 SYSTEM = """You are a coding agent.
 The user decides which files and folders you may use and can change that at any time. Each message tells you
 your working directory and current access; a tool error tells you if something is out of reach. Never try to
-get around it; ask the user (ask_user) if you need more.
+get around it; ask for it with request_access if you need more.
 The user watches your work as pictures, not text: every tool call is drawn (files you read light up, edits
 show as diffs, commands and tests become tiles). So act through tools and keep messages short.
 
@@ -23,10 +24,14 @@ How to work:
 - Explore with read/glob/grep before changing code. Change files with write (new files) or edit (existing ones).
 - Prove changes work: run the tests or the program with bash.
 - Use spawn_subagent with role "review" for a fresh check of non-trivial work.
-- Commands that cannot be undone (recursive deletes, git push, sending messages, power off) wait for the user's
+- Commands that cannot be undone (recursive deletes, git push, sending messages, power off) need the user's
   approval; if denied, don't work around it.
 - Ask the user (ask_user) only when you are blocked on a decision that is theirs.
-- When finished, reply with a short summary (no tool call). That ends your turn.
+- Approvals, access and questions are queued: you get the answer later, so go on with everything that does not
+  depend on it. Look at all your tasks first and ask for what you can foresee in one go, so the user can answer
+  it together. Call wait_for_user only when nothing else is left to do.
+- Your work ends when every task is marked done with the tasks tool; until then you are sent on.
+- When finished, reply with a short summary (no tool call).
 """
 
 SUB_SYSTEM = SYSTEM + """
@@ -35,7 +40,9 @@ REVIEW = """
 You are reviewing finished work: do not change files. Check it by reading and running things, and start your
 report with PASS or FAIL followed by the evidence."""
 
-MAX_STEPS = {"main": 80, "sub": 40}
+MAX_STEPS = {"main": 80, "sub": 40}   # per round
+NEEDS_USER = ("ask_user", "request_access", "wait_for_user")   # not offered to an agent that works alone
+MAIN_ONLY = ("spawn_subagent", "tasks") + NEEDS_USER
 
 
 class Stopped(Exception):
@@ -86,14 +93,15 @@ class Agent:
         return True
 
     def turn(self, user_text):
-        """Run until the model answers without tools. Returns (final text, ok)."""
+        """One round: until the model answers without tools. Returns (final text, status), see rounds.Rounds."""
         r = self.runner
-        self.reminded = False
+        if self.messages[-1]["role"] == "user":   # the last round failed before the model answered
+            user_text = "%s\n\n%s" % (self.messages.pop()["content"], user_text)
         self.messages.append({"role": "user", "content": user_text})
         r.root = r.workdir()
         ctx = tools.Ctx(r.session, self.id, r.root, spawn=r.spawn if self.kind == "main" else None, claims=Claims(r, self.id),
                         brief=r if self.kind == "main" else None,
-                        waiter=lambda kind, fields: r.wait_for_answer(self.id, kind, fields), stopped=lambda: r.stopping,
+                        waiter=lambda kind, fields: r.gate(self.id, kind, fields), stopped=lambda: r.stopping,
                         grants=lambda: r.session.meta["grants"] if "grants" in r.session.meta
                         else [{"path": str(r.root), "mode": "rw"}])   # sessions from before grants existed
         # tell the model what it may use (access may have changed since its last turn)
@@ -101,28 +109,31 @@ class Agent:
         if self.kind == "main":
             self.messages[-1]["content"] += r.brief_text()
             self.brief_seen = r.brief_version
-        specs = [s for s in tools.SPECS if self.kind == "main" or s["name"] not in ("spawn_subagent", "ask_user", "tasks")]
         retries = 0
         for _ in range(MAX_STEPS[self.kind]):
+            hidden = MAIN_ONLY if self.kind != "main" else NEEDS_USER if r.alone() else ()
+            specs = [s for s in tools.SPECS if s["name"] not in hidden]
             if r.stopping:
-                return "stopped by the user", False
+                return "stopped by the user", "stopped"
             try:
                 self.compact_if_needed()
             except Stopped:
-                return "stopped by the user", False
+                return "stopped by the user", "stopped"
             # identity or tasks edited while it works: told before its next step (added to the newest message,
             # which has not been sent yet, so the conversation stays well-formed)
             if self.kind == "main" and getattr(self, "brief_seen", None) != r.brief_version:
                 self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + \
                     "\n\n[glance] The user changed your identity or tasks." + r.brief_text()
                 self.brief_seen = r.brief_version
+            if self.kind == "main" and r.has_answers():   # answered while it worked: told before its next step
+                self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + "\n\n" + r.take_answers()
             wid = r.session.new_id()
             r.session.emit("wait-model", "start", agent=self.id, id=wid)
             try:
                 reply = r.call_model(self.messages, specs)
             except Stopped:
                 r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
-                return "stopped by the user", False
+                return "stopped by the user", "stopped"
             except providers.ProviderError as e:
                 r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
                 # a daily quota or a long server-requested wait will not clear by retrying now
@@ -136,7 +147,7 @@ class Agent:
                         time.sleep(0.5)
                     continue
                 r.session.emit("error", agent=self.id, detail=str(e))
-                return str(e), False
+                return str(e), ("wait", time.time() + (e.retry_after or 3600)) if daily else "error"
             retries = 0
             r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=0, data={"usage": reply.usage} if reply.usage else None)
             msg = {"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls}
@@ -148,15 +159,7 @@ class Agent:
             if reply.text:
                 r.session.emit("say", agent=self.id, detail=reply.text)
             if not reply.tool_calls:
-                # it stops with tasks still open: one reminder per turn to mark what it finished
-                open_tasks = [i + 1 for i, t in enumerate(r.session.meta.get("tasks") or []) if t.get("state") in ("todo", "doing", "redo")]
-                if self.kind == "main" and open_tasks and not getattr(self, "reminded", False):
-                    self.reminded = True
-                    self.messages.append({"role": "user", "content": "[glance] Tasks %s are not marked done. If you finished "
-                                          "any, mark them with the tasks tool (state done) now; otherwise say what is left." %
-                                          ", ".join(map(str, open_tasks))})
-                    continue
-                return reply.text or "", True
+                return reply.text or "", "ok"
             for call in reply.tool_calls:
                 # every tool call gets a result (providers reject a history with an unanswered call)
                 if r.stopping:
@@ -170,8 +173,9 @@ class Agent:
                 if err:
                     res["is_error"] = True
                 self.messages.append(res)
-        r.session.emit("error", agent=self.id, detail="stopped after %d steps" % MAX_STEPS[self.kind])
-        return "step limit reached", False
+        if self.kind != "main":
+            r.session.emit("error", agent=self.id, detail="stopped after %d steps" % MAX_STEPS[self.kind])
+        return "step limit reached", "limit"
 
 
 # ---------- compaction ----------
@@ -208,13 +212,13 @@ def _transcript(msgs, limit=60000):
     return text[-limit:]
 
 
-class Runner:
+class Runner(rounds.Rounds):
     def __init__(self, session, provider, root=None):
         self.session, self.provider = session, provider
         self.busy = False
         self.stopping = False
         self.lock = threading.Lock()
-        self.pending = {}      # event id -> [threading.Event, answer]
+        self.init_rounds()
         self.root = root or self.workdir()
         self.main = Agent(self, "main", SYSTEM)
 
@@ -236,29 +240,18 @@ class Runner:
 
     # --- turns ---
     def say(self, text):
-        """Start a turn. Returns True, or the reason it cannot start (still busy / another working agent
-        writes where this one would)."""
-        with grants_lock:
-            with self.lock:
-                if self.busy:
-                    return "the agent is still working"
-                self.busy, self.stopping = True, False
-        threading.Thread(target=self._turn, args=(text,), daemon=True).start()
-        return True
+        """The user's message starts a turn; without an open task it becomes one, so the agent stays on it until
+        it is finished. Returns True, or the reason it cannot start (still busy)."""
+        if self.busy:
+            return "the agent is still working"
+        if not self.open_tasks():
+            self.session.meta["tasks"] = (self.session.meta.get("tasks") or []) + [{"text": text.strip()[:2000], "state": "todo", "auto": True}]
+            self.brief_version += 1
+            self._tasks_changed("user")
+        return self.begin(text)
 
-    def _turn(self, text):
-        final, ok = "", False
-        try:
-            if self.session.events and self.session.events[-1]["kind"] == "done":
-                self.session.emit("start", data=dict(self.session.meta, prompt=text))
-            final, ok = self.main.turn(text)
-        except Exception as e:  # keep the session usable
-            self.session.emit("error", detail="harness error: %s: %s" % (type(e).__name__, e))
-        finally:
-            # idle and "done" become visible together, so a say right after done is never refused
-            with self.lock:
-                self.busy = False
-                self.session.emit("done", detail=final or None, exit=0 if ok else 1)
+    def _round(self, text):
+        return self.main.turn(text)
 
     def call_model(self, messages, specs):
         """provider.chat in a worker thread, so Stop does not wait for a slow model. A stopped call is
@@ -318,10 +311,14 @@ class Runner:
                                              ("  -- feedback: " + t["feedback"]) if t.get("state") == "redo" and t.get("feedback") else "",
                                              "".join("\n     - [%s] %s" % (st.get("state"), st.get("text")) for st in t.get("subtasks") or []))
                         for i, t in enumerate(tasks)))
+        if self.alone():
+            out += "\n\n[glance] " + rounds.ALONE
         return out
 
-    def set_brief(self, identity=None, tasks=None, title=None):
+    def set_brief(self, identity=None, tasks=None, title=None, no_questions=None):
         meta = self.session.meta
+        if no_questions is not None:
+            meta["no_questions"] = bool(no_questions)
         if identity is not None:
             meta["identity"] = str(identity)[:20000]
         if tasks is not None:
@@ -332,13 +329,18 @@ class Runner:
                             "state": t.get("state") if t.get("state") in ("todo", "doing", "review", "accepted", "redo") else "todo"}
                     if t.get("feedback"):
                         item["feedback"] = str(t["feedback"])[:2000]
+                    if t.get("auto"):
+                        item["auto"] = True
+                    if isinstance(t.get("schedule"), str):
+                        item["schedule"] = t["schedule"][:40]
                     clean.append(item)
             meta["tasks"] = clean
         if title is not None and str(title).strip():
             meta["title"] = str(title).strip()[:70]
         self.brief_version += 1
-        self.session.save_meta()
-        self.session.emit("tasks", data={"identity": meta.get("identity", ""), "tasks": meta.get("tasks", []), "by": "user"})
+        self._tasks_changed("user")
+        if no_questions:   # nobody answers from now on
+            self.close_requests(auto=True)
 
     def set_task(self, number, state):
         tasks = self.session.meta.get("tasks") or []
@@ -423,45 +425,21 @@ class Runner:
 
     def spawn(self, task, role, agent_id):
         sub = Agent(self, agent_id, SUB_SYSTEM.format(review=REVIEW if role == "review" else ""), "sub")
-        return sub.turn(task)
+        report, status = sub.turn(task)
+        return report, status == "ok"
 
     def stop(self):
         with self.lock:
             self.stopping = True
-            slots = list(self.pending.values())
-        for slot in slots:
-            slot[1] = {}
-            slot[0].set()
+        self.close_requests()
+        self.wake.set()
 
-    # --- gates and questions ---
-    def wait_for_answer(self, agent_id, kind, fields):
-        """Open a gate/ask, wait for the page's answer (or Stop), close it. The slot is registered before
-        the start event goes out, so an instant answer cannot miss it; a Stop that came earlier denies."""
-        eid = self.session.new_id()
-        slot = [threading.Event(), None]
-        with self.lock:
-            self.pending[eid] = slot
-            stopped = self.stopping
-        if stopped:
-            slot[1] = {}
-            slot[0].set()
-        self.session.emit(kind, "start", agent=agent_id, id=eid, **{k: v for k, v in fields.items() if v is not None})
-        slot[0].wait()
-        with self.lock:
-            self.pending.pop(eid, None)
-        answer = slot[1] or {}
-        data = {"decision": answer.get("decision") or "deny"} if kind == "gate" else {"answer": answer.get("answer")}
-        self.session.emit(kind, "end", agent=agent_id, id=eid, data=data)
-        return answer
-
-    def answer(self, ev, payload):
-        with self.lock:
-            slot = self.pending.get(ev["id"])
-        if not slot:
-            return False
-        slot[1] = payload
-        slot[0].set()
-        return True
+    def add_grant(self, path, mode):
+        """The access the user chose for an agent's request_access, added to what it has."""
+        with grants_lock:
+            meta = self.session.meta
+            have = meta["grants"] if "grants" in meta else [{"path": str(self.root), "mode": "rw"}]
+            _set_grants(self.session.id, [g for g in have if g["path"] != path] + [{"path": path, "mode": mode}])
 
 
 runners = {}
@@ -663,13 +641,15 @@ def _set_grants(sid, grants):
     return clean
 
 
-def set_brief(sid, identity=None, tasks=None, title=None):
+def set_brief(sid, identity=None, tasks=None, title=None, no_questions=None):
     r = runner_for(sid)
     if r is None:
         raise ValueError("this agent was deleted")
     if tasks is not None and not isinstance(tasks, list):
         raise ValueError("tasks must be a list")
-    r.set_brief(identity, tasks, title)
+    if no_questions is not None and not isinstance(no_questions, bool):
+        raise ValueError("no_questions must be true or false")
+    r.set_brief(identity, tasks, title, no_questions)
     return {"identity": r.session.meta.get("identity", ""), "tasks": r.session.meta.get("tasks", []), "title": r.session.meta.get("title")}
 
 
@@ -695,6 +675,7 @@ def close(sid):
         r.stop()
     s.meta["grants"] = []
     s.meta["claims"] = []
+    s.meta.pop("running", None)
     s.meta["closed"] = True
     try:
         s.save_meta()
@@ -704,8 +685,48 @@ def close(sid):
     return True
 
 
+def resume_all():
+    """After a restart of glance: agents that were working go on where they were (called once by server.main)."""
+    for s in agent_sessions():
+        run = s.meta.get("running")
+        if not run:
+            continue
+        try:
+            _resume(s, run)
+        except Exception as e:   # one broken agent must not keep the others from going on
+            s.emit("error", detail="could not go on after the restart: %s: %s" % (type(e).__name__, e))
+
+
+def _resume(s, run):
+    waiting = {q["id"] for q in s.meta.get("requests") or [] if q["state"] == "open" and not q.get("harness")}
+    for q in s.meta.get("requests") or []:
+        if q["state"] == "open" and q.get("harness"):   # glance asks again if it still needs to
+            q.update(state="answered", payload={}, at=time.time())
+    for e in s.open_events():
+        if e.get("id") not in waiting:
+            s.emit(e["kind"], "end", agent=e.get("agent", "main"), id=e.get("id"), exit=1, data={"output": "glance was restarted"})
+    n = run.get("resumes", 0) + 1
+    r = runner_for(s.id)
+    if r is None or n > rounds.MAX_RESUMES:
+        why = "its provider is unknown" if r is None else "glance restarted %d times without a finished round" % run["resumes"]
+        for q in s.meta.get("requests") or []:
+            if q["state"] == "open":
+                q.update(state="answered", payload={}, at=time.time())
+                s.emit(q["kind"], "end", agent=q["agent"], id=q["id"], data={"decision": "deny", "withdrawn": True})
+        s.meta.pop("running", None)
+        s.save_meta()
+        s.emit("error", detail="did not go on after the restart: " + why)
+        s.emit("done", detail=why, exit=1)
+        return
+    said = [e["detail"][:1000] for e in s.events if e["kind"] == "say" and e.get("detail")][-5:]
+    text = ("[glance] glance was restarted while you worked. Your last message was:\n%s\n\n%sCheck what is already done before you repeat "
+            "anything.\n%s" % (run.get("prompt", "")[:6000], "What you said last:\n%s\n\n" % "\n---\n".join(said) if said else "", r.go_on()))
+    until = run.get("until")
+    r.begin(text, resumes=n, waiting=bool(run.get("waiting")), until=until if until and until > time.time() else None)
+
+
 def _answer_handler(session, ev, payload):
-    r = runners.get(session.id)
+    r = runner_for(session.id)
     return bool(r and r.answer(ev, payload))
 
 

@@ -430,7 +430,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/agent":
             from glance import agent
             try:
-                return self.send(200, agent.set_brief(body.get("session"), body.get("identity"), body.get("tasks"), body.get("title")))
+                return self.send(200, agent.set_brief(body.get("session"), body.get("identity"), body.get("tasks"), body.get("title"),
+                                                      body.get("no_questions")))
             except ValueError as e:
                 return self.send(409, {"error": str(e)})
         if path == "/api/review":
@@ -470,9 +471,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "decision must be approve or deny"})
         if ev["kind"] == "ask" and not (isinstance(body.get("answer"), str) and body["answer"].strip()):
             return self.send(400, {"error": "answer must be a non-empty string"})
+        if (ev.get("data") or {}).get("request") == "access" and body.get("decision") == "approve" and body.get("mode") not in ("ro", "rw"):
+            return self.send(400, {"error": "mode must be ro or rw"})
         for h in answer_handlers:
-            if h(s, ev, body):
-                return self.send(200, {"ok": True})
+            try:
+                if h(s, ev, body):
+                    return self.send(200, {"ok": True})
+            except ValueError as e:   # the access cannot be given (any more); the request stays open
+                return self.send(409, {"error": str(e)})
         # nobody is waiting on it (replay / dead loop): just close it in the log
         data = {"decision": body.get("decision")} if ev["kind"] == "gate" else {"answer": body.get("answer")}
         s.emit(ev["kind"], "end", agent=ev.get("agent", "main"), id=ev["id"], data=data)
@@ -551,6 +557,7 @@ def overview():
         if s is None:
             continue
         key = (s.id, len(s.events), json.dumps(s.meta.get("grants")), json.dumps(s.meta.get("claims")), s.meta.get("title"), s.id in agent.runners,
+               bool(s.meta.get("no_questions")),
                int(time.time() / 2) if s.events and s.events[-1].get("kind") != "done" else 0)
         cached = _overview_cache.get(s.id)
         if cached and cached[0] == key:
@@ -561,7 +568,11 @@ def overview():
             open_kinds = [e["kind"] for e in evs if e.get("phase") == "start" and e.get("id") not in ended]
             last = evs[-1] if evs else {}
             r = agent.runners.get(s.id)
-            if "gate" in open_kinds or "ask" in open_kinds:
+            needs = [{"id": e.get("id"), "kind": e["kind"], "detail": e.get("detail"), "target": e.get("target"), "ts": e.get("ts"),
+                      "agent": e.get("agent", "main"), "icon": e.get("icon"), "data": e.get("data") or {}}
+                     for e in evs if e.get("phase") == "start" and e["kind"] in ("gate", "ask") and e.get("id") not in ended]
+            held = bool(needs) and (r is None or not r.busy or r.waiting_user)   # it waits; else it works on meanwhile
+            if held:
                 status = "waiting"
             elif (r is not None and r.busy) or (r is None and open_kinds and last.get("kind") != "done"):
                 status = "working"   # (no runner but open actions: a replayed session)
@@ -583,11 +594,11 @@ def overview():
             if not root and r is not None:
                 root = r.workdir() if (s.meta.get("grants") or []) else None
             # what the agent is doing right now (icon on its dot on the map) and its last few actions
-            open_evs = [e for e in evs if e.get("phase") == "start" and e.get("id") not in ended]
+            open_evs = [e for e in evs if e.get("phase") == "start" and e.get("id") not in ended and (held or e["kind"] not in ("gate", "ask"))]
             acts = [e for e in evs if e.get("phase") != "end" and e.get("kind") not in ("wait-model", "start", "done", "access")]
-            if "gate" in open_kinds:
+            if held and "gate" in open_kinds:
                 action = "gate"
-            elif "ask" in open_kinds:
+            elif held:
                 action = "wait-user"
             elif "wait-model" in open_kinds:
                 action = "wait-model"
@@ -650,7 +661,8 @@ def overview():
                     "active": r is not None, "closed": bool(s.meta.get("closed")),
                     "status": status, "touched": touched[-400:], "action": action, "trail": trail,
                     "identity": s.meta.get("identity", ""), "tasks": tasks, "task_times": times, "current_task": current,
-                    "task_changes": changes,
+                    "task_changes": changes, "no_questions": bool(s.meta.get("no_questions")),
+                    "needs": [] if s.meta.get("closed") else needs,
                     "claims": s.meta.get("claims", []), "talks": talks[-20:],
                     "cursor": (cursor or root) if status in ("working", "waiting") else None}
             _overview_cache[s.id] = (key, item)
@@ -700,6 +712,8 @@ def main():
     srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     srv.daemon_threads = True
     print("glance on http://%s:%d/" % (a.bind, a.port), flush=True)
+    if not a.replay:
+        agent.resume_all()
     srv.serve_forever()
 
 

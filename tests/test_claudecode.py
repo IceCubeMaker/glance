@@ -13,6 +13,7 @@ import json, os, sys
 log = open(os.environ["FAKE_LOG"], "a")
 log.write(json.dumps({"argv": sys.argv[1:], "api_key": "ANTHROPIC_API_KEY" in os.environ}) + "\n"); log.flush()
 script = json.load(open(os.environ["FAKE_SCRIPT"]))
+open(os.environ["FAKE_SCRIPT"], "w").write("[]")   # each script is played once
 def out(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def ask(req):
     out({"type": "control_request", "request_id": "r", "request": req})
@@ -37,8 +38,14 @@ for line in sys.stdin:
             ask({"subtype": "can_use_tool", "tool_name": "SandboxNetworkAccess", "input": {"host": step["host"]}})
             continue
         out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": step["tool"], "input": step["input"]}]}})
-        r = ask({"subtype": "hook_callback", "callback_id": "pre", "input": {"tool_name": step["tool"], "tool_input": step["input"]}})
+        if step["tool"].startswith("mcp__glance__"):
+            r = ask({"subtype": "mcp_message", "message": {"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                     "params": {"name": step["tool"][len("mcp__glance__"):], "arguments": step["input"]}}})
+            continue
+        r = ask({"subtype": "hook_callback", "callback_id": "pre", "input": {"tool_name": step["tool"], "tool_input": step["input"], "tool_use_id": tid}})
         h = r.get("hookSpecificOutput") or {}
+        if h.get("permissionDecision") == "allow" and "updatedInput" in h:   # leaving the sandbox: asked a second time
+            ask({"subtype": "can_use_tool", "tool_name": step["tool"], "input": h["updatedInput"], "tool_use_id": tid})
         if h.get("permissionDecision") == "allow":
             if step["tool"] == "Write":
                 open(step["input"]["file_path"], "w").write(step["input"]["content"])
@@ -46,6 +53,7 @@ for line in sys.stdin:
         else:
             res = {"type": "tool_result", "tool_use_id": tid, "content": h.get("permissionDecisionReason", ""), "is_error": True}
         out({"type": "user", "message": {"content": [res]}})
+    script = []
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": "finished"}]}})
     out({"type": "result", "subtype": "success", "is_error": False, "result": "finished"})
 '''
@@ -132,6 +140,63 @@ class ClaudeCodeEngine(unittest.TestCase):
         sandbox = json.loads(starts[1][starts[1].index("--settings") + 1])["sandbox"]["filesystem"]
         self.assertEqual(sandbox["allowWrite"], [])
         self.assertIn(str(self.root), sandbox["allowRead"])
+
+    def hook(self, r, command, tid, **extra):
+        out = r._pre_tool({"tool_name": "Bash", "tool_input": dict(extra, command=command), "tool_use_id": tid})["hookSpecificOutput"]
+        return out["permissionDecision"], out.get("updatedInput"), out.get("permissionDecisionReason", "")
+
+    def test_approve_in_the_page_really_approves(self):
+        """The page's own answer ("approve", through the server's handler): the command runs once, outside the sandbox."""
+        s, r = self.runner()
+        r.turn_key = "t"
+        cmd = "git push origin main"
+        d, _, why = self.hook(r, cmd, "a")
+        self.assertEqual(d, "deny")
+        self.assertIn("Request 1 is waiting", why)
+        ev = [e for e in s.events if e["kind"] == "gate"][0]
+        self.assertTrue(self.agent._answer_handler(s, ev, {"decision": "approve"}))
+        self.assertEqual(self.hook(r, cmd, "b")[:2], ("allow", {"command": cmd, "dangerouslyDisableSandbox": True}))
+        second = {"tool_name": "Bash", "input": {"command": cmd, "dangerouslyDisableSandbox": True}, "tool_use_id": "b"}
+        self.assertEqual(r._can_use(second)["behavior"], "allow")                       # the same call, asked again
+        self.assertEqual(r._can_use(dict(second, tool_use_id="c"))["behavior"], "deny")   # another call is not covered
+        self.assertEqual(r._can_use({"tool_name": "Bash", "input": {"command": "id", "dangerouslyDisableSandbox": True},
+                                     "tool_use_id": "b"})["behavior"], "deny")            # nor another command
+        d, _, why = self.hook(r, cmd, "d")                                                # used up
+        self.assertEqual(d, "deny")
+        self.assertIn("Request 2 is waiting", why)
+
+    def test_the_model_cannot_leave_the_sandbox_itself(self):
+        s, r = self.runner()
+        for value in (True, "true", 1):
+            self.assertEqual(self.hook(r, "ls", "a", dangerouslyDisableSandbox=value)[0], "deny")
+            self.assertEqual(r._can_use({"tool_name": "Bash", "input": {"command": "ls", "dangerouslyDisableSandbox": value}})["behavior"], "deny")
+        self.assertEqual(self.hook(r, "ls", "b")[:2], ("allow", None))
+        self.assertFalse(any(e["kind"] == "gate" for e in s.events))
+
+    def test_goes_on_until_its_tasks_are_done(self):
+        s, r = self.runner()
+        self.agent.set_brief(s.id, tasks=[{"text": "one"}])
+        self.script.write_text(json.dumps([{"tool": "Write", "input": {"file_path": str(self.root / "a"), "content": "x"}}]))
+        r.say("work")
+        for _ in range(100):   # the first message ends with the task open; the next process marks it done
+            if any(e["kind"] == "continue" for e in s.events):
+                break
+            time.sleep(0.02)
+        r.set_task(1, "done")
+        done = []
+        for _ in range(100):
+            done = [e["exit"] for e in s.events if e["kind"] == "done"]
+            if done:
+                break
+            time.sleep(0.05)
+        self.assertEqual(done, [0])
+
+    def test_usage_limit_with_its_end_time(self):
+        s, r = self.runner()
+        r._handle({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 5000, "rateLimitType": "five_hour"}})
+        self.assertEqual(r.limit, 5000)
+        r._handle({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "resetsAt": 9000}})
+        self.assertEqual(r.limit, 5000)
 
     def test_network_hosts_on_this_pc_or_lan_are_refused(self):
         self.run_agent([{"tool": "net", "host": "example.com"}, {"tool": "net", "host": "100.100.1.18"},

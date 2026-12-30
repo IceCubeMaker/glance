@@ -53,7 +53,7 @@ class Look(unittest.TestCase):
         text, err = self.tools.run(self.ctx, "look", {"screen": "this"})
         self.assertTrue(err)
         self.assertIn("did not allow", text)
-        self.answers = [{"decision": "allow"}]
+        self.answers = [{"decision": "approve"}]   # what the page really sends
         text, err = self.tools.run(self.ctx, "look", {"screen": "remote"})
         self.assertEqual((text.strip(), err), ("seen: --remote-screen", False))
         text, err = self.tools.run(self.ctx, "look", {"screen": "this"})   # no second question

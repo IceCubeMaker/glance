@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -31,12 +32,17 @@ FILE_WRITE = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebo
 NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit": "edit", "NotebookEdit": "edit",
          "Bash": "bash", "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "plan"}
 # glance's own tools offered to Claude Code (an in-process MCP server answered over the same stdin/stdout)
-GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks", "ask_user")]
+GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks",) + agent.NEEDS_USER]
 MCP_PREFIX = "mcp__glance__"
 SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
-folders the user granted; a refused tool call means no access: say what you need instead of working around it.
-Mark the user's numbered tasks with the glance tasks tool (doing when you start one, done when it is finished); ask the
-user with the glance ask_user tool when you need a decision."""
+folders the user granted; a refused tool call means no access: ask for it with the glance request_access tool instead of
+working around it. Mark the user's numbered tasks with the glance tasks tool (doing when you start one, done when it is
+finished): you are sent on until every task is done. Ask the user with the glance ask_user tool when you need a decision.
+Commands that cannot be undone need the user's approval; run them in the foreground and never set dangerouslyDisableSandbox.
+Approvals, access and questions are queued: you get the answer later, so go on with everything that does not depend on
+it. Look at all your tasks first and ask for what you can foresee in one go, so the user can answer it together. Call
+the glance wait_for_user tool only when nothing else is left to do."""
+LIMIT_TEXT = re.compile(r"(usage|session|weekly|5-hour|rate|opus|sonnet) limit|limit reached|hit your .*limit", re.I)
 
 
 def claude_bin():
@@ -107,7 +113,8 @@ def sandbox_settings(grants):
     # hooks and config inside a repo would run later outside the sandbox
     deny_write = [os.path.join(w, ".git", x) for w in write for x in ("hooks", "config")]
     deny_write += [g["path"] for g in grants if g["mode"] == "none"]
-    return {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+    # unsandboxed commands exist only for the ones the user approved: decision() refuses every other one
+    return {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": True,
                         "filesystem": {"allowWrite": write, "denyWrite": deny_write, "denyRead": deny_read, "allowRead": read},
                         "network": {"allowedDomains": []}},
             "permissions": {"defaultMode": "default"}}
@@ -124,6 +131,8 @@ class ClaudeCodeRunner(agent.Runner):
         self.subagents = {}           # Task tool_use_id -> glance agent id
         self.waiting = None           # open wait-model event id
         self.nreq = 0
+        self.unboxed = {}             # tool_use_id -> the approved command that call may run outside the sandbox
+        self.limit = None             # usage limit hit in this round: unix time it ends, or True
 
     # ---------- the process ----------
     def grants(self):
@@ -153,7 +162,7 @@ class ClaudeCodeRunner(agent.Runner):
         self.brief_seen = self.brief_version
         threading.Thread(target=self._drain_stderr, args=(self.proc,), daemon=True).start()
         self._send({"type": "control_request", "request_id": "init", "request": {
-            "subtype": "initialize", "hooks": {"PreToolUse": [{"matcher": None, "hookCallbackIds": ["pre"]}]}}})
+            "subtype": "initialize", "hooks": {"PreToolUse": [{"matcher": None, "hookCallbackIds": ["pre"], "timeout": 600}]}}})
 
     def _drain_stderr(self, proc):
         tail = []
@@ -186,31 +195,42 @@ class ClaudeCodeRunner(agent.Runner):
         super().stop()
         self._kill()
 
-    # ---------- a turn ----------
-    def _turn(self, text):
-        final, ok = "", False
+    def rest(self):
+        self._kill()   # the next round resumes the same conversation
+
+    # ---------- a round ----------
+    def _round(self, text):
+        self.limit = None
         try:
-            if self.session.events and self.session.events[-1]["kind"] == "done":
-                self.session.emit("start", data=dict(self.session.meta, prompt=text))
             if self.proc and (self.proc.poll() is not None or self.proc_grants != self.grants()
                               or self.brief_seen != self.brief_version):
                 self._kill()
             if not self.proc:
                 self._spawn()
             final, ok = self._run(text)
-        except Exception as e:  # keep the session usable
-            if not self.stopping:
-                self.session.emit("error", detail="harness error: %s: %s" % (type(e).__name__, e))
+            if self.stopping:
+                return final, "stopped"
+            if ok:
+                return final, "ok"
+            if self.limit or LIMIT_TEXT.search(final or ""):
+                return final, ("wait", self.limit + 30 if isinstance(self.limit, (int, float)) and self.limit is not True else None)
+            self.session.emit("error", detail=(final or "claude ended with an error")[:600])
+            return final, "error"
+        except Exception as e:
+            if self.stopping:
+                return "stopped by the user", "stopped"
+            self._kill()
+            why = "%s: %s" % (type(e).__name__, e)
+            if self.limit or LIMIT_TEXT.search(why):
+                return why, ("wait", None)
+            self.session.emit("error", detail=why)
+            return why, "error"
         finally:
             self._close_wait()
             for eid, kind, ag in self.tools.values():   # tools cut off by Stop or a crash
                 self.session.emit(kind, "end", agent=ag, id=eid, exit=1, data={"output": "stopped"})
             self.tools.clear()
-            with self.lock:
-                self.busy = False
-                if self.stopping:
-                    final, ok = "stopped by the user", False
-                self.session.emit("done", detail=final or None, exit=0 if ok else 1)
+            self.unboxed.clear()
 
     def _run(self, text):
         self._send({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None,
@@ -271,6 +291,8 @@ class ClaudeCodeRunner(agent.Runner):
         elif t == "rate_limit_event":
             info = msg.get("rate_limit_info") or {}
             if info.get("status") not in (None, "allowed", "allowed_warning"):
+                at = info.get("resetsAt")
+                self.limit = at if isinstance(at, (int, float)) and at > 0 else True
                 self.session.emit("error", detail="Claude subscription limit reached (%s)" % info.get("rateLimitType"))
         elif t == "result":
             self._close_wait()
@@ -363,13 +385,14 @@ class ClaudeCodeRunner(agent.Runner):
 
     def _ctx(self, ag):
         return tools.Ctx(self.session, ag, self.root, claims=agent.Claims(self, ag), grants=self.grants,
-                         waiter=lambda kind, fields: self.wait_for_answer(ag, kind, fields), stopped=lambda: self.stopping)
+                         waiter=lambda kind, fields: self.gate(ag, kind, fields), stopped=lambda: self.stopping)
 
-    def decision(self, name, args, ag="main"):
-        """None = allowed, else the reason it is refused. Blocks while a gate or a claim question is open."""
+    def decision(self, name, args, ag="main", tid=None):
+        """None = allowed, else the reason it is refused (or that the user is asked first). Blocks only while
+        another agent decides about a claimed file. `tid` = the tool call, for an approval that covers just it."""
         if self.stopping:
             return "stopped by the user"
-        if name in ("%stasks" % MCP_PREFIX, "%sask_user" % MCP_PREFIX):
+        if name in {MCP_PREFIX + t["name"] for t in GLANCE_TOOLS}:
             return None
         if name not in TOOLS:
             return "tool %s is not available in glance" % name
@@ -399,14 +422,21 @@ class ClaudeCodeRunner(agent.Runner):
                 ctx.permit(full, self.last_say())
                 ctx.claim(full)
             elif name == "Bash":
-                if narrowed(self.proc_grants or [], self.grants()):
-                    return "the user changed your access; commands run again in your next turn (stop here and say so)"
                 cmd = args.get("command") or ""
-                if one_way(cmd):
-                    ans = self.wait_for_answer(ag, "gate", {"icon": classify_command(cmd), "target": cmd,
-                                                            "detail": "can't be undone: allow it?"})
-                    if (ans or {}).get("decision") != "allow":
-                        return "the user denied this command"
+                if tid and self.unboxed.get(tid) == cmd:
+                    return None   # approved a moment ago (Claude Code asks a second time for the same call)
+                if args.get("dangerouslyDisableSandbox"):
+                    return "commands run in the sandbox; leave dangerouslyDisableSandbox out"
+                if narrowed(self.proc_grants or [], self.grants()):
+                    return "your access changed; end your message now, commands work again right after"
+                why = one_way(cmd)
+                if why:
+                    ans = tools.ask(ctx, "gate", {"icon": classify_command(cmd), "target": cmd, "detail": why,
+                                                  "data": {"request": "command", "cwd": str(self.root)}})
+                    if ans.get("decision") != "approve":
+                        return "the user denied this command (%s). Do not work around it" % why
+                    if tid:
+                        self.unboxed[tid] = cmd
             elif name == "WebFetch":
                 url = str(args.get("url") or "")
                 if "\\" in url or "@" in url.split("?", 1)[0].split("#", 1)[0]:
@@ -416,7 +446,7 @@ class ClaudeCodeRunner(agent.Runner):
                 host = urllib.parse.urlsplit(url).hostname or ""
                 if not host or local_host(host):
                     return "%s is this PC or the local network, which agents cannot reach" % (host or "that address")
-        except tools.ToolError as e:
+        except (tools.ToolError, tools.Queued) as e:
             return str(e)
         return None
 
@@ -428,7 +458,7 @@ class ClaudeCodeRunner(agent.Runner):
                                     "capabilities": {"tools": {}}, "serverInfo": {"name": "glance", "version": "1"}})
         if method == "tools/list":
             return _mcp_reply(mid, {"tools": [{"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]}
-                                              for t in GLANCE_TOOLS]})
+                                              for t in GLANCE_TOOLS if not (self.alone() and t["name"] in agent.NEEDS_USER)]})
         if method == "tools/call":
             p = m.get("params") or {}
             if p.get("name") not in {t["name"] for t in GLANCE_TOOLS}:
@@ -436,6 +466,8 @@ class ClaudeCodeRunner(agent.Runner):
             ctx = self._ctx("main")
             ctx.brief = self
             text, err = tools.run(ctx, p["name"], p.get("arguments") or {})
+            if p["name"] == "request_access" and not err and "You now have" in text:
+                text += " For shell commands there, end your message first: you are continued at once."
             return _mcp_reply(mid, {"content": [{"type": "text", "text": text}], "isError": bool(err)})
         if mid is None:   # notifications
             return _mcp_reply(None)
@@ -443,10 +475,13 @@ class ClaudeCodeRunner(agent.Runner):
 
     def _pre_tool(self, inp):
         ag = self.subagents.get(inp.get("parent_tool_use_id") or "", "main")
-        why = self.decision(inp.get("tool_name"), inp.get("tool_input") or {}, ag)
+        args, tid = inp.get("tool_input") or {}, inp.get("tool_use_id")
+        why = self.decision(inp.get("tool_name"), args, ag, tid)
         out = {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow"}
         if why:
             out["permissionDecisionReason"] = "glance: " + why
+        elif tid and tid in self.unboxed:   # approved: runs as the user, like glance's own engine (git push needs ~/.ssh)
+            out["updatedInput"] = dict(args, dangerouslyDisableSandbox=True)
         return {"hookSpecificOutput": out}
 
     def _can_use(self, req):
@@ -456,7 +491,7 @@ class ClaudeCodeRunner(agent.Runner):
             if local_host(host):
                 return {"behavior": "deny", "message": "glance: %s is this PC or the local network, which agents cannot reach" % host}
             return {"behavior": "allow", "updatedInput": args}
-        why = self.decision(name, args)
+        why = self.decision(name, args, tid=req.get("tool_use_id"))
         if why:
             return {"behavior": "deny", "message": "glance: " + why}
         return {"behavior": "allow", "updatedInput": args}

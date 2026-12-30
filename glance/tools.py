@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 from glance.classify import classify_tool, one_way
+from glance.rounds import ALONE
 
 MAX_RESULT = 30_000        # characters of tool output sent back to the model
 MAX_EVENT_OUTPUT = 4_000   # characters of output kept in the event log
@@ -43,7 +44,8 @@ SPECS = [
                                     "true. If another working agent has claimed the file, it is asked first; give a short reason.",
      "parameters": _obj({"path": S, "old": S, "new": S, "replace_all": {"type": "boolean"}, "reason": S}, ["path", "old", "new"])},
     {"name": "bash", "description": "Run a shell command in the project directory. Commands that cannot be undone "
-                                    "(deleting recursively, pushing, sending, powering off) wait for the user's approval.",
+                                    "(deleting recursively, pushing, sending, powering off) need the user's approval: you are told "
+                                    "when it is given, then run the same command again.",
      "parameters": _obj({"command": S, "timeout": {"type": "integer", "description": "seconds, default 120, max 600"}}, ["command"])},
     {"name": "fetch", "description": "Download a web page or file over HTTP(S) and return its text.",
      "parameters": _obj({"url": S}, ["url"])},
@@ -52,8 +54,14 @@ SPECS = [
      "parameters": _obj({"steps": {"type": "array", "items": _obj({"text": S, "state": {"type": "string", "enum": ["todo", "doing", "done", "dropped"]}}, ["text", "state"])}}, ["steps"])},
     {"name": "tasks", "description": "Mark one of the tasks the user gave you (listed in [glance] notes, by number) as doing or done.",
      "parameters": _obj({"number": {"type": "integer"}, "state": {"type": "string", "enum": ["todo", "doing", "done"]}}, ["number", "state"])},
-    {"name": "ask_user", "description": "Ask the user a question and wait for the answer. Offer short options when possible.",
+    {"name": "ask_user", "description": "Ask the user a question. The answer comes later: go on with work that does not depend on it. "
+                                        "Offer short options when possible.",
      "parameters": _obj({"question": S, "options": {"type": "array", "items": S}}, ["question"])},
+    {"name": "request_access", "description": "Ask the user for access to a file or folder you cannot reach (ro = read, rw = read and "
+                                              "write), with the reason. The answer comes later: go on with other work.",
+     "parameters": _obj({"path": S, "mode": {"type": "string", "enum": ["ro", "rw"]}, "reason": S}, ["path", "mode", "reason"])},
+    {"name": "wait_for_user", "description": "Call this only when nothing is left to do without the user's answers to your requests.",
+     "parameters": _obj({}, [])},
     {"name": "spawn_subagent", "description": "Hand a self-contained task to a subagent with the same tools; returns its final "
                                               "report. role 'review' = check finished work without changing it.",
      "parameters": _obj({"task": S, "role": {"type": "string", "enum": ["worker", "review"]}}, ["task"])},
@@ -77,7 +85,7 @@ class Ctx:
     def __init__(self, session, agent, root, spawn=None, waiter=None, stopped=None, grants=None, claims=None, brief=None):
         self.session, self.agent, self.root = session, agent, pathlib.Path(root).resolve()
         self.spawn = spawn        # spawn(task, role, agent_id) -> final text
-        self.waiter = waiter      # waiter(kind, fields) -> answer dict; opens a gate/ask and blocks until answered
+        self.waiter = waiter      # waiter(kind, fields) -> the user's answer, or {"queued": n}; never blocks (rounds.Rounds.gate)
         self.stopped = stopped or (lambda: False)
         self._grants = grants
         self._default = None
@@ -130,7 +138,7 @@ class Ctx:
             raise ToolError("refusing to %s a protected file: %s" % (verb, p))
         grant = grant_for(full, self.grants(), write)
         if grant is None and not (not write and any(_inside(full, d) for d in ALWAYS_RO)):
-            raise ToolError("no %s access to %s. You currently have access to: %s. Ask the user if you need more."
+            raise ToolError("no %s access to %s. You currently have access to: %s. Use request_access if you need more."
                             % ("write" if write else "read", p, self.access_text()))
         if write and (".git" in full.parts[len(pathlib.Path(grant["path"]).parts):] or in_gitdir(full, pathlib.Path(grant["path"]))):
             raise ToolError("refusing to write %s: files inside .git (hooks, config) would run outside the sandbox" % p)
@@ -156,6 +164,27 @@ class ToolError(Exception):
     pass
 
 
+class Queued(Exception):
+    """The tool needs the user: its request is in the queue, the agent goes on with something else."""
+
+
+def ask(ctx, kind, fields):
+    """The user's answer to a gate/ask; raises Queued while it is open, ToolError when nobody will answer."""
+    ans = ctx.waiter(kind, fields) if ctx.waiter else {"decision": "deny"}
+    if ans.get("queued"):
+        raise Queued(queued_text(ans["queued"], ctx.agent == "main"))
+    if ans.get("alone"):
+        raise ToolError(ALONE)
+    return ans
+
+
+def queued_text(n, main=True):
+    return ("Request %d is waiting for the user; nothing was run. " % n) + (
+        "Go on with everything that does not depend on it, and ask now for other things you will need. You are told the answer. "
+        "When nothing else is left to do, call wait_for_user." if main else
+        "Do what you can without it and say in your report that the main agent must finish this step.")
+
+
 def clip(text, n):
     return text if len(text) <= n else text[:n] + "\n… (%d more characters)" % (len(text) - n)
 
@@ -167,6 +196,8 @@ def run(ctx, name, args):
         return "the arguments were not valid JSON; send an object matching the tool's schema", True
     try:
         return globals()["t_" + name](ctx, args)
+    except Queued as e:
+        return str(e), False
     except ToolError as e:
         return str(e), True
 
@@ -810,7 +841,7 @@ def t_bash(ctx, a):
     why = one_way(cmd)
     approved = False
     if why:
-        answer = ctx.waiter("gate", {"target": cmd, "detail": why}) if ctx.waiter else {"decision": "deny"}
+        answer = ask(ctx, "gate", {"target": cmd, "detail": why, "data": {"request": "command", "cwd": str(ctx.root)}})
         if answer.get("decision") != "approve":
             return "The user denied this command (%s). Do not try to get around it; ask or continue without it." % why, True
         approved = True
@@ -898,23 +929,23 @@ def t_look(ctx, a):
     screen, path = a.get("screen"), a.get("path")
     if bool(screen) == bool(path):
         raise ToolError("give either path (an image file) or screen ('this' or 'remote')")
+    if screen:
+        if screen not in ("this", "remote"):
+            raise ToolError("screen is 'this' or 'remote'")
+        # a screen shows more than the agent's grants: the user allows it once per agent
+        if not ctx.session.meta.get("screen_ok"):
+            ans = ask(ctx, "gate", {"icon": "explore", "target": "screen: " + screen, "data": {"request": "screen"},
+                                    "detail": "wants to look at %s screen" % ("this PC's" if screen == "this" else "the remote machine's")})
+            if ans.get("decision") != "approve":
+                raise ToolError("the user did not allow looking at the screen")
+            ctx.session.meta["screen_ok"] = True
+            ctx.session.save_meta()
 
     def go():
         cmd = ["mirage-look"]
         if path:
             cmd.append(str(ctx.path(path)))
         else:
-            if screen not in ("this", "remote"):
-                raise ToolError("screen is 'this' or 'remote'")
-            # a screen shows more than the agent's grants: the user allows it once per agent
-            if not ctx.session.meta.get("screen_ok"):
-                ans = ctx.waiter("gate", {"icon": "explore", "target": "screen: " + screen,
-                                          "detail": "wants to look at %s screen" % ("this PC's" if screen == "this" else "the remote machine's")}) \
-                    if ctx.waiter else {}
-                if (ans or {}).get("decision") != "allow":
-                    raise ToolError("the user did not allow looking at the screen")
-                ctx.session.meta["screen_ok"] = True
-                ctx.session.save_meta()
             cmd.append("--screen" if screen == "this" else "--remote-screen")
         if a.get("read"):
             cmd.append("--read")
@@ -962,10 +993,35 @@ def t_ask_user(ctx, a):
     if not isinstance(q, str) or not q.strip():
         raise ToolError("question is required")
     opts = [o for o in (a.get("options") or []) if isinstance(o, str)][:6]
-    answer = ctx.waiter("ask", {"detail": q, "data": {"options": opts} if opts else None}) if ctx.waiter else {}
+    answer = ask(ctx, "ask", {"icon": "wait-user", "detail": q, "data": {"options": opts} if opts else None})
     if not answer.get("answer"):
         return "The user did not answer.", True
     return "The user answered: %s" % answer["answer"], False
+
+
+def t_request_access(ctx, a):
+    mode, reason = a.get("mode"), a.get("reason")
+    if mode not in ("ro", "rw"):
+        raise ToolError("mode must be ro (read) or rw (read and write)")
+    if not isinstance(a.get("path"), str) or not a["path"].strip():
+        raise ToolError("path is required")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ToolError("give the reason: the user sees it")
+    # checked before asking: protected folders and network mounts are refused, the user sees the real path
+    g = check_grant(ctx.root / os.path.expanduser(a["path"]), mode)
+    if grant_for(pathlib.Path(g["path"]), ctx.grants(), write=mode == "rw"):
+        return "You already have this access to %s." % g["path"], False
+    ans = ask(ctx, "gate", {"icon": "access", "target": g["path"], "detail": clip(reason.strip(), 1000),
+                            "data": {"request": "access", "path": g["path"], "mode": mode}})
+    if ans.get("decision") != "approve":
+        return "The user denied access to %s. Do not work around it." % g["path"], True
+    return "You now have %s access to %s." % ("read+write" if ans.get("mode") == "rw" else "read-only", g["path"]), False
+
+
+def t_wait_for_user(ctx, a):
+    if ctx.brief is None:
+        raise ToolError("only the main agent waits for the user")
+    return ctx.brief.wait_for_user(), False
 
 
 def t_spawn_subagent(ctx, a):
