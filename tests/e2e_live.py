@@ -76,7 +76,7 @@ def main():
         time.sleep(1)
         check("access given on the map", ov(sid)["grants"] == [{"path": ROOT, "mode": "rw"}], ov(sid)["grants"])
         # 3. a task in the agent panel, then Work on tasks
-        p.type("#agent-panel .add input", "Create hello.py that prints 'hello glance', then run it with python3.")
+        p.type("#agent-panel .add-task textarea", "Create hello.py that prints 'hello glance', then run it with python3.")
         p.key("Enter")
         check("task added in the panel", p.wait("document.querySelectorAll('#agent-panel .tasks li').length === 1", 5))
         p.wait("!document.querySelector('#agent-panel [data-work]').disabled", 5)

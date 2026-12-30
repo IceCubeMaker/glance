@@ -16,6 +16,8 @@
 | Session picker | top bar |
 | Colours follow ~/.config/theme/tui.json | everywhere |
 | New session: project folder, provider + model, task; error shown in the dialog | New (top bar) |
+| Agent tasks: full-width box grows as you type, Enter or Add saves (Shift+Enter new line); a half-typed task survives redraws; long tasks wrap | agent panel (right) |
+| Work on tasks: saves a task still in the box first, then starts; with no open task it says so; greyed out only while the agent works | agent panel (right) |
 | Continue a finished turn with another message | box in the top bar (when idle) |
 | Stop a running turn (kills a running command) | Stop (top bar, while working) |
 | Approve / Deny one-way-door commands for real (the command waits); failed answers show the reason and can be retried | attention card |

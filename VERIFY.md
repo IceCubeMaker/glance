@@ -111,3 +111,8 @@ six times. The live test prints INFO instead of checking subtasks when the model
     tests/test_server.py checks the manifest's content type and that every icon has its declared pixel size.
 
 Stop the test server by the pid listening on its port (`ss -ltnpH 'sport = :47791'`), not by matching its command line.
+
+Task panel (add box, Add/Enter, Work on tasks never silently dead, draft kept across redraws). Fake provider (part of
+tests/all-e2e.sh) or a real one, e.g. claude-code opus (the turn is stopped at once):
+
+    python3 tests/e2e_tasks.py http://127.0.0.1:PORT /tmp/glance-test/tasks [PROVIDER MODEL]

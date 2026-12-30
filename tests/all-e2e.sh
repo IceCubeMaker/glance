@@ -21,6 +21,7 @@ echo "== world"; run python3 tests/e2e_world.py http://127.0.0.1:47797 /tmp/glan
 echo "== install"; run python3 tests/e2e_install.py http://127.0.0.1:47797 /tmp/glance-all/install
 echo "== preview"; serve; run python3 tests/e2e_preview.py http://127.0.0.1:47797 /tmp/glance-all/preview
 echo "== models"; run python3 tests/e2e_models.py http://127.0.0.1:47797 /tmp/glance-all/models
+echo "== tasks"; serve; run python3 tests/e2e_tasks.py http://127.0.0.1:47797 /tmp/glance-all/tasks testbox tb-1
 echo "== live"; serve; rm -rf /tmp/glance-all/scratch && mkdir -p /tmp/glance-all/scratch && git -C /tmp/glance-all/scratch init -q && echo s > /tmp/glance-all/scratch/README.md
 run python3 tests/e2e_live.py http://127.0.0.1:47797 /tmp/glance-all/scratch /tmp/glance-all/live "$LIVE_PROVIDER" "$LIVE_MODEL"
 echo "== map"; serve; rm -rf /tmp/glance-all/w && mkdir -p /tmp/glance-all/w; run python3 tests/e2e_map.py http://127.0.0.1:47797 /tmp/glance-all/w /tmp/glance-all/map "$LIVE_PROVIDER" "$LIVE_MODEL"

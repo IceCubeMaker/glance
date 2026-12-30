@@ -196,21 +196,25 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
 #agent-panel .tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 #agent-panel .tasks li { display: flex; align-items: flex-start; gap: 5px; }
 #agent-panel .tasks .tx { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-#agent-panel .tasks .tx input { padding: 4px 6px; }
+#agent-panel .tasks .tx textarea { padding: 4px 6px; resize: none; overflow: hidden; min-height: 0; line-height: 1.35; }
 #agent-panel .tasks small { color: var(--dim); font-size: 10.5px; }
 #agent-panel .st, #agent-panel .del { padding: 2px 6px; font-size: 12px; min-width: 24px; justify-content: center; }
 #agent-panel .del { opacity: .4; } #agent-panel li:hover .del { opacity: 1; }
 #agent-panel .t-doing .st { background: var(--c); color: var(--onAccent); border-color: var(--c); }
-#agent-panel .t-review .tx input, #agent-panel .t-accepted .tx input { text-decoration: line-through; color: var(--dim); }
+#agent-panel .t-review .tx textarea, #agent-panel .t-accepted .tx textarea { text-decoration: line-through; color: var(--dim); }
 #agent-panel .t-review .st { border-color: var(--warn); color: var(--warn); }
 #agent-panel .t-accepted .st { border-color: var(--ok); color: var(--ok); }
 #agent-panel .t-redo .st { border-color: var(--error); color: var(--error); }
 #agent-panel .rv, #agent-panel .fb { display: flex; gap: 4px; }
 #agent-panel .rv button, #agent-panel .fb button { padding: 3px 8px; font-size: 12px; }
 #agent-panel .fb input { flex: 1; }
+#agent-panel .add-task { display: flex; flex-direction: column; gap: 4px; }
+#agent-panel .add-task textarea { width: 100%; box-sizing: border-box; resize: none; overflow: hidden; line-height: 1.35; }
+#agent-panel .add-row { display: flex; justify-content: flex-end; }
+#agent-panel .add-row button { padding: 3px 12px; font-size: 12px; }
 #agent-panel .btns { display: flex; gap: 6px; justify-content: flex-end; }
 #agent-panel .btns button { padding: 5px 10px; }
-#agent-panel button:disabled { opacity: .45; cursor: default; }
+#agent-panel button:disabled { opacity: .35; filter: grayscale(1); cursor: not-allowed; }
 #plan-wrap { display: flex; flex-direction: column; }
 #agent-panel .subs { list-style: none; margin: 2px 0 0; padding: 0 0 0 6px; border-left: 2px solid var(--border); font-size: 11.5px; color: var(--sub); }
 #agent-panel .subs .s-done { color: var(--dim); text-decoration: line-through; }

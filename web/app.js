@@ -202,6 +202,14 @@ function switchSession(id) {
 // ---------- agent panel: name, identity, tasks (editable any time) ----------
 let brief = {id: null, dirty: false};
 function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : ""; }
+function autosize(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  const h = el.scrollHeight + 2;   // include the 1px borders (scrollHeight excludes them)
+  const max = parseFloat(getComputedStyle(el).lineHeight || "18") * 8 + 14;
+  el.style.height = Math.min(h, max) + "px";
+  el.style.overflowY = h > max ? "auto" : "hidden";
+}
 function renderAgentPanel(force) {
   const box = $("#agent-panel"), s = current();
   if (!s || s.closed) { box.hidden = true; return; }
@@ -212,6 +220,7 @@ function renderAgentPanel(force) {
   const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status]);
   if (!force && brief.id === s.id && brief.sig === sig) return;
   const openLists = new Set([...box.querySelectorAll("details.chg[open]")].map(d => d.closest("li").dataset.i));
+  const oldAdd = box.querySelector(".add-task textarea"), draft = brief.id === s.id && oldAdd ? oldAdd.value : "";
   brief = {id: s.id, dirty: false, sig};
   const T = s.task_times || [];
   const STATE = {todo: "to do", doing: "doing", review: "done? review it", accepted: "accepted", redo: "redo"};
@@ -221,33 +230,40 @@ function renderAgentPanel(force) {
     <div class="tasks-hd">Tasks${s.current_task ? ` <small>on #${s.current_task}</small>` : ""}</div>
     <ol class="tasks">${(s.tasks || []).map((t, i) => `<li class="t-${t.state}" data-i="${i}">
       <button class="st" title="${esc(STATE[t.state] || t.state)}">${t.state === "accepted" ? "✓" : t.state === "review" ? "?" : t.state === "doing" ? "▶" : t.state === "redo" ? "↺" : "○"}</button>
-      <span class="tx"><input value="${esc(t.text)}"><small>${[T[i] && T[i].doing ? "started " + fmtTime(T[i].doing) : "", T[i] && T[i].review ? "crossed off " + fmtTime(T[i].review) : "",
+      <span class="tx"><textarea rows="1">${esc(t.text)}</textarea><small>${[T[i] && T[i].doing ? "started " + fmtTime(T[i].doing) : "", T[i] && T[i].review ? "crossed off " + fmtTime(T[i].review) : "",
         T[i] && T[i].accepted ? "accepted " + fmtTime(T[i].accepted) : "", t.state === "redo" && t.feedback ? "feedback: " + esc(t.feedback) : ""].filter(Boolean).join(" · ")}</small>
       ${(t.subtasks || []).length ? `<ul class="subs">${t.subtasks.map(st => `<li class="s-${esc(st.state)}">${st.state === "done" ? "✓" : st.state === "doing" ? "▶" : st.state === "dropped" ? "–" : "○"} ${esc(st.text)}</li>`).join("")}</ul>` : ""}
       ${(s.task_changes || [])[i] && s.task_changes[i].length && ["review", "accepted", "redo", "doing"].includes(t.state) ? `<details class="chg"><summary>${s.task_changes[i].length} file${s.task_changes[i].length > 1 ? "s" : ""} changed</summary>
         <ul>${s.task_changes[i].map((c, j) => `<li><a href="#" data-diff="${j}" title="${esc(c.path)}">${esc(c.path.split("/").pop())}</a>${c.new ? " <em>new</em>" : ""} <span class="add">+${c.adds}</span> <span class="del">−${c.dels}</span> <button class="mini" data-show="${j}" title="show on the map">map</button></li>`).join("")}</ul></details>` : ""}
       ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input placeholder="what should change?"><button>Send back</button></form>` : ""}</span>
       <button class="del" title="remove">✕</button></li>`).join("")}</ol>
-    <form class="add"><input placeholder="add a task…"></form>
-    <div class="btns"><button class="save" hidden>Save</button><button class="yes" data-work ${(s.tasks || []).some(t => ["todo", "doing", "redo"].includes(t.state)) && s.status !== "working" ? "" : "disabled"}>Work on tasks</button></div>`;
+    <form class="add-task"><textarea rows="2" placeholder="New task… (Enter adds, Shift+Enter new line)"></textarea><div class="add-row"><button type="submit">Add</button></div></form>
+    <div class="btns"><button class="save" hidden>Save</button><button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>`;
   box.querySelectorAll("details.chg").forEach(d => { if (openLists.has(d.closest("li").dataset.i)) d.open = true; });
   const tasks = () => [...box.querySelectorAll(".tasks > li")].map(li => {
     const t = (s.tasks || [])[+li.dataset.i] || {};
-    return Object.assign({}, t, {text: li.querySelector(".tx input").value});
+    return Object.assign({}, t, {text: li.querySelector(".tx textarea").value});
   });
   const save = async (extra) => {
     const body = Object.assign({session: s.id, title: box.querySelector(".title").value, identity: box.querySelector(".identity").value, tasks: tasks()}, extra || {});
     const r = await post("/api/agent", body);
-    if (!r.ok) { flash(r.data.error || "could not save"); return; }
+    if (!r.ok) { flash(r.data.error || "could not save"); return r; }
     brief.dirty = false;
     await refreshOverview();
     renderAgentPanel(true);
+    return r;
   };
   const markDirty = () => { brief.dirty = true; box.querySelector(".save").hidden = false; };
-  box.querySelectorAll(".title, .identity, .tx input").forEach(i => i.oninput = markDirty);
+  box.querySelectorAll(".title, .identity, .tx textarea").forEach(i => {
+    i.oninput = () => { markDirty(); autosize(i); };
+  });
+  box.querySelectorAll(".tx textarea, .add-task textarea").forEach(autosize);
   box.querySelector(".save").onclick = () => save();
   box.querySelectorAll(".tasks > li").forEach(li => {
     const i = +li.dataset.i;
+    li.querySelector(".tx textarea").onkeydown = e => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save(); }
+    };
     li.querySelector(".del").onclick = () => { const ts = tasks(); ts.splice(i, 1); save({tasks: ts}); };
     li.querySelector(".st").onclick = () => {   // you can also move a task yourself: to do -> doing -> to do
       const ts = tasks(); ts[i].state = ts[i].state === "todo" ? "doing" : ts[i].state === "accepted" ? "accepted" : "todo"; save({tasks: ts});
@@ -272,13 +288,32 @@ function renderAgentPanel(force) {
       await refreshOverview(); renderAgentPanel(true);
     };
   });
-  box.querySelector(".add").onsubmit = e => {
-    e.preventDefault();
-    const v = box.querySelector(".add input").value.trim();
-    if (v) save({tasks: tasks().concat([{text: v, state: "todo"}])});
+  const addTa = box.querySelector(".add-task textarea");
+  addTa.value = draft;   // a half-typed task survives redraws
+  autosize(addTa);
+  const addTask = async () => {
+    const v = addTa.value.trim();
+    if (!v) return null;
+    const r = await save({tasks: tasks().concat([{text: v, state: "todo"}])});
+    if (r && r.ok) { addTa.value = ""; autosize(addTa); }
+    return r;
   };
+  addTa.oninput = () => autosize(addTa);
+  addTa.onkeydown = e => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); addTask(); }
+  };
+  box.querySelector(".add-task").onsubmit = e => { e.preventDefault(); addTask(); };
   box.querySelector("[data-work]").onclick = async () => {
-    const r = await post("/api/say", {session: s.id, text: "Work on your tasks."});
+    if (addTa.value.trim()) {
+      const r = await addTask();
+      if (!r || !r.ok) return;
+    }
+    const fresh = current();
+    if (!(fresh && (fresh.tasks || []).some(t => ["todo", "doing", "redo"].includes(t.state)))) {
+      flash("Add a task first — type it above and press Enter or Add");
+      return;
+    }
+    const r = await post("/api/say", {session: fresh.id, text: "Work on your tasks."});
     if (!r.ok) flash(r.data.error || "could not start");
     refreshSoon();
   };
