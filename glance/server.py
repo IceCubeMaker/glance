@@ -416,6 +416,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "bad json"})
         if not isinstance(body, dict):
             return self.send(400, {"error": "body must be a JSON object"})
+        if any(body.get(k) is not None and not isinstance(body[k], str) for k in ("session", "id")):
+            return self.send(400, {"error": "session and id must be text"})
         path = urlparse(self.path).path
         if path == "/api/run":
             return self.run(body)

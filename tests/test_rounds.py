@@ -328,6 +328,31 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(self.finish(s)["exit"], 0)
         self.assertEqual(s.open_events(), [])
 
+    def test_alone_voids_approvals_not_used_yet(self):
+        (self.root / "build").mkdir()
+        go = threading.Event()
+        s, r = self.start([call("bash", command="rm -rf build"), lambda m: (go.wait(5), call("bash", command="rm -rf build"))[1],
+                           DONE[1](), Reply("done")], ["one"])
+        self.until(lambda: s.meta.get("requests"), "the request")
+        self.reply(s, 1, decision="approve")
+        self.agent.set_brief(s.id, no_questions=True)
+        go.set()
+        self.finish(s)
+        self.assertTrue((self.root / "build").exists())
+
+    def test_stop_during_an_access_answer_gives_no_access(self):
+        s, r = self.start([call("request_access", path=str(self.other), mode="rw", reason="x"), call("wait_for_user"), Reply("waiting")], ["one"])
+        self.until(lambda: r.waiting_user, "waiting")
+        from glance import tools
+        real = tools.check_grant
+        tools.check_grant = lambda *a: (r.stop(), real(*a))[1]     # Stop lands while the folder is being checked
+        try:
+            self.assertFalse(self.reply(s, 1, decision="approve", mode="rw"))
+        finally:
+            tools.check_grant = real
+        self.finish(s)
+        self.assertEqual([g["path"] for g in s.meta["grants"]], [str(self.root)])
+
     # ---------- restart ----------
     def restart(self, replies):
         """A new glance process on the same state folder: the old threads are cut off without cleaning up."""

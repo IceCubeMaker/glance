@@ -487,7 +487,7 @@ class ClaudeCodeRunner(agent.Runner):
         out = {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow"}
         if why:
             out["permissionDecisionReason"] = "glance: " + why
-        elif tid and tid in self.unboxed:   # approved: runs as the user, like glance's own engine (git push needs ~/.ssh)
+        elif tid and args.get("command") and self.unboxed.get(tid) == args["command"]:   # approved: runs as the user, like glance's own engine (git push needs ~/.ssh)
             out["updatedInput"] = dict(args, dangerouslyDisableSandbox=True)
         return {"hookSpecificOutput": out}
 

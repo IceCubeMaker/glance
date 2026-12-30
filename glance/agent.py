@@ -434,12 +434,21 @@ class Runner(rounds.Rounds):
         self.close_requests()
         self.wake.set()
 
-    def add_grant(self, path, mode):
-        """The access the user chose for an agent's request_access, added to what it has."""
+    def settle_access(self, q, clean):
+        """The access the user chose for request `q`, added to what the agent has, together with closing the request:
+        a Stop (or the switch to working alone) while the folder is checked leaves no access behind. False = closed."""
+        path = q["data"]["path"]
         with grants_lock:
             meta = self.session.meta
             have = meta["grants"] if "grants" in meta else [{"path": str(self.root), "mode": "rw"}]
-            _set_grants(self.session.id, [g for g in have if g["path"] != path] + [{"path": path, "mode": mode}])
+            new = _checked_grants([g for g in have if g["path"] != path] + [{"path": path, "mode": clean["mode"]}])
+            with self.lock:
+                if q["state"] != "open":
+                    return False
+                meta["grants"] = new
+                self._settle(q, clean)
+                self.session.emit("access", data={"grants": new})
+        return True
 
 
 runners = {}
@@ -623,6 +632,14 @@ def _set_grants(sid, grants):
     r = runner_for(sid)
     if r is None:
         raise ValueError("this agent was deleted or its provider is unknown")
+    clean = _checked_grants(grants)
+    r.session.meta["grants"] = clean
+    r.session.save_meta()
+    r.session.emit("access", data={"grants": clean})
+    return clean
+
+
+def _checked_grants(grants):
     if not isinstance(grants, list):
         raise ValueError("grants must be a list")
     clean = []
@@ -634,11 +651,7 @@ def _set_grants(sid, grants):
         except tools.ToolError as e:
             raise ValueError(str(e))
         clean.append(ok)
-    clean = tools.normalize_grants(clean)
-    r.session.meta["grants"] = clean
-    r.session.save_meta()
-    r.session.emit("access", data={"grants": clean})
-    return clean
+    return tools.normalize_grants(clean)
 
 
 def set_brief(sid, identity=None, tasks=None, title=None, no_questions=None):

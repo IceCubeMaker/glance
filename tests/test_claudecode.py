@@ -161,6 +161,7 @@ class ClaudeCodeEngine(unittest.TestCase):
         self.assertEqual(r._can_use(dict(second, tool_use_id="c"))["behavior"], "deny")   # another call is not covered
         self.assertEqual(r._can_use({"tool_name": "Bash", "input": {"command": "id", "dangerouslyDisableSandbox": True},
                                      "tool_use_id": "b"})["behavior"], "deny")            # nor another command
+        self.assertEqual(self.hook(r, "echo hi", "b")[:2], ("allow", None))               # same id, other command: stays inside
         d, _, why = self.hook(r, cmd, "d")                                                # used up
         self.assertEqual(d, "deny")
         self.assertIn("Request 2 is waiting", why)

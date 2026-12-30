@@ -191,6 +191,16 @@ class Server(unittest.TestCase):
         # already closed: a second answer cannot change it
         self.assertEqual(self.req("POST", "/api/answer", {"session": s.id, "id": "g1", "decision": "deny"})[0], 409)
 
+    def test_malformed_bodies_are_refused_not_crashed_on(self):
+        s = self.session()
+        s.emit("gate", "start", id="g1", target="git push")
+        for path, body in (("/api/answer", {"session": s.id, "id": [], "decision": "approve"}), ("/api/answer", {"session": {}, "id": "g1"}),
+                           ("/api/schedules", {"session": [], "schedules": []}), ("/api/stop", {"session": 5})):
+            self.assertEqual(self.req("POST", path, body)[0], 400, (path, body))
+        from glance import schedule
+        got = schedule.clean([{"id": [], "text": "x", "kind": "daily", "time": "07:00"}])
+        self.assertIsInstance(got[0]["id"], str)
+
     def test_ask_needs_an_answer(self):
         s = self.session()
         s.emit("ask", "start", id="a1", detail="deploy?")

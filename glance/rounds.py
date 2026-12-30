@@ -56,6 +56,9 @@ class Rounds:
         with self.lock:
             if self.stopping:
                 return {"decision": "deny", "stopped": True}
+            if self.alone():   # before stored answers: an approval not used yet ends with the switch to working alone
+                self._refused(agent_id, kind, fields)
+                return {"decision": "deny", "alone": True}
             for q in reversed(self.requests()):
                 if q["key"] != key:
                     continue
@@ -68,9 +71,6 @@ class Rounds:
                     q["used"] = True
                 self.session.save_meta()
                 return dict(q["payload"])
-            if self.alone():
-                self._refused(agent_id, kind, fields)
-                return {"decision": "deny", "alone": True}
             return {"queued": self._open(agent_id, kind, fields, key)["n"]}
 
     def _refused(self, agent_id, kind, fields):
@@ -112,11 +112,15 @@ class Rounds:
             clean = {"decision": "approve" if payload.get("decision") == "approve" else "deny"}
             if q["data"].get("request") == "access" and clean["decision"] == "approve":
                 clean["mode"] = payload.get("mode")
-                self.add_grant(q["data"]["path"], clean["mode"])
-        with self.lock:
-            if q["state"] != "open":
+        if clean.get("mode"):
+            if not self.settle_access(q, clean):
                 return False
-            self._settle(q, clean)
+        else:
+            with self.lock:
+                if q["state"] != "open":
+                    return False
+                self._settle(q, clean)
+        with self.lock:
             busy = self.busy
         if not busy and self.open_tasks():
             self.begin(self.take_answers() + self.go_on())

@@ -61,7 +61,7 @@ def clean(items, old=(), now=None):
             raise ValueError("say what the agent should do")
         if kind not in KINDS:
             raise ValueError("kind must be one of " + ", ".join(KINDS))
-        was = before.get(s.get("id")) or {}
+        was = (before.get(s["id"]) if isinstance(s.get("id"), str) else None) or {}
         new = {"id": was.get("id") or secrets.token_hex(4), "text": text, "kind": kind, "on": s.get("on") is not False}
         if kind in ("daily", "weekly"):
             if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(s.get("time") or "")):
