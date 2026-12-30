@@ -33,6 +33,10 @@ for line in sys.stdin:
     for step in script:
         n += 1
         tid = "toolu_%d" % n
+        if step["tool"] == "think":
+            out({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": step["text"], "signature": "x"},
+                                                              {"type": "redacted_thinking", "data": "zzz"}]}})
+            continue
         if step["tool"] == "net":
             ask({"subtype": "can_use_tool", "tool_name": "SandboxNetworkAccess", "input": {"host": step["host"]}})
             continue
@@ -90,6 +94,13 @@ class ClaudeCodeEngine(unittest.TestCase):
 
     def answers(self):
         return [json.loads(x) for x in self.log.read_text().splitlines() if '"asked"' in x]
+
+    def test_thinking_becomes_think_events(self):
+        """Claude Code's thinking blocks are kept (the map's thought bubble); blank and redacted ones are not."""
+        s = self.run_agent([{"tool": "think", "text": "I should read the map code first."},
+                            {"tool": "think", "text": "   "}])
+        thinks = [e for e in s.events if e["kind"] == "think"]
+        self.assertEqual([e["detail"] for e in thinks], ["I should read the map code first."])
 
     def test_grants_decide_file_tools_and_events_show_them(self):
         inside, outside = self.root / "a.txt", self.outside / "b.txt"

@@ -257,6 +257,8 @@ class ClaudeCodeRunner(agent.Runner):
             for block in m.get("content") or []:
                 if block.get("type") == "text" and block.get("text", "").strip():
                     self.session.emit("say", agent=ag, detail=block["text"])
+                elif block.get("type") == "thinking" and (block.get("thinking") or "").strip():   # for the thought bubble
+                    self.session.emit("think", agent=ag, detail=block["thinking"])
                 elif block.get("type") == "tool_use":
                     self._tool_start(ag, block)
         elif t == "user":

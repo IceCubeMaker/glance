@@ -164,6 +164,46 @@ class Server(unittest.TestCase):
                                ("create", None, str(root / "new.md"))])
         self.assertIn(str(root / "lib" / "a.py"), [t["path"] for t in item["touched"]])
 
+    def test_overview_relative_paths_of_grants_only_session(self):
+        """A grants-only session (no root, like one started from New): its relative targets land in the folder the
+        running agent works in, not under /, so its badge and footsteps sit on the files it really touches."""
+        from glance import agent
+        base = pathlib.Path(self.tmp.name, "gonly")
+        (base / "web").mkdir(parents=True)
+        s = self.events.create({"title": "g", "grants": [{"path": str(base), "mode": "rw"}]})
+        s.emit("start")
+
+        class Runner:
+            busy = True
+            def workdir(self):
+                return str(base)
+        agent.runners[s.id] = Runner()
+        try:
+            s.emit("explore", "start", id="r1", target="web/map.js")
+            s.emit("write", "start", id="w1", target="web/app.js")
+            s.emit("write", "end", id="w1", exit=0, data={"new": False})
+            item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+            self.assertEqual([t["path"] for t in item["touched"]], [str(base / "web/map.js"), str(base / "web/app.js")])
+            self.assertEqual(item["cursor"], str(base / "web/app.js"))
+            self.assertIn(str(base), [w["data"]["root"] for w in self.server._write_events() if w["session"] == s.id])
+            self.assertIsNone(item["thought"])   # nothing said or thought yet
+            s.emit("think", detail="first idea")
+            s.emit("say", detail="Reading the map code now.")
+            item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+            self.assertEqual((item["thought"]["kind"], item["thought"]["text"]), ("say", "Reading the map code now."))
+            s.emit("think", detail="x" * 5000)
+            item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+            self.assertEqual((item["thought"]["kind"], len(item["thought"]["text"])), ("think", 1200))
+            self.assertNotEqual(item["action"], "think")   # thinking is not an action on the map
+        finally:
+            agent.runners.pop(s.id, None)
+        # glance restarted (no runner): the footsteps stay where they were
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertEqual([t["path"] for t in item["touched"]], [str(base / "web/map.js"), str(base / "web/app.js")])
+        s.emit("done")
+        item = {x["id"]: x for x in json.loads(self.req("GET", "/api/overview")[1])}[s.id]
+        self.assertIsNone(item["thought"])   # finished: no bubble
+
     def test_sizes_match_du(self):
         """Tiles are sized by disk usage; a folder's measured total equals du's."""
         import subprocess, time as _t

@@ -50,7 +50,7 @@ function apply(ev) {
   if (ev.phase === "start") S.byId.set(ev.id, ev);
   if (start) start.end = ev;
   const branch = S.branches.find(b => b.agent === ev.agent);
-  if (branch && ev.phase !== "end" && ev.kind !== "wait-model") branch.events.push(ev);
+  if (branch && ev.phase !== "end" && ev.kind !== "wait-model" && ev.kind !== "think") branch.events.push(ev);
 
   switch (ev.kind) {
     case "start":
@@ -123,7 +123,9 @@ function overlay() {
     }
     const steps = s.touched.slice(-60).map(t => t.path);
     if (steps.length > 1 && (s.status === "working" || s.status === "waiting" || s.id === sessionId)) trails.push({colour: c, steps});
-    if (s.cursor) cursors.push({path: s.cursor, colour: c, icon: s.action, trail: s.trail, label: s.current_task ? "#" + s.current_task : ""});
+    const last = s.touched.length ? s.touched[s.touched.length - 1].path : null;
+    if (s.cursor) cursors.push({path: s.cursor, colour: c, icon: s.action, label: s.current_task ? "#" + s.current_task : "", thought: s.thought});
+    else if (last) cursors.push({path: last, colour: c, idle: true, icon: s.status === "done" ? "done" : s.status === "error" ? "error" : s.action || "start"});
     pos[s.id] = s.cursor || (s.touched.length ? s.touched[s.touched.length - 1].path : null);
     for (const o of s.fileops || []) fileops.push(Object.assign({colour: c}, o, {ts: opSeen.get(s.id + o.ts + o.to) || o.ts}));
   }
@@ -275,7 +277,7 @@ function renderAgentPanel(force) {
   box.querySelectorAll(".title, .identity, .tx textarea").forEach(i => {
     i.oninput = () => { markDirty(); autosize(i); };
   });
-  box.querySelectorAll(".tx textarea, .add-task textarea").forEach(autosize);
+  box.querySelectorAll(".identity, .tx textarea, .add-task textarea").forEach(autosize);
   box.querySelector(".save").onclick = () => save();
   box.querySelectorAll(".tasks > li").forEach(li => {
     const i = +li.dataset.i;

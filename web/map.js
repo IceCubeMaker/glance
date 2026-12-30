@@ -271,32 +271,29 @@ function createMap(canvas, hooks) {
     drawTalks(ov);
     drawLinks();
     drawFileOps(ov);
-    // each working agent: a badge in its colour on the deepest visible tile holding its current file, showing
-    // what it is doing right now, with its last few actions trailing beside it
+    // each agent is the icon of what it is doing now, in its colour, on the tile of the file it is at; agents
+    // that are not working sit dimmed where they stopped
     for (const c of ov.cursors || []) {
       const n = deepestDrawn(c.path);
       if (!n) continue;
       const r = screenRect(n), cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
-      const pulse = 3 * Math.sin(performance.now() / 250);
-      (c.trail || []).slice(-5).reverse().forEach((ic, i) => {
-        const tx = cx + 26 + i * 21;
-        g.globalAlpha = Math.max(0.25, 0.9 - i * 0.16);
-        g.beginPath(); g.arc(tx, cy, 9, 0, Math.PI * 2); g.fillStyle = pal.panel; g.fill();
-        g.strokeStyle = c.colour; g.lineWidth = 1.5; g.stroke();
-        drawIcon(ic, tx, cy, 12, c.colour);
-        g.globalAlpha = 1;
-      });
-      g.beginPath(); g.arc(cx, cy, 17 + pulse, 0, Math.PI * 2); g.strokeStyle = c.colour; g.lineWidth = 2; g.stroke();
-      g.beginPath(); g.arc(cx, cy, 13, 0, Math.PI * 2); g.fillStyle = c.colour; g.fill();
-      drawIcon(c.icon || "start", cx, cy, 17, "#140c0a");
+      g.globalAlpha = c.idle ? 0.55 : 1;
+      if (!c.idle) {   // a slow pulse so it is findable on a busy map
+        g.beginPath(); g.arc(cx, cy, 19 + 2.5 * Math.sin(performance.now() / 250), 0, Math.PI * 2); g.strokeStyle = c.colour; g.lineWidth = 2; g.stroke();
+      }
+      g.beginPath(); g.arc(cx, cy, 16, 0, Math.PI * 2); g.fillStyle = pal.bg; g.fill();
+      g.strokeStyle = c.colour; g.lineWidth = 1.5; g.stroke();
+      drawIcon(c.icon || "start", cx, cy, 22, c.colour);
       if (c.label) {   // the task it is on
         g.font = "600 11px system-ui, sans-serif"; g.textBaseline = "middle";
         const tw = g.measureText(c.label).width + 8;
-        g.fillStyle = c.colour; g.fillRect(cx - tw / 2, cy - 33, tw, 15);
-        g.fillStyle = "#140c0a"; g.fillText(c.label, cx - tw / 2 + 4, cy - 25);
+        g.fillStyle = c.colour; g.fillRect(cx - tw / 2, cy - 36, tw, 15);
+        g.fillStyle = "#140c0a"; g.fillText(c.label, cx - tw / 2 + 4, cy - 28);
       }
+      g.globalAlpha = 1;
+      if (!c.idle && c.thought && c.thought.text && r[2] >= 240 && r[3] >= 120) drawThought(c, cx, cy);
     }
-    if ((ov.cursors || []).length) setTimeout(() => { dirty = true; schedule(); }, 60);
+    if ((ov.cursors || []).some(c => !c.idle)) setTimeout(() => { dirty = true; schedule(); }, 60);
     if (sel) {
       const r = screenRect(sel);
       if (r) { g.strokeStyle = pal.fg; g.lineWidth = 2; g.setLineDash([5, 4]); g.strokeRect(r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 2); g.setLineDash([]); }
@@ -370,24 +367,26 @@ function createMap(canvas, hooks) {
     // so where nested folders share a corner only the outer name shows); below 10 px a name is noise
     const pill = open && head * 0.85 < 11;
     const fs = pill ? 11 : open ? Math.min(16, head * 0.85) : Math.min(15, h * 0.22, w / 5.5);
-    if (fs >= 10 && w > 36) {   // queued: placed after the whole tree, outer names first (see placeLabels)
+    // a tile reaching past the canvas edge keeps its name on the part still in view
+    const lx = Math.max(x, 0), lw = Math.min(x + w, cw) - lx;
+    if (fs >= 10 && lw > 36) {   // queued: placed after the whole tree, outer names first (see placeLabels)
       const font = (n.dir ? "600 " : "") + fs + "px system-ui, sans-serif";
       g.font = font;
       let label = n.path === "/" ? "/  (this PC)" : n.name + (n.dir && n.path[0] !== "@" ? "/" : "") + (dv && !dv.online ? "  (offline)" : "");
-      if (g.measureText(label).width > w - 8) {   // cut to what really fits, with an ellipsis
+      if (g.measureText(label).width > lw - 8) {   // cut to what really fits, with an ellipsis
         let lo = 1, hi = label.length;
-        while (lo < hi) { const m = (lo + hi + 1) >> 1; if (g.measureText(label.slice(0, m) + "…").width <= w - 8) lo = m; else hi = m - 1; }
+        while (lo < hi) { const m = (lo + hi + 1) >> 1; if (g.measureText(label.slice(0, m) + "…").width <= lw - 8) lo = m; else hi = m - 1; }
         label = label.slice(0, lo) + "…";
       }
       const tw = g.measureText(label).width;
       const colour = n.info.protected || n.info.net ? pal.warn : t ? "#140c0a" : dv ? (dv.online ? pal.fg : pal.sub) : (n.dir || pill ? pal.fg : pal.sub);
       const ty = y + (pill ? 3 : open ? Math.max(2, (head - fs) / 2 + 1) : 3);
       let tag = "";
-      if (!open && h > fs * 3 && w > 60)
+      if (!open && h > fs * 3 && lw > 60)
         tag = n.info.protected ? "protected" : n.info.net ? "network mount" : n.info.virtual ? "system (virtual)"
           : n.state === "loading" || n.state === "queued" ? "…" : n.state === "error" ? String(n.error) : "";
-      labels.push({depth, text: label, font, fs, colour, pill, x: x + 4, y: ty, box: [x + 1, ty - 2, Math.min(w - 2, tw + 8), fs + 5],
-                   tag: tag.slice(0, Math.floor((w - 8) / (fs * 0.5))), tagFont: Math.max(9, fs - 2) + "px system-ui, sans-serif"});
+      labels.push({depth, text: label, font, fs, colour, pill, x: lx + 4, y: ty, box: [lx + 1, ty - 2, Math.min(lw - 2, tw + 8), fs + 5],
+                   tag: tag.slice(0, Math.floor((lw - 8) / (fs * 0.5))), tagFont: Math.max(9, fs - 2) + "px system-ui, sans-serif"});
     }
     if (!n.dir && !dv && n.path[0] === "/" && w > 160 && h > 100 && !n.info.protected && !n.info.link && !n.info.more)
       previews.draw(g, previews.want(n), x, y, w, h, pal, sessionColour);
@@ -409,29 +408,77 @@ function createMap(canvas, hooks) {
     const r = screenRect(n);
     return [r[0] + r[2] / 2, r[1] + r[3] / 2];
   }
-  // footsteps: each agent's path through the files, in the order it went, older steps fading
+  // footsteps: the last few places each agent went, numbered in order (1 = oldest) and joined by arrows; a place
+  // visited again only counts at its newest visit, so the path never zigzags. The newest place holds the agent itself.
+  const STEPS = 8;
   function drawTrails(ov) {
     for (const tr of ov.trails || []) {
-      const pts = [];
+      let pts = [];
       for (const p of tr.steps) {
-        const c = centre(p);
-        if (c && (!pts.length || Math.hypot(c[0] - pts[pts.length - 1][0], c[1] - pts[pts.length - 1][1]) > 4)) pts.push(c);
+        const n = deepestDrawn(p);
+        if (!n) continue;
+        const r = screenRect(n);
+        pts = pts.filter(q => q.key !== n.path);
+        pts.push({key: n.path, x: r[0] + r[2] / 2, y: r[1] + r[3] / 2});
       }
-      let foot = 0;
+      pts = pts.slice(-STEPS);
+      const fade = i => 0.35 + 0.55 * (i / (pts.length - 1 || 1));
+      g.strokeStyle = tr.colour; g.fillStyle = tr.colour; g.lineWidth = 1.75;
       for (let i = 1; i < pts.length; i++) {
-        const [ax, ay] = pts[i - 1], [bx, by] = pts[i];
-        const len = Math.hypot(bx - ax, by - ay), ang = Math.atan2(by - ay, bx - ax);
-        g.globalAlpha = 0.15 + 0.75 * (i / (pts.length - 1 || 1));
-        for (let d = 8; d < len - 6; d += 15) {
-          const side = (foot++ % 2 ? 1 : -1) * 4;
-          const fx = ax + Math.cos(ang) * d - Math.sin(ang) * side, fy = ay + Math.sin(ang) * d + Math.cos(ang) * side;
-          g.save(); g.translate(fx, fy); g.rotate(ang);
-          g.beginPath(); g.ellipse(0, 0, 4, 2.3, 0, 0, Math.PI * 2); g.fillStyle = tr.colour; g.fill();
+        const a = pts[i - 1], b = pts[i], ang = Math.atan2(b.y - a.y, b.x - a.x), len = Math.hypot(b.x - a.x, b.y - a.y);
+        g.globalAlpha = fade(i);
+        g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+        if (len > 40) {   // an arrowhead halfway, pointing where it went next
+          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+          g.save(); g.translate(mx, my); g.rotate(ang);
+          g.beginPath(); g.moveTo(5, 0); g.lineTo(-4, -4.5); g.lineTo(-4, 4.5); g.closePath(); g.fill();
           g.restore();
         }
       }
-      g.globalAlpha = 1;
+      g.font = "700 10px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+      pts.slice(0, -1).forEach((q, i) => {
+        g.globalAlpha = fade(i);
+        g.beginPath(); g.arc(q.x, q.y, 8, 0, Math.PI * 2); g.fillStyle = tr.colour; g.fill();
+        g.fillStyle = "#140c0a"; g.fillText(String(i + 1), q.x, q.y + 0.5);
+      });
+      g.textAlign = "start"; g.globalAlpha = 1;
     }
+  }
+  // what the agent is thinking, in a bubble beside it (only once its tile is big enough to be the thing looked at)
+  function drawThought(c, cx, cy) {
+    const text = c.thought.text.replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const maxW = 300, pad = 8, lh = 16, inner = maxW - 2 * pad, MAXL = 6;
+    g.font = (c.thought.kind === "think" ? "italic " : "") + "12px system-ui, sans-serif";
+    const lines = [];
+    let line = "", cut = false;
+    for (const w of text.split(" ")) {
+      const t = line ? line + " " + w : w;
+      if (g.measureText(t).width <= inner) { line = t; continue; }
+      if (line) lines.push(line);
+      line = w;
+      if (lines.length === MAXL) { cut = true; break; }
+    }
+    if (!cut && line) lines.push(line);
+    const fit = s => { while (s.length > 1 && g.measureText(s).width > inner) s = s.slice(0, -2) + "…"; return s; };
+    for (let i = 0; i < lines.length; i++) lines[i] = fit(lines[i]);
+    if (cut) lines[MAXL - 1] = fit(lines[MAXL - 1] + "…");
+    const bw = Math.min(maxW, Math.max(...lines.map(l => g.measureText(l).width)) + 2 * pad), bh = lines.length * lh + 2 * pad - 2;
+    let bx = cx + 24, by = cy - 45 - bh;
+    const above = by >= 4;
+    if (!above) by = cy + 30;
+    bx = Math.max(4, Math.min(bx, cw - bw - 4)); by = Math.max(4, Math.min(by, ch - bh - 4));
+    g.fillStyle = pal.panel; g.strokeStyle = c.colour; g.lineWidth = 1.5;
+    // the tail: little puffs from the agent to the bubble
+    const tx = Math.max(bx + 14, Math.min(cx, bx + bw - 14)), ty = above ? by + bh : by;
+    const d = Math.hypot(tx - cx, ty - cy) || 1;
+    [[0.0, 3], [0.4, 4.5]].forEach(([f, rad]) => {
+      const t = (20 + f * Math.max(0, d - 34)) / d;
+      g.beginPath(); g.arc(cx + (tx - cx) * t, cy + (ty - cy) * t, rad, 0, Math.PI * 2); g.fill(); g.stroke();
+    });
+    g.beginPath(); g.roundRect(bx, by, bw, bh, 10); g.fill(); g.stroke();
+    g.fillStyle = pal.fg; g.textBaseline = "top";
+    lines.forEach((l, i) => g.fillText(l, bx + pad, by + pad + i * lh));
   }
   // agents talking (asking each other about a file): a line between them, with what was said
   function drawTalks(ov) {
@@ -637,6 +684,7 @@ function createMap(canvas, hooks) {
   const local = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   canvas.addEventListener("pointerdown", e => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.pointerType === "mouse") { e.preventDefault(); canvas.focus(); }   // a drag pans the map; it must not select the page's text
     canvas.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, local(e));
     if (pts.size === 1) drag = {x: e.clientX, y: e.clientY, cam: {...cam}, moved: false};

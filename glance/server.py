@@ -542,12 +542,13 @@ RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", "
 
 def _write_events():
     """Every recent session's write events, tagged with the session and its project root (for preview marks)."""
+    from glance import agent
     out = []
     for meta in events.list_sessions()[:60]:
         s = events.get(meta.get("id"))
         if s is None:
             continue
-        root = s.meta.get("root")
+        root = s.meta.get("root") or (agent.workdir_of(s.meta) if s.meta.get("grants") else None)
         for e in s.events:
             if e.get("kind") == "write":
                 out.append(dict(e, session=s.id, data=dict(e.get("data") or {}, root=root)))
@@ -581,6 +582,9 @@ def overview():
                 status = "error" if last.get("exit") else "done"
             else:
                 status = "idle"
+            # relative targets are relative to where the agent works (a grants-only session has no root of its own)
+            if not root and s.meta.get("grants"):
+                root = agent.workdir_of(s.meta)
             touched, cursor, fileops = [], None, []
             ends = {x.get("id"): x for x in evs if x.get("phase") == "end"}
             for e in evs:
@@ -605,11 +609,9 @@ def overview():
                         if new:
                             fileops.append({"op": "create", "from": None, "to": pth, "ts": end["ts"], "agent": e.get("agent", "main")})
                         cursor = pth
-            if not root and r is not None:
-                root = r.workdir() if (s.meta.get("grants") or []) else None
             # what the agent is doing right now (icon on its dot on the map) and its last few actions
             open_evs = [e for e in evs if e.get("phase") == "start" and e.get("id") not in ended]
-            acts = [e for e in evs if e.get("phase") != "end" and e.get("kind") not in ("wait-model", "start", "done", "access")]
+            acts = [e for e in evs if e.get("phase") != "end" and e.get("kind") not in ("wait-model", "start", "done", "access", "think")]
             if "gate" in open_kinds:
                 action = "gate"
             elif "ask" in open_kinds:
@@ -622,6 +624,9 @@ def overview():
             else:
                 action = acts[-1].get("icon", acts[-1]["kind"]) if acts else "start"
             trail = [e.get("icon", e["kind"]) for e in acts[-6:]]
+            # what it is thinking now (its latest thinking, else its latest message): the bubble on the map
+            last_thought = next((e for e in reversed(evs) if e.get("kind") in ("think", "say") and e.get("detail")), None)
+            thought = last_thought and {"text": last_thought["detail"][:1200], "ts": last_thought["ts"], "kind": last_thought["kind"]}
             # tasks: which one it is on, and when each was started / crossed off / accepted
             tasks = s.meta.get("tasks") or []
             times = [{} for _ in tasks]
@@ -677,7 +682,8 @@ def overview():
                     "identity": s.meta.get("identity", ""), "tasks": tasks, "task_times": times, "current_task": current,
                     "task_changes": changes,
                     "claims": s.meta.get("claims", []), "talks": talks[-20:], "fileops": fileops[-30:],
-                    "cursor": (cursor or root) if status in ("working", "waiting") else None}
+                    "cursor": (cursor or root) if status in ("working", "waiting") else None,
+                    "thought": thought if status in ("working", "waiting") else None}
             _overview_cache[s.id] = (key, item)
         out.append(item)
     return out

@@ -25,7 +25,7 @@ import threading
 import time
 
 TOOL_KINDS = ("explore", "write", "run", "rebuild", "download", "test", "review", "commit", "delegate")
-KINDS = TOOL_KINDS + ("start", "say", "plan", "wait-model", "ask", "gate", "error", "loop", "done", "access", "claim", "compact", "tasks")
+KINDS = TOOL_KINDS + ("start", "say", "think", "plan", "wait-model", "ask", "gate", "error", "loop", "done", "access", "claim", "compact", "tasks")
 
 
 def state_dir():

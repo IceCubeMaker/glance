@@ -19,6 +19,7 @@ const ICONS = {
   "error": '<path d="M12 3.5l9.5 17h-19z"/><path d="M12 10v5M12 17.8v.1"/>',
   "loop": '<path d="M17 2.5l3 3-3 3M4 11.5v-2a4 4 0 0 1 4-4h12M7 21.5l-3-3 3-3M20 12.5v2a4 4 0 0 1-4 4H4"/>',
   "say": '<path d="M4 5h16v11H9.5L5 20v-4H4z"/>',
+  "think": '<path d="M7 15a4 4 0 0 1-.5-8 5 5 0 0 1 9.5-1.5A4 4 0 0 1 18 13.5 3.5 3.5 0 0 1 15 15z"/><circle cx="7" cy="19" r="1.5"/><circle cx="4" cy="21.5" r=".8"/>',
   "done": '<circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.8 2.8L16.3 9"/>',
   "start": '<path d="M7 4.5l12.5 7.5L7 19.5z"/>',
   "wait-host": '<rect x="4" y="3" width="16" height="7" rx="1.5"/><rect x="4" y="14" width="16" height="7" rx="1.5"/><path d="M8 6.5h.01M8 17.5h.01"/>',
