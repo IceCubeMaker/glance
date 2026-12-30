@@ -237,6 +237,7 @@ function createMap(canvas, hooks) {
   // treemap (all boxes have the same shape, so a 4x bigger file is a box twice as wide and twice as high).
   function layoutChildren(n) {
     const [x, y, w, h] = n.rect, head = headOf(w, h);
+    for (const c of n.children || []) if (!(c.weight > 0)) c.rect = null;   // no space on disk: no box
     const list = (n.children || []).filter(c => c.weight > 0);
     if (!list.length) { n.flow = null; return; }
     const layers = refLayers(n);
@@ -253,8 +254,10 @@ function createMap(canvas, hooks) {
         let row = null;
         for (const c of grp) {
           const cw2 = 1.6 * s * size(c), chh = s * size(c);
-          const rg = coded ? 0.45 * s : 0.35 * Math.max(chh, row ? row.h : 0);
-          if (!row || row.w + rg + cw2 > bw - 0.9 * s) { row = {items: [], w: -rg, h: 0, rg, coded}; rows.push(row); }
+          if (!row || row.w + row.rg + cw2 > bw - 0.9 * s) {   // a new row; its gaps follow its first (biggest) box
+            const rg = coded ? 0.45 * s : 0.35 * chh;
+            row = {items: [], w: -rg, h: 0, rg, coded}; rows.push(row);
+          }
           row.items.push([c, cw2, chh]); row.w += row.rg + cw2; row.h = Math.max(row.h, chh);
         }
       });
