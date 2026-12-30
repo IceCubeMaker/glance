@@ -532,7 +532,7 @@ _overview_cache = {}
 
 
 def _abs(target, root):
-    if not target or any(c.isspace() for c in target) or "://" in target:
+    if not target or not isinstance(target, str) or any(c.isspace() for c in target) or "://" in target:
         return None
     p = target if target.startswith("/") else os.path.join(root or "/", target)
     return os.path.normpath(p)

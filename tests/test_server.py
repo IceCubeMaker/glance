@@ -241,6 +241,22 @@ class Server(unittest.TestCase):
         finally:
             agent.runners.pop(s.id, None)
 
+    def test_overview_survives_a_non_text_target(self):
+        """A weak model once passed the schema itself ({"type": "string"}) as a path: the overview went 500 and the
+        whole page stayed empty. Targets are stored as text, also when an old log has them otherwise."""
+        s = self.session()
+        s.emit("explore", "start", id="x1", target={"type": "string"})
+        s.emit("explore", "end", id="x1", exit=1)
+        self.assertIsInstance(s.events[-2]["target"], str)
+        with open(s.dir / "events.jsonl", "a") as f:   # as written by an older glance
+            f.write(json.dumps({"seq": len(s.events) + 1, "ts": 1.0, "session": s.id, "agent": "main", "kind": "explore",
+                                "phase": "start", "id": "x2", "icon": "explore", "target": {"type": "string"}}) + "\n")
+        self.events._sessions.clear()
+        st, body = self.req("GET", "/api/overview")
+        self.assertEqual(st, 200, body[:200])
+        self.assertIn(s.id, [x["id"] for x in json.loads(body)])
+        self.assertTrue(all(isinstance(e.get("target", ""), str) for e in self.events.get(s.id).events))
+
     def test_sizes_match_du(self):
         """Tiles are sized by disk usage; a folder's measured total equals du's."""
         import subprocess, time as _t

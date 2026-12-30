@@ -51,7 +51,7 @@ class Session:
             for line in epath.read_text().splitlines():
                 if line.strip():
                     try:
-                        self.events.append(json.loads(line))
+                        self.events.append(_clean(json.loads(line)))
                     except ValueError:
                         pass
 
@@ -76,6 +76,7 @@ class Session:
                 ev["phase"] = phase
             ev.update({k: v for k, v in fields.items() if v is not None})
             ev.setdefault("icon", kind)
+            _clean(ev)
             with open(self.dir / "events.jsonl", "a") as f:
                 f.write(json.dumps(ev) + "\n")
             self.events.append(ev)
@@ -105,6 +106,15 @@ def create(meta, sid=None):
         s = Session(sid, meta)
         _sessions[sid] = s
         return s
+
+
+def _clean(ev):
+    """A target is always text: a weak model can pass anything as a tool argument (seen: the schema itself,
+    {"type": "string"}, as a path), and every view reads targets as strings."""
+    t = ev.get("target")
+    if t is not None and not isinstance(t, str):
+        ev["target"] = json.dumps(t)
+    return ev
 
 
 def get(sid):
