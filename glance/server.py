@@ -434,6 +434,12 @@ class Handler(BaseHTTPRequestHandler):
                                                       body.get("no_questions")))
             except ValueError as e:
                 return self.send(409, {"error": str(e)})
+        if path == "/api/schedules":
+            from glance import agent
+            try:
+                return self.send(200, {"schedules": agent.set_schedules(body.get("session"), body.get("schedules"))})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
         if path == "/api/review":
             from glance import agent
             try:
@@ -557,7 +563,7 @@ def overview():
         if s is None:
             continue
         key = (s.id, len(s.events), json.dumps(s.meta.get("grants")), json.dumps(s.meta.get("claims")), s.meta.get("title"), s.id in agent.runners,
-               bool(s.meta.get("no_questions")),
+               bool(s.meta.get("no_questions")), json.dumps(s.meta.get("schedules")),
                int(time.time() / 2) if s.events and s.events[-1].get("kind") != "done" else 0)
         cached = _overview_cache.get(s.id)
         if cached and cached[0] == key:
@@ -662,6 +668,7 @@ def overview():
                     "status": status, "touched": touched[-400:], "action": action, "trail": trail,
                     "identity": s.meta.get("identity", ""), "tasks": tasks, "task_times": times, "current_task": current,
                     "task_changes": changes, "no_questions": bool(s.meta.get("no_questions")),
+                    "schedules": s.meta.get("schedules") or [],
                     "needs": [] if s.meta.get("closed") else needs,
                     "claims": s.meta.get("claims", []), "talks": talks[-20:],
                     "cursor": (cursor or root) if status in ("working", "waiting") else None}
@@ -713,7 +720,9 @@ def main():
     srv.daemon_threads = True
     print("glance on http://%s:%d/" % (a.bind, a.port), flush=True)
     if not a.replay:
+        from glance import schedule
         agent.resume_all()
+        schedule.run_forever()
     srv.serve_forever()
 
 

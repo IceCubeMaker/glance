@@ -10,7 +10,7 @@ import pathlib
 import threading
 import time
 
-from glance import events, providers, rounds, server, tools
+from glance import events, providers, rounds, schedule, server, tools
 
 SYSTEM = """You are a coding agent.
 The user decides which files and folders you may use and can change that at any time. Each message tells you
@@ -651,6 +651,30 @@ def set_brief(sid, identity=None, tasks=None, title=None, no_questions=None):
         raise ValueError("no_questions must be true or false")
     r.set_brief(identity, tasks, title, no_questions)
     return {"identity": r.session.meta.get("identity", ""), "tasks": r.session.meta.get("tasks", []), "title": r.session.meta.get("title")}
+
+
+def set_schedules(sid, items):
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("this agent was deleted")
+    with r.lock:
+        r.session.meta["schedules"] = schedule.clean(items, r.session.meta.get("schedules") or [])
+        r.session.save_meta()
+    return r.session.meta["schedules"]
+
+
+def run_schedule(sid, sch):
+    """Start a scheduled run: its task is open again and the agent gets to work. False while it is busy."""
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("its provider is unknown")
+    if r.busy:
+        return False
+    tasks = [t for t in r.session.meta.get("tasks") or [] if t.get("schedule") != sch["id"]]
+    r.session.meta["tasks"] = tasks + [{"text": sch["text"], "state": "todo", "schedule": sch["id"]}]
+    r.brief_version += 1
+    r._tasks_changed("schedule")
+    return r.begin("[glance] Scheduled run, %s. Task %d:\n%s" % (time.strftime("%Y-%m-%d %H:%M"), len(tasks) + 1, sch["text"])) is True
 
 
 def review(sid, number, accept, feedback=""):
