@@ -102,4 +102,9 @@ six times. The live test prints INFO instead of checking subtasks when the model
     size) and `python3 tests/shot.py URL OUT.png 1600x1000 /home/alice` (zoomed in), then look at both: no name drawn over
     another, every area and open folder named, no specks. A plain `chromium --screenshot` fires before folders load.
 
+15. Phone installability (390x844 mobile, starts no agent): `python3 tests/e2e_install.py http://127.0.0.1:PORT OUT` —
+    checks `Page.getAppManifest` parses with no errors, `Page.getInstallabilityErrors` is empty (INFO if the browser
+    lacks that command), theme-color equals the theme's bg, and no page errors. `test_web_app_manifest` in
+    tests/test_server.py checks the manifest's content type and that every icon has its declared pixel size.
+
 Stop the test server by the pid listening on its port (`ss -ltnpH 'sport = :47791'`), not by matching its command line.

@@ -28,6 +28,12 @@ proxy you trust in front (e.g. `tailscale serve --bg --https=8443 http://127.0.0
 and name it in `GLANCE_HOSTS` (e.g. `GLANCE_HOSTS=myserver.tail1234.ts.net:8443`), since requests naming any other
 host are refused (DNS rebinding). Whoever reaches the page controls the agents: never expose it to the internet.
 
+### On your phone
+
+Installability needs https (e.g. `tailscale serve --bg --https=8443 http://127.0.0.1:47740`) and `GLANCE_HOSTS` set to
+that hostname, as above. Open the page in the phone's browser, then browser menu → Install app / Add to Home screen:
+glance gets its own icon and opens in its own window without the address bar. The status bar follows the theme colour.
+
 ## Running
 
     python3 -m glance.server                                   # http://127.0.0.1:47740/  -> New

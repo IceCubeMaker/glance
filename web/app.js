@@ -715,6 +715,9 @@ function render() {
 
 function applyTheme(c) {
   for (const [k, v] of Object.entries(c || {})) document.documentElement.style.setProperty("--" + k, "#" + v);
+  const bg = (c && c.bg) || "1a110f";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", "#" + bg);
 }
 
 function legend() {

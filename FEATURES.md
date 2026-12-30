@@ -35,3 +35,4 @@
 | Select a device/server/repo: kind, online/offline, address and facts; drive → Show its files; repo → Open on GitHub | panel bottom-left of the map |
 | Keys: W A S D move, Q / E zoom (held = smooth), ignored while typing | map |
 | Servers that answer over ssh open like folders: files listed over ssh (never sshfs), secrets protected; panel says which server | map → servers |
+| Installable web app over https: own icon, standalone window without address bar, status bar follows theme colour | browser menu → Install app / Add to Home screen |
