@@ -6,6 +6,7 @@
 | Click a file tile: lines, +/− counts, icons of every action on that file | drawer |
 | Plan subway: done / current (ring) / todo / dropped; subagent branch with its action icons, merges back when it ends | right column |
 | Command tiles: icon per kind (run, rebuild, download, test, commit), hourglass + seconds while running ≥ 3 s, green/red border, test dot grid | row under the map |
+| Reading from the internet (fetch, Claude Code's WebFetch / WebSearch, curl or wget printing a page) shows a globe; downloading to disk (curl -o / -O / >, wget, git clone, package installs) keeps the download arrow | everywhere icons are |
 | Activity strip: one icon per action; green/red dot for result; coloured underline for subagents | bottom |
 | Status icon: thinking dots / hourglass + seconds / raised hand / door / done | top left |
 | Icon legend with hover names | top right |
@@ -17,6 +18,16 @@
 | Colours follow ~/.config/theme/tui.json | everywhere |
 | New session: project folder, provider + model, task; error shown in the dialog | New (top bar) |
 | Agent tasks: full-width box grows as you type, Enter or Add saves (Shift+Enter new line); a half-typed task survives redraws; long tasks wrap | agent panel (right) |
+| A check per task ("+ check…": a command that must pass, e.g. a test): when the agent crosses the task off, glance runs the check (sandboxed, shown as a tile); failing, the task stays open and the agent gets the output; ✓ / ✗ / ○ under the task (after Lauren Tan's pstack: every task starts with a check that can pass or fail) | agent panel (right) |
+| Minimum work time per task ("⏱ min time…", minutes): only time the agent spends on that task counts (shown "⏱ 12 / 30 min"); crossing it off earlier is refused and the agent is told to look for more within the task (edge cases, untested paths, error handling, docs, dead code, performance, a reviewer); if it stops before the time is up it is started again (not after your Stop or a time limit) | agent panel |
+| Checks for every task (per agent: lint, type check, tests; "edit…", one command per line): run with a task's own check when the agent crosses a task off; all must pass; ✓ / ✗ / ○ shown | agent panel |
+| Playbooks (after pstack): taking a task on gives the agent the steps for its kind (bug fix: reproduce with a failing test, root cause, fix, full suite; investigation: hypotheses, prove by runs; refactor: pin behaviour, subtract, small green steps; feature: settle the boundary, subtract, small checked steps, test, reviewer) to put in its plan | agents |
+| Attack the Premise: the second time the same check or the same tests fail, the agent is told to stop fixing and test the assumption its fixes share | agents |
+| Redo with proof: sending a task back can carry the check that proves the fix; it becomes the task's check | agent panel → Redo… |
+| A harness lint: writing a comment that explains a workaround away ("workaround", "hack", "for now", "temporary", "not sure why" …) is flagged to the agent at once: fix the root cause, drop the comment | agents |
+| Trust record per agent: tasks accepted, sent back, and checks passed / run (after Lauren Tan's revert rate) | agent panel |
+| Steer by principle names: agents know Attack the Premise, Subtract Before You Add, Minimize Reader Load, Outcome-Oriented Execution, Exhaust the Design Space, and to settle the caller's side before crossing a boundary | Redo feedback, messages |
+| Corrections stick: Redo with feedback asks the agent to turn the correction into a failing check first, then fix the cause; reviewers keep only findings they proved by running something; agents are told to subtract before adding, fix root causes, never justify workarounds in comments, and put rules in types/tests/lint rather than prose (from "All Code Is Slop (Except Mine)") | agents' prompts |
 | Work on tasks: saves a task still in the box first, then starts; with no open task it says so; greyed out only while the agent works | agent panel (right) |
 | Work for a set time: pick "for 15 min … 4 hours" next to Work on tasks; the agent is told its deadline and is stopped when it is up ("time is up", not an error; its unfinished tasks stay open); while it runs: "stops at 14:30 · 12 min left" with +15 min and no limit | agent panel (right) |
 | Continue a finished turn with another message | box in the top bar (when idle) |

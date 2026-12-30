@@ -371,7 +371,7 @@ def t_write(ctx, a):
         diff, adds, dels = _diff(old, content, ctx.rel(p))
         return ("created" if new else "wrote") + " %s (%d lines)" % (ctx.rel(p), content.count("\n") + 1), False, \
             {"adds": adds, "dels": dels, "new": new, "lines": content.count("\n") + 1, "diff": diff, "path": str(p)}
-    return _paired(ctx, "write", a, go)
+    return _slop_checked(_paired(ctx, "write", a, go), a.get("content"))
 
 
 def t_edit(ctx, a):
@@ -395,7 +395,24 @@ def t_edit(ctx, a):
         diff, adds, dels = _diff(text, result, ctx.rel(p))
         return "edited %s (%d replacement%s)" % (ctx.rel(p), n if a.get("replace_all") else 1, "s" if n > 1 and a.get("replace_all") else ""), \
             False, {"adds": adds, "dels": dels, "lines": result.count("\n") + 1, "diff": diff, "path": str(p)}
-    return _paired(ctx, "edit", a, go)
+    return _slop_checked(_paired(ctx, "edit", a, go), a.get("new"))
+
+
+# comments that explain a workaround away: the next agent copies the workaround (Lauren Tan's team bans them by lint).
+# The agent is told at once, in the result of the write that added one.
+SLOP_COMMENT = re.compile(r"(#|//|--|/\*|\*|<!--)\s*.*\b(workaround|work around|hack|hacky|for now|temporar(y|ily)|quick fix|"
+                          r"band-?aid|kludge|to be safe|just in case|not sure why|somehow)\b", re.I)
+
+
+def _slop_checked(result, text):
+    out, err = result
+    if err or not isinstance(text, str):
+        return result
+    found = [ln.strip() for ln in text.splitlines() if SLOP_COMMENT.search(ln)][:3]
+    if found:
+        out += ("\n[glance] This adds a comment that explains a workaround away (%s). Fix the root cause instead and "
+                "drop the comment; the next agent would copy the workaround." % " | ".join(clip(f, 120) for f in found))
+    return out, err
 
 
 # ---------- commands ----------
@@ -1020,6 +1037,12 @@ def t_bash(ctx, a):
     kind = classify_tool("bash", a)[0]
     if err and kind == "test":
         ctx.emit("error", detail="tests failed: " + cmd[:80])
+    if kind == "test":   # the same tests failing again after a fix: attack the premise, not a third fix
+        fails = ctx.session.__dict__.setdefault("test_fails", {})
+        fails[cmd] = fails.get(cmd, 0) + 1 if err else 0
+        if fails[cmd] >= 2:
+            text += ("\n[glance] Attack the Premise: these tests failed %d times in a row. Before another fix, write down "
+                     "the assumption your fixes share and test it." % fails[cmd])
     return text, err
 
 
@@ -1138,7 +1161,41 @@ def t_tasks(ctx, a):
         raise ToolError("number must be the task's number")
     if a.get("state") not in ("todo", "doing", "done"):
         raise ToolError("state must be todo, doing or done")
+    tasks = ctx.session.meta.get("tasks") or []
+    task = tasks[number - 1] if 1 <= number <= len(tasks) else {}
+    if a["state"] == "done" and task.get("min_minutes") and (task.get("worked") or 0) < task["min_minutes"] * 60:
+        # the user wants this task worked on for a while: "finished" early means there is more to find
+        left = max(1, round(task["min_minutes"] - (task.get("worked") or 0) / 60))
+        return ("Task %d cannot be done yet: the user wants it worked on for %d minutes (%d min so far, about %d left). "
+                "Keep working on it. Look for more to do within this task: edge cases, tests for untested paths, error "
+                "handling and messages, docs, removing dead code, simplifying, performance, and a reviewer subagent "
+                "trying to break it." % (number, task["min_minutes"], int((task.get("worked") or 0) / 60), left)), True
+    if a["state"] == "done" and task:
+        # the checks decide, not the agent's word: the task's own, then the ones for every task of this agent (lint,
+        # types, tests); each runs like any command (sandboxed, shown on the map)
+        results = ctx.session.meta.setdefault("gate_results", {})
+        for kind, cmd in ([("its check", task["check"])] if task.get("check") else []) + \
+                [("the check for every task", g) for g in ctx.session.meta.get("gates") or []]:
+            out, failed = t_bash(ctx, {"command": cmd, "timeout": 600})
+            if kind == "its check":
+                task["checked"] = {"ok": not failed, "ts": time.time(), "check": cmd}
+            else:
+                results[cmd] = {"ok": not failed, "ts": time.time()}
+            if failed:
+                task["check_fails"] = task.get("check_fails", 0) + 1
+                ctx.session.save_meta()
+                premise = ("\n[glance] Attack the Premise: this is the %s time a fix failed this check. Stop fixing: write "
+                           "down the assumption your fixes share and test it first." % _nth(task["check_fails"])) \
+                    if task["check_fails"] >= 2 else ""
+                return ("Task %d is not done: %s failed.\n$ %s\n%s\nFix the cause (not the check) and mark it done again.%s"
+                        % (number, kind, cmd, clip(out, 4000), premise)), True
+        task.pop("check_fails", None)
+        ctx.session.save_meta()
     return ctx.brief.set_task(number, a["state"]), False
+
+
+def _nth(n):
+    return {2: "second", 3: "third"}.get(n, "%dth" % n)
 
 
 def t_give_task(ctx, a):

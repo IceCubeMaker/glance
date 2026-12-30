@@ -210,6 +210,23 @@ def file_ops(cmd):
     return out
 
 
+def reads_web(cmd):
+    """A download command that only reads (prints a page: curl without -o/-O, wget -O -), nothing saved to disk."""
+    if ">" in cmd:
+        return False
+    segs = [s for s in segments(cmd) if re.match(r"^(curl|wget)(\s|$)", s)]
+    if not segs:
+        return False
+    for s in segs:
+        w = s.split()
+        if w[0] == "curl" and any(a in ("-o", "-O", "--output", "--remote-name", "--remote-name-all", "-J") or
+                                  re.match(r"^-[a-zA-Z]*[oO]", a) or a.startswith("--output=") for a in w[1:]):
+            return False
+        if w[0] == "wget" and not re.search(r"(^|\s)(-O\s*-|-qO-|-qO\s+-|--output-document=-)(\s|$)", s):
+            return False
+    return True
+
+
 def file_icon(cmd):
     """The icon for a command that only moves, copies or creates files ("move" / "write-new"), else None."""
     segs = segments(cmd)
@@ -270,9 +287,10 @@ def classify_tool(name, args=None, exists=None):
     if name == "bash":
         cmd = args.get("command", "")
         kind = classify_command(cmd)
-        return kind, (file_icon(cmd) if kind == "run" else None) or kind, cmd
-    if name == "fetch":
-        return "download", "download", args.get("url")
+        icon = file_icon(cmd) if kind == "run" else "web" if kind == "download" and reads_web(cmd) else None
+        return kind, icon or kind, cmd
+    if name == "fetch":   # reading a page (a globe), not downloading to disk (the arrow)
+        return "download", "web", args.get("url")
     if name == "plan":
         return "plan", "plan", None
     if name == "ask_user":

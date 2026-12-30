@@ -67,7 +67,7 @@ class RoundsTest(unittest.TestCase):
         self.model = Model(replies)
         s = self.agent.start(None, "p", None, None, "tester")
         self.agent.set_grants(s.id, [{"path": str(self.root), "mode": "rw"}])
-        self.agent.set_brief(s.id, tasks=[{"text": t} for t in tasks], no_questions=alone)
+        self.agent.set_brief(s.id, tasks=[t if isinstance(t, dict) else {"text": t} for t in tasks], no_questions=alone)
         r = self.agent.runners[s.id]
         self.assertTrue(r.say(prompt))
         return s, r
@@ -313,6 +313,74 @@ class RoundsTest(unittest.TestCase):
         self.finish(s)
         self.assertFalse(any(e["kind"] == "gate" for e in s.events))
         self.assertIn("already have this access", self.model.seen[2][0])
+
+    # ---------- a task's check decides when it is done ----------
+    def test_a_task_with_a_check_is_done_only_when_it_passes(self):
+        s, r = self.start([DONE[1](), call("write", path="done.txt", content="ok"), DONE[1](), Reply("done")],
+                          [{"text": "make done.txt", "check": "test -f done.txt"}])
+        end = self.finish(s)
+        self.assertEqual(end["exit"], 0)
+        self.assertIn("Task 1 is not done: its check failed", self.model.seen[1][0])   # the first try, before the file
+        self.assertEqual(s.meta["tasks"][0]["state"], "review")
+        self.assertEqual((s.meta["tasks"][0]["checked"]["ok"], s.meta["tasks"][0]["checked"]["check"]), (True, "test -f done.txt"))
+        self.assertTrue(any(e.get("target") == "test -f done.txt" for e in s.events if e.get("phase") == "start"))   # shown as a command
+
+    def test_checks_for_every_task_and_attack_the_premise(self):
+        gate = lambda m: (self.agent.set_gates(next(iter(self.agent.runners)), ["test -f ok.txt", " "]), DONE[1]())[1]
+        s, r = self.start([gate, DONE[1](), call("write", path="ok.txt", content="x"), DONE[1](), Reply("done")], ["one"])
+        end = self.finish(s)
+        self.assertEqual(end["exit"], 0)
+        self.assertEqual(s.meta["gates"], ["test -f ok.txt"])   # (the empty line was dropped)
+        self.assertIn("the check for every task failed", self.model.seen[1][0])
+        self.assertNotIn("Attack the Premise", self.model.seen[1][0])
+        self.assertIn("Attack the Premise", self.model.seen[2][0])   # the second failure of the same check
+        self.assertTrue(s.meta["gate_results"]["test -f ok.txt"]["ok"])
+        self.assertNotIn("check_fails", s.meta["tasks"][0])
+
+    def test_a_redo_can_bring_the_check_that_proves_it(self):
+        s, r = self.start([DONE[1](), Reply("done")], ["one"])
+        self.finish(s)
+        self.model.replies = [call("write", path="fixed.txt", content="x"), DONE[1](), Reply("fixed")]
+        self.agent.review(s.id, 1, False, "it is not fixed", check="test -f fixed.txt")
+        end = self.finish(s, 2)
+        self.assertEqual(end["exit"], 0)
+        self.assertEqual(s.meta["tasks"][0]["check"], "test -f fixed.txt")
+        self.assertIn("The user's check for it", self.model.seen[-3][0])
+        self.assertTrue(s.meta["tasks"][0]["checked"]["ok"])
+
+    def test_a_task_with_a_minimum_work_time(self):
+        """Crossing it off early is refused (with what else to look for); stopping early starts it again."""
+        slow = lambda m: (time.sleep(0.15), call("write", path="more.txt", content="x"))[1]
+        s, r = self.start([DONE[1]()] + [slow] * 4 + [Reply("I think I am finished")] + [slow] * 30,
+                          [{"text": "polish it", "min_minutes": 1}])
+        self.agent.watch_deadlines()
+        self.until(lambda: any("cannot be done yet" in m[0] for m in self.model.seen), "the refusal")
+        refusal = next(m[0] for m in self.model.seen if "cannot be done yet" in m[0])
+        self.assertIn("Look for more to do within this task", refusal)
+        self.until(lambda: s.meta["tasks"][0].get("worked", 0) > 0.3, "work time counted")
+        # its message ended the turn early: it is sent on (rounds) or started again (watcher), never left idle
+        self.until(lambda: any(e["kind"] == "continue" for e in s.events), "sent on")
+        self.assertIn(s.meta["tasks"][0]["state"], ("todo", "doing"))   # not crossed off
+        r.stop()
+        self.finish(s)
+
+    def test_taking_a_task_gives_its_playbook(self):
+        self.assertEqual(self.agent.playbook("Fix the crash when saving")[0], "bug fix")
+        self.assertEqual(self.agent.playbook("Find out why the build is slow")[0], "investigation")
+        self.assertEqual(self.agent.playbook("Refactor the parser")[0], "refactor")
+        self.assertEqual(self.agent.playbook("Add a dark mode")[0], "feature")
+        s, r = self.start([call("tasks", number=1, state="doing"), DONE[1](), Reply("done")], ["Fix the login bug"])
+        self.finish(s)
+        self.assertIn("Playbook (bug fix)", self.model.seen[1][0])
+        self.assertIn("Reproduce it", self.model.seen[1][0])
+
+    def test_a_redo_asks_to_turn_the_correction_into_a_check(self):
+        s, r = self.start([DONE[1](), Reply("done")], ["one"])
+        self.finish(s)
+        self.model.replies = [DONE[1](), Reply("fixed")]
+        self.agent.review(s.id, 1, False, "the login breaks on empty passwords")
+        self.finish(s, 2)
+        self.assertIn("turn it into a check that fails now", self.model.seen[-2][0])
 
     # ---------- agents giving each other tasks ----------
     def test_an_agent_gives_another_a_task_only_when_allowed(self):

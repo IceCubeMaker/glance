@@ -4,6 +4,7 @@ const ICONS = {
   "write": '<path d="M4 20l1-4.5L16 4.5l3.5 3.5L8.5 19z"/><path d="M14 7l3 3"/>',
   "write-new": '<path d="M13 3H6v18h7"/><path d="M13 3l5 5v4"/><path d="M18 15v6M15 18h6"/>',
   "move": '<path d="M9 3H4.5v9H9"/><path d="M9 3l2.5 2.5V7"/><path d="M13 12h7.5M17.5 9l3 3-3 3"/><path d="M14 21h5.5v-5"/>',
+  "web": '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 2.6 4 5.6 4 9s-1.2 6.4-4 9M12 3c-2.8 2.6-4 5.6-4 9s1.2 6.4 4 9"/>',
   "run": '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15H17"/>',
   "rebuild": '<path d="M20 12a8 8 0 0 1-14 5.3M4 12a8 8 0 0 1 14-5.3"/><path d="M18 2.5v4.2h-4.2M6 21.5v-4.2h4.2"/><circle cx="12" cy="12" r="2.5"/>',
   "download": '<path d="M12 3v11.5M7.5 10l4.5 4.5 4.5-4.5M4 16.5V20h16v-3.5"/>',

@@ -45,6 +45,13 @@ class Tools(unittest.TestCase):
         self.assertTrue(err)
         self.assertIn("asked before make", text)
 
+    def test_comments_that_explain_a_workaround_away_are_flagged(self):
+        text, err = tools.run(self.ctx, "write", {"path": "a.py", "content": "x = 1\n# workaround for now, not sure why\ny = 2\n"})
+        self.assertFalse(err)
+        self.assertIn("explains a workaround away", text)
+        text, err = tools.run(self.ctx, "write", {"path": "b.py", "content": "# Parse the header first.\ntemporary_total = 3\n"})
+        self.assertNotIn("workaround", text)
+
     def test_repo_grants(self):
         """A repo the user gave the agent: pushing to it (where it really goes) needs no approval; anything else does."""
         import subprocess

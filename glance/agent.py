@@ -23,7 +23,19 @@ show as diffs, commands and tests become tiles). So act through tools and keep m
 How to work:
 - Start by calling `plan` with your steps; call it again whenever a step starts, finishes or is dropped.
 - Explore with read/glob/grep before changing code. Change files with write (new files) or edit (existing ones).
-- Prove changes work: run the tests or the program with bash.
+- Every task needs a check that can pass or fail (a test, a command, a lint rule). If a task has none, write one first.
+  A bug: reproduce it with a failing test, then fix it until the test passes.
+- Prove changes work: run the tests or the program with bash. A task with a check is only done when it passes
+  (glance runs it when you mark the task done).
+- Subtract before you add: remove dead or duplicated code first, then build on the simpler base. Fix root causes;
+  never write comments that explain away a workaround (the next agent copies the workaround).
+- Put a rule where it is enforced (a type, a test, a lint rule, an API that cannot be misused), not in a prose note.
+- Before code that crosses a function or module boundary, settle the caller's side first: how it is called, the
+  types, where it lives.
+- Principles (the user may steer you by these names): Attack the Premise (two fixes that share an assumption failed
+  the same check: test the assumption, not a third fix); Subtract Before You Add; Minimize Reader Load (fewer layers,
+  no one-caller wrappers, less hidden state); Outcome-Oriented Execution (go straight to the target design, no
+  compatibility leftovers); Exhaust the Design Space (compare 2-3 real options before a big choice).
 - Use spawn_subagent with role "review" for a fresh check of non-trivial work.
 - Commands that cannot be undone (recursive deletes, git push, sending messages, power off) need the user's
   approval; if denied, don't work around it.
@@ -38,12 +50,51 @@ How to work:
 SUB_SYSTEM = SYSTEM + """
 You are a subagent. Do only this task, then reply with a short report.{review}"""
 REVIEW = """
-You are reviewing finished work: do not change files. Check it by reading and running things, and start your
-report with PASS or FAIL followed by the evidence."""
+You are reviewing finished work: do not change files. Try to break it: run it, feed it edge cases, run the tests.
+Report only findings you proved by running something (the command and what it printed); drop suspicions you could
+not show. Start your report with PASS or FAIL followed by that evidence."""
 
 MAX_STEPS = {"main": 80, "sub": 40}   # per round
 NEEDS_USER = ("ask_user", "request_access", "wait_for_user")   # not offered to an agent that works alone
 MAIN_ONLY = ("spawn_subagent", "tasks", "give_task") + NEEDS_USER
+
+
+# playbooks (after pstack's): the steps a kind of task goes through, given to the agent when it takes the task on
+PLAYBOOKS = {
+    "bug fix": ["Reproduce it: a failing test or command that shows the bug", "Find the root cause, not the symptom",
+                "Fix it until the failing test passes", "Run the whole test suite", "Mark the task done (its checks run)"],
+    "investigation": ["Write down 2-3 hypotheses", "Test each with a command; keep only what a run proves",
+                      "Answer with the evidence (commands and what they printed)"],
+    "refactor": ["Pin today's behaviour with tests", "Subtract: remove dead code first",
+                 "Change in small steps, tests passing after each", "Converge on the target design, no compatibility leftovers"],
+    "feature": ["Settle the boundary: how callers use it, the types, where it lives", "Subtract what is in the way",
+                "Build it in small steps, each checked", "Add a check (a test) that proves it works",
+                "Have a reviewer try to break it", "Mark the task done (its checks run)"],
+}
+
+
+def min_note(t):
+    """A task that must be worked on for a while: how far it is (for the agent's task list)."""
+    if not t.get("min_minutes") or t.get("state") not in ("todo", "doing", "redo"):
+        return ""
+    done = int((t.get("worked") or 0) / 60)
+    return "  -- must be worked on for %d min before it can be done (%d min so far)" % (t["min_minutes"], done)
+
+
+MORE_WORK = ("Look for more to do within this task: edge cases, tests for untested paths, error handling and messages, "
+             "docs, removing dead code, simplifying, performance, and a reviewer subagent trying to break it.")
+
+
+def playbook(text):
+    """(kind, steps) for a task's text."""
+    t = text.lower()
+    if re.search(r"\b(bug|fix|broken|crash|error|fails?|failing|wrong|regression)\b", t):
+        return "bug fix", PLAYBOOKS["bug fix"]
+    if re.search(r"\b(investigat\w*|why|find out|research|look into|figure out|understand)\b", t):
+        return "investigation", PLAYBOOKS["investigation"]
+    if re.search(r"\b(refactor\w*|clean ?up|restructur\w*|simplif\w*|rewrite|migrat\w*)\b", t):
+        return "refactor", PLAYBOOKS["refactor"]
+    return "feature", PLAYBOOKS["feature"]
 
 
 def workdir_of(meta):
@@ -343,12 +394,17 @@ class Runner(rounds.Rounds):
             out += ("\n\n[glance] Your tasks. When you take one on: mark it doing, then call plan with its subtasks and keep "
                     "them updated. Mark it done when it is finished (the user then accepts it or sends it back with feedback):\n"
                     + "\n".join(
-                        "%d. [%s] %s%s%s" % (i + 1, t.get("state", "todo"), t.get("text", ""),
+                        "%d. [%s] %s%s%s%s%s" % (i + 1, t.get("state", "todo"), t.get("text", ""),
+                                             min_note(t),
+                                             ("  -- check (must pass to be done): " + t["check"]) if t.get("check") else "",
                                              ("  -- feedback: " + t["feedback"]) if t.get("state") == "redo" and t.get("feedback") else "",
                                              "".join("\n     - [%s] %s" % (st.get("state"), st.get("text")) for st in t.get("subtasks") or []))
                         for i, t in enumerate(tasks)))
         if self.alone():
             out += "\n\n[glance] " + rounds.ALONE
+        if meta.get("gates"):
+            out += ("\n\n[glance] Checks every task must pass before it counts as done (glance runs them when you mark a "
+                    "task done; run them yourself before): %s" % "; ".join(meta["gates"]))
         if meta.get("repos"):
             say = {"push": "push", "force": "force push", "prs": "pull requests", "issues": "issues"}
             out += ("\n\n[glance] GitHub repos the user gave you (these run without approval, with the user's credentials; "
@@ -373,6 +429,7 @@ class Runner(rounds.Rounds):
             meta["identity"] = str(identity)[:20000]
         if tasks is not None:
             clean = []
+            worked_before = {t.get("text"): t.get("worked") or 0 for t in meta.get("tasks") or []}
             for t in tasks[:200]:
                 if isinstance(t, dict) and str(t.get("text", "")).strip():
                     item = {"text": str(t["text"]).strip()[:2000],
@@ -387,6 +444,16 @@ class Runner(rounds.Rounds):
                         item["trigger"] = t["trigger"][:40]
                     if isinstance(t.get("from"), str):   # given by another agent
                         item["from"] = t["from"][:40]
+                    mins = t.get("min_minutes")
+                    if isinstance(mins, (int, float)) and not isinstance(mins, bool) and 0 < mins <= 24 * 60:   # must be worked on this long
+                        item["min_minutes"] = int(mins)
+                        sent = float(t.get("worked") or 0) if isinstance(t.get("worked"), (int, float)) else 0.0
+                        item["worked"] = max(sent, worked_before.get(item["text"], 0))   # (the page's copy may be older)
+                    if isinstance(t.get("check"), str) and t["check"].strip():   # a command that must pass for it to count as done
+                        item["check"] = t["check"].strip()[:500]
+                        c = t.get("checked")
+                        if isinstance(c, dict) and c.get("check") == item["check"]:   # its last result, while the check is the same
+                            item["checked"] = {"ok": bool(c.get("ok")), "ts": c.get("ts"), "check": item["check"]}
                     clean.append(item)
             meta["tasks"] = clean
         if title is not None and str(title).strip():
@@ -432,7 +499,9 @@ class Runner(rounds.Rounds):
         self.session.save_meta()
         self.session.emit("tasks", data={"identity": self.session.meta.get("identity", ""), "tasks": tasks, "by": "agent"})
         if state == "doing" and not t.get("subtasks"):
-            return "task %d is now doing. Now call plan with this task's subtasks." % number
+            kind, steps = playbook(t.get("text", ""))
+            return ("task %d is now doing. Playbook (%s):\n%s\nCall plan with these as its subtasks (adapt them to the task)."
+                    % (number, kind, "\n".join("%d. %s" % (k + 1, s) for k, s in enumerate(steps))))
         return "task %d is now %s" % (number, "waiting for the user's review" if state == "done" else state)
 
     def attach_plan(self, steps):
@@ -449,8 +518,9 @@ class Runner(rounds.Rounds):
         self.session.emit("tasks", data={"identity": self.session.meta.get("identity", ""), "tasks": tasks, "by": "agent"})
         return " as the subtasks of task %d" % (k + 1)
 
-    def review(self, number, accept, feedback=""):
-        """The user's verdict on a crossed-off task: accepted, or back to the agent with feedback."""
+    def review(self, number, accept, feedback="", check=None):
+        """The user's verdict on a crossed-off task: accepted, or back to the agent with feedback (and, optionally, the
+        check that proves the fix: from then on the task is only done when it passes)."""
         tasks = self.session.meta.get("tasks") or []
         if not 1 <= number <= len(tasks):
             raise ValueError("there is no task %d" % number)
@@ -461,12 +531,19 @@ class Runner(rounds.Rounds):
         else:
             t["state"] = "redo"
             t["feedback"] = (feedback or "").strip()[:2000] or "please redo it"
+            if isinstance(check, str) and check.strip():   # the user's own proof of the fix: it decides from now on
+                t["check"] = check.strip()[:500]
+                t.pop("checked", None)
         self.brief_version += 1
         self.session.save_meta()
         self.session.emit("tasks", data={"identity": self.session.meta.get("identity", ""), "tasks": tasks, "by": "user",
                                          "review": {"number": number, "accepted": bool(accept), "feedback": t.get("feedback")}})
         if not accept and not self.busy:   # send it back to work at once
-            self.say("Redo task %d (%s). Feedback from the user: %s" % (number, t["text"], t["feedback"]))
+            proof = ("\nThe user's check for it (it must pass before the task counts as done): %s" % t["check"]) if t.get("check") else ""
+            self.say("Redo task %d (%s). Feedback from the user: %s%s\n\n[glance] Make this correction stick: first turn it "
+                     "into a check that fails now (a test, a lint rule, a type, an assertion), then fix the cause until it "
+                     "passes, so the same mistake cannot come back. A note in a prompt or a comment is not enough."
+                     % (number, t["text"], t["feedback"], proof))
         return t
 
     def last_say(self):
@@ -732,6 +809,23 @@ def _checked_grants(grants):
     return tools.normalize_grants(clean)
 
 
+def set_gates(sid, gates):
+    """Checks every task of this agent must pass before it counts as done (lint, type check, tests): commands."""
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        raise ValueError("this agent was deleted")
+    if not isinstance(gates, list) or not all(isinstance(g, str) for g in gates):
+        raise ValueError("gates must be a list of commands")
+    clean = [g.strip()[:500] for g in gates if g.strip()][:10]
+    s.meta["gates"] = clean
+    s.meta["gate_results"] = {k: v for k, v in (s.meta.get("gate_results") or {}).items() if k in clean}
+    s.save_meta()
+    r = runners.get(sid)
+    if r is not None:
+        r.brief_version += 1
+    return clean
+
+
 def set_repos(sid, repo, perms):
     """What the agent may do on one GitHub repo (owner/name) without asking: {push, force, prs, issues}; nothing true
     = no access. Applies to its next command."""
@@ -809,12 +903,56 @@ def set_deadline(sid, minutes, add=False):
         return meta.get("deadline")
 
 
+def min_time_task(r):
+    """The open task with a minimum work time that it is on (or will be on next): (number, task), or (None, None)."""
+    tasks = r.session.meta.get("tasks") or []
+    open_ = [(i + 1, t) for i, t in enumerate(tasks) if t.get("state") in ("todo", "doing", "redo")]
+    on = next(((n, t) for n, t in open_ if t.get("state") == "doing"), open_[0] if open_ else (None, None))
+    return on if on[1] is not None and on[1].get("min_minutes") else (None, None)
+
+
+def keep_at_it(r, now, dt):
+    """A task the user wants worked on for a while: count the time the agent works on it, and start the agent again
+    when it stopped before that time is up (not after the user's Stop or a time limit)."""
+    n, t = min_time_task(r)
+    if t is None:
+        return
+    if r.busy:
+        t["worked"] = (t.get("worked") or 0) + dt
+        if now - getattr(r, "worked_saved", 0) > 15:
+            r.worked_saved = now
+            r.session.save_meta()
+    elif not r.stopping and 0 < (t.get("worked") or 0) < t["min_minutes"] * 60:   # (it had started on it: never the first start)
+        if now - getattr(r, "kept_at", 0) < 30:   # (at most every 30 s)
+            return
+        r.kept_at = now
+        left = max(1, round(t["min_minutes"] - (t.get("worked") or 0) / 60))
+        r.session.emit("continue", icon="start", detail="task %d needs about %d more minutes of work: going on" % (n, left))
+        r.begin("[glance] Task %d must be worked on for about %d more minutes before it can be done. %s\n%s"
+                % (n, left, MORE_WORK, r.go_on()))
+
+
+_watching = False
+
+
 def watch_deadlines():
-    """Stop agents whose time is up (checked every second)."""
+    """Stop agents whose time is up, and keep agents at tasks that must be worked on for a while (every second).
+    Started once per process (two watchers would count work time twice)."""
+    global _watching
+    if _watching:
+        return
+    _watching = True
+
     def loop():
+        last = time.time()
         while True:
             now = time.time()
+            dt, last = now - last, now
             for r in list(runners.values()):
+                try:
+                    keep_at_it(r, now, dt)
+                except Exception as e:   # one agent's trouble must not stop the watcher
+                    print("keep_at_it: %s: %s" % (type(e).__name__, e), flush=True)
                 d = r.session.meta.get("deadline")
                 if d and now >= d:
                     with r.lock:
@@ -937,7 +1075,7 @@ def run_trigger(sid, trig, due):
         trig["path"], signal, " (caused by another agent)" if due.get("by") else "", changed, len(tasks) + 1, trig["text"])) is True
 
 
-def review(sid, number, accept, feedback=""):
+def review(sid, number, accept, feedback="", check=None):
     r = runner_for(sid)
     if r is None:
         raise ValueError("this agent was deleted")
@@ -945,7 +1083,7 @@ def review(sid, number, accept, feedback=""):
         number = int(number)
     except (TypeError, ValueError):
         raise ValueError("number must be a task number")
-    return r.review(number, bool(accept), feedback)
+    return r.review(number, bool(accept), feedback, check if isinstance(check, str) else None)
 
 
 def close(sid):

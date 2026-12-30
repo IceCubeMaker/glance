@@ -134,7 +134,15 @@ class ToolKinds(unittest.TestCase):
 
     def test_misc(self):
         self.assertEqual(classify_tool("grep", {"pattern": "foo"})[0], "explore")
-        self.assertEqual(classify_tool("fetch", {"url": "https://x"})[0], "download")
+        self.assertEqual(classify_tool("fetch", {"url": "https://x"})[:2], ("download", "web"))
+
+    def test_reading_the_web_and_downloading_look_different(self):
+        icon = lambda cmd: classify_tool("bash", {"command": cmd})[1]
+        for cmd in ("curl -s https://api.example.org/x", "curl -sL https://x | jq .name", "wget -qO- https://x"):
+            self.assertEqual(icon(cmd), "web", cmd)
+        for cmd in ("curl -sL https://x/a.tgz -o a.tgz", "curl -O https://x/a.tgz", "curl -sLo a.tgz https://x",
+                    "curl https://x > page.html", "wget https://x/a.tgz", "git clone https://github.com/a/b", "pip install requests"):
+            self.assertEqual(icon(cmd), "download", cmd)
         self.assertEqual(classify_tool("bash", {"command": "pytest"})[:2], ("test", "test"))
         self.assertEqual(classify_tool("spawn_subagent", {"role": "review", "task": "t"})[0], "review")
         self.assertEqual(classify_tool("spawn_subagent", {"task": "t"})[0], "delegate")

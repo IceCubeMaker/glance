@@ -7,10 +7,10 @@ const BOOT = window.GLANCE_BOOT || null;
 const UPTO = Q.has("upto") ? +Q.get("upto") : Infinity;
 const COMMAND_KINDS = new Set(["run", "rebuild", "download", "test", "commit"]);
 const AGENT_COLOURS = ["var(--accent)", "var(--teal)", "var(--link)", "var(--info)", "var(--peach)"];
-const LEGEND = ["explore", "write", "write-new", "move", "run", "rebuild", "download", "test", "review", "plan", "delegate",
+const LEGEND = ["explore", "write", "write-new", "move", "run", "rebuild", "download", "web", "test", "review", "plan", "delegate",
   "commit", "say", "wait-model", "wait-command", "wait-user", "gate", "error", "loop", "done"];
 const NAMES = {"explore": "reading / searching", "write": "editing code", "write-new": "creating a file", "move": "moving / copying files", "trigger": "woken by a file change",
-  "run": "running a command", "rebuild": "rebuilding", "download": "downloading", "test": "testing",
+  "run": "running a command", "rebuild": "rebuilding", "download": "downloading (saved to disk)", "web": "reading from the internet", "test": "testing",
   "review": "reviewing", "plan": "planning", "delegate": "delegating to a subagent", "commit": "committing",
   "say": "model message", "wait-model": "waiting for the model", "wait-command": "waiting on a command",
   "wait-user": "waiting for you", "ask": "waiting for you", "gate": "one-way door: needs approval",
@@ -330,6 +330,14 @@ function switchSession(id) {
 // ---------- agent panel: name, identity, tasks (editable any time) ----------
 let brief = {id: null, dirty: false};
 const workFor = new Map();   // agent -> minutes picked next to "Work on tasks" (0 = no time limit)
+// how far its work can be trusted: tasks you accepted / sent back, and how often its checks passed when they ran
+function recordHtml(s) {
+  const r = s.record;
+  if (!r || !(r.accepted || r.sent_back || r.checks_run)) return "";
+  return `<div class="record" title="tasks you accepted and sent back, and how often its checks passed when they ran">
+    <span class="ok">✓ ${r.accepted} accepted</span> · <span class="${r.sent_back ? "bad" : ""}">↺ ${r.sent_back} sent back</span>
+    ${r.checks_run ? ` · checks ${r.checks_passed}/${r.checks_run} passed` : ""}</div>`;
+}
 function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : ""; }
 function autosize(el) {
   if (!el) return;
@@ -346,7 +354,7 @@ function renderAgentPanel(force) {
   const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea");
   if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task,
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task, s.gates, s.gate_results, s.record,
     OV.filter(x => !x.closed && x.id !== s.id).map(x => [x.id, x.title]),
     s.deadline, s.deadline && Math.round((s.deadline - Date.now() / 1000) / 60)]);   // (minutes left: redrawn each minute)
   if (!force && brief.id === s.id && brief.sig === sig) return;
@@ -364,17 +372,28 @@ function renderAgentPanel(force) {
     ${others.length ? `<div class="cantask" title="which agents this one may give tasks to (with its give_task tool)"><span>May give tasks to</span>
       ${others.map(o => `<button class="chip${(s.can_task || []).includes(o.id) ? " on" : ""}" data-to="${esc(o.id)}" style="--c:${colourOf(o)}">${esc(o.title || o.id)}</button>`).join("")}</div>` : ""}
     <label>Identity <textarea class="identity" rows="3" placeholder="who this agent is and what it is for">${esc(s.identity || "")}</textarea></label>
+    ${recordHtml(s)}
     <div class="tasks-hd">Tasks${s.current_task ? ` <small>on #${s.current_task}</small>` : ""}</div>
     <ol class="tasks">${(s.tasks || []).map((t, i) => `<li class="t-${t.state}" data-i="${i}">
       <button class="st" title="${esc(STATE[t.state] || t.state)}">${t.state === "accepted" ? "✓" : t.state === "review" ? "?" : t.state === "doing" ? "▶" : t.state === "redo" ? "↺" : "○"}</button>
       <span class="tx"><textarea rows="1">${esc(t.text)}</textarea><small>${[T[i] && T[i].doing ? "started " + fmtTime(T[i].doing) : "", T[i] && T[i].review ? "crossed off " + fmtTime(T[i].review) : "",
         T[i] && T[i].accepted ? "accepted " + fmtTime(T[i].accepted) : "", t.state === "redo" && t.feedback ? "feedback: " + esc(t.feedback) : "",
         t.from ? "from " + esc((OV.find(x => x.id === t.from) || {}).title || "another agent") : ""].filter(Boolean).join(" · ")}</small>
+      ${t.check ? `<button class="chk${t.checked ? (t.checked.ok ? " ok" : " bad") : ""}" data-check title="must pass before the task counts as done (glance runs it when the agent crosses it off); click to change">
+        ${t.checked ? (t.checked.ok ? "✓" : "✗") : "○"} check <code>${esc(t.check)}</code>${t.checked ? "" : " <small>not run yet</small>"}</button>`
+        : `<button class="chk add" data-check title="a command that must pass before this task counts as done, e.g. a test">+ check…</button>`}
+      ${t.min_minutes ? `<button class="chk${(t.worked || 0) >= t.min_minutes * 60 ? " ok" : ""}" data-min title="the agent must work on it this long before it can be done (it keeps looking for more within the task, and is started again if it stops); click to change">
+        ⏱ ${Math.floor((t.worked || 0) / 60)} / ${t.min_minutes} min</button>`
+        : `<button class="chk add" data-min title="make the agent work on it for at least this long before it can be done">⏱ min time…</button>`}
       ${(t.subtasks || []).length ? `<ul class="subs">${t.subtasks.map(st => `<li class="s-${esc(st.state)}">${st.state === "done" ? "✓" : st.state === "doing" ? "▶" : st.state === "dropped" ? "–" : "○"} ${esc(st.text)}</li>`).join("")}</ul>` : ""}
       ${(s.task_changes || [])[i] && s.task_changes[i].length && ["review", "accepted", "redo", "doing"].includes(t.state) ? `<details class="chg"><summary>${s.task_changes[i].length} file${s.task_changes[i].length > 1 ? "s" : ""} changed</summary>
         <ul>${s.task_changes[i].map((c, j) => `<li><a href="#" data-diff="${j}" title="${esc(c.path)}">${esc(c.path.split("/").pop())}</a>${c.new ? " <em>new</em>" : ""} <span class="add">+${c.adds}</span> <span class="del">−${c.dels}</span> <button class="mini" data-show="${j}" title="show on the map">map</button></li>`).join("")}</ul></details>` : ""}
-      ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input placeholder="what should change?"><button>Send back</button></form>` : ""}</span>
+      ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input class="fbtext" placeholder="what should change?"><input class="fbcheck" placeholder="check that proves it is fixed (optional), e.g. pytest tests/test_login.py"><button>Send back</button></form>` : ""}</span>
       <button class="del" title="remove">✕</button></li>`).join("")}</ol>
+    <div class="gates" title="commands every task must pass before it counts as done: lint, type check, tests (glance runs them when the agent crosses a task off)">
+      <div class="gh2">Checks for every task <button class="mini" data-gates>edit…</button></div>
+      ${(s.gates || []).map(g => { const res = (s.gate_results || {})[g]; return `<div class="chk${res ? (res.ok ? " ok" : " bad") : ""}">${res ? (res.ok ? "✓" : "✗") : "○"} <code>${esc(g)}</code></div>`; }).join("")
+        || `<small>none: add lint, type checks or tests that every task must pass</small>`}</div>
     <form class="add-task"><textarea rows="2" placeholder="New task… (Enter adds, Shift+Enter new line)"></textarea><div class="add-row"><button type="submit">Add</button></div></form>
     ${s.deadline ? `<div class="timeleft">${iconSvg("wait-command", "k-run")} stops at ${fmtTime(s.deadline)} · ${Math.max(0, Math.round((s.deadline - Date.now() / 1000) / 60))} min left
       <button class="mini" data-more>+15 min</button><button class="mini" data-nolimit>no limit</button></div>` : ""}
@@ -389,6 +408,22 @@ function renderAgentPanel(force) {
   if (more) more.onclick = async () => { await post("/api/deadline", {session: s.id, minutes: 15, add: true}); await refreshOverview(); renderAgentPanel(true); };
   if (nolimit) nolimit.onclick = async () => { await post("/api/deadline", {session: s.id, minutes: 0}); await refreshOverview(); renderAgentPanel(true); };
   wireSettings(box, s);
+  box.querySelector("[data-gates]").onclick = () => {   // one command per line
+    const g = box.querySelector(".gates");
+    g.innerHTML = `<div class="gh2">Checks for every task <small>one command per line</small></div>
+      <textarea rows="3" placeholder="e.g.&#10;ruff check .&#10;python3 -m pytest -q">${esc((s.gates || []).join("\n"))}</textarea>
+      <div class="add-row"><button class="mini" data-gsave>Save</button></div>`;
+    const ta = g.querySelector("textarea");
+    ta.focus();
+    g.querySelector("[data-gsave]").onclick = async () => {
+      const r = await post("/api/gates", {session: s.id, gates: ta.value.split("\n")});
+      if (!r.ok) { flash(r.data.error || "could not save the checks"); return; }
+      s.gates = r.data.gates;
+      ta.blur();
+      renderAgentPanel(true);
+      refreshSoon();
+    };
+  };
   const grp = box.querySelector(".group");
   const saveGroup = async () => {
     if (grp.value.trim() === (s.group || "")) return;
@@ -445,6 +480,20 @@ function renderAgentPanel(force) {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save(); }
     };
     li.querySelector(".del").onclick = () => { const ts = tasks(); ts.splice(i, 1); save({tasks: ts}); };
+    li.querySelector("[data-min]").onclick = () => {   // how long the agent must work on it before it can be done
+      const v = prompt("Minutes the agent must work on this task before it can be done (it looks for more to do within it, " +
+        "and is started again if it stops). Empty or 0: no minimum.", (s.tasks[i] || {}).min_minutes || "");
+      if (v === null) return;
+      const m = parseInt(v, 10), ts = tasks();
+      if (m > 0) ts[i].min_minutes = Math.min(m, 1440); else delete ts[i].min_minutes;
+      save({tasks: ts});
+    };
+    li.querySelector("[data-check]").onclick = () => {   // the check that decides when this task is done
+      const v = prompt("A command that must pass before this task counts as done (e.g. pytest tests/test_login.py).\nEmpty: no check.",
+        (s.tasks[i] || {}).check || "");
+      if (v === null) return;
+      const ts = tasks(); ts[i].check = v.trim(); save({tasks: ts});
+    };
     li.querySelector(".st").onclick = () => {   // you can also move a task yourself: to do -> doing -> to do
       const ts = tasks(); ts[i].state = ts[i].state === "todo" ? "doing" : ts[i].state === "accepted" ? "accepted" : "todo"; save({tasks: ts});
     };
@@ -463,7 +512,8 @@ function renderAgentPanel(force) {
     const fb = li.querySelector(".fb");
     if (fb) fb.onsubmit = async e => {
       e.preventDefault();
-      const r = await post("/api/review", {session: s.id, number: i + 1, accept: false, feedback: fb.querySelector("input").value});
+      const r = await post("/api/review", {session: s.id, number: i + 1, accept: false, feedback: fb.querySelector(".fbtext").value,
+        check: fb.querySelector(".fbcheck").value});
       if (!r.ok) flash(r.data.error);
       await refreshOverview(); renderAgentPanel(true);
     };

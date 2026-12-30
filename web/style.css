@@ -52,7 +52,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); f
 
 /* one colour family per action kind */
 .k-explore { color: var(--info); }   .k-write { color: var(--peach); }  .k-run { color: var(--sub); }
-.k-rebuild { color: var(--teal); }   .k-download { color: var(--link); } .k-test { color: var(--ok); }
+.k-rebuild { color: var(--teal); }   .k-download { color: var(--link); } .k-web { color: var(--link); } .k-test { color: var(--ok); }
 .k-review { color: var(--accent); }  .k-plan { color: var(--accent2); } .k-delegate { color: var(--accent2); }
 .k-commit { color: var(--ok); }      .k-say { color: var(--dim); }      .k-start, .k-done { color: var(--fg); }
 .k-wait-model { color: var(--dim); } .k-wait-command { color: var(--sub); }
@@ -260,6 +260,24 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
 #agent-panel .title { font-weight: 600; font-size: 14px; background: transparent; color: var(--fg); border: 1px solid transparent; border-radius: 6px; padding: 4px 6px; }
 #agent-panel .title:hover, #agent-panel .title:focus { border-color: var(--border); }
 #agent-panel label { display: flex; flex-direction: column; gap: 4px; color: var(--dim); font-size: 12px; }
+/* a task's check: the command that must pass (✓ passed, ✗ failed, ○ not run yet) */
+#agent-panel .tasks .chk { display: block; text-align: left; margin-top: 3px; padding: 2px 6px; font-size: 11px; color: var(--sub);
+  background: transparent; border: 1px dashed var(--border); border-radius: 6px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#agent-panel .tasks .chk.add { color: var(--dim); }
+#agent-panel .tasks .chk.ok { border-style: solid; border-color: var(--ok); color: var(--ok); }
+#agent-panel .tasks .chk.bad { border-style: solid; border-color: var(--error); color: var(--error); }
+#agent-panel .tasks .chk code { color: var(--fg); }
+/* checks for every task of the agent, and its trust record */
+#agent-panel .gates { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--dim); }
+#agent-panel .gates .gh2 { display: flex; align-items: center; gap: 6px; color: var(--sub); }
+#agent-panel .gates .chk { padding: 2px 6px; border: 1px dashed var(--border); border-radius: 6px; color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#agent-panel .gates .chk.ok { border-style: solid; border-color: var(--ok); color: var(--ok); }
+#agent-panel .gates .chk.bad { border-style: solid; border-color: var(--error); color: var(--error); }
+#agent-panel .gates code { color: var(--fg); }
+#agent-panel .record { font-size: 12px; color: var(--sub); }
+#agent-panel .record .ok { color: var(--ok); }
+#agent-panel .record .bad { color: var(--error); }
+#agent-panel .fb { display: flex; flex-direction: column; gap: 4px; }
 #agent-panel .grouprow { flex-direction: row; align-items: center; gap: 8px; }
 #agent-panel .grouprow input { flex: 1; min-width: 0; }
 /* which agents this one may give tasks to: a chip per other agent, lit in its colour when allowed */
