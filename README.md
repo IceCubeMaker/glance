@@ -18,7 +18,7 @@ Action kinds/icons come from the rule table in `glance/classify.py`.
 
 With Nix (flakes): `nix run github:IceCubeMaker/glance` (then open http://127.0.0.1:47740/), or add the flake as an
 input and use `inputs.glance.packages.${system}.default`. Without Nix: Python 3.12+ (plus `anthropic` for the
-Anthropic provider), `bubblewrap` and `passt` for the command sandbox, then run the server from this folder.
+Anthropic provider), `bubblewrap`, `socat` (Claude Code's sandbox) and `passt` for the command sandbox, then run the server from this folder.
 
 ## Phone
 
@@ -45,9 +45,24 @@ button; when its turn ends, the box in the top bar sends the next message.
 ## Agent
 
 `glance/agent.py` runs the loop (model -> tools -> model ... until it answers without a tool call; subagents
-for delegated work and reviews). Tools in `glance/tools.py`: read, glob, grep, write, edit, bash, fetch, plan,
-ask_user, spawn_subagent. Writes stay inside the project folder. Commands that cannot be undone (see
-`classify.one_way`) wait for Approve/Deny in the page.
+for delegated work and reviews). Tools in `glance/tools.py`: read, glob, grep, write, edit, bash, fetch, plan, tasks,
+ask_user, request_access, wait_for_user, spawn_subagent. Writes stay inside the granted folders.
+
+**It works until it is finished** (`glance/rounds.py`, both engines). A turn repeats rounds until no task is open (a
+message without a task becomes one). A step limit only ends a round; usage limits are waited out; errors are tried
+again; after a restart of glance the work goes on. Three rounds without progress, or repeated errors: it asks you
+what to do. Stop always stops.
+
+**What it needs from you is queued.** Commands that cannot be undone (see `classify.one_way`), access to more files and
+questions become requests; the agent works on meanwhile and waits only when nothing else is left, then gets your
+answers together. The "Needs you" list shows the requests of all agents. An approval covers one run of exactly that
+command. You choose the access, whatever was asked for. Requests survive a restart of glance.
+
+**Never ask me** (agent panel): it decides itself. Commands that need approval and missing access are refused, never
+approved, and stay visible in its log.
+
+**Schedule** (agent panel, `glance/schedule.py`): every day, on some days, every few hours, or once, in local time. A
+run that comes due while the agent works starts afterwards; one missed while glance was off (up to 24 h) happens once.
 
 **Access.** Each agent has grants `[{path, mode}]`, mode `rw`, `ro` or `none` (cuts a part out of a wider
 grant; the most specific grant wins). They are stored in the session and read again on every tool call. Commands
@@ -94,7 +109,9 @@ Keys, first found wins: `~/.config/glance/keys.json` (`{"openrouter": "sk-...", 
 keep it `chmod 600`), the environment variables below, then opencode's auth.json.
 
 `claude-code` runs your own `claude` CLI headless (your Claude subscription, no API key): every tool call is
-checked against the agent's grants, commands run in Claude Code's sandbox built from them.
+checked against the agent's grants, commands run in Claude Code's sandbox built from them. Without a working sandbox
+(bubblewrap + socat) it refuses to start. A command you approved runs outside the sandbox, once; the model cannot
+choose that itself.
 
 
 

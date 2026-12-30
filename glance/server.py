@@ -562,7 +562,9 @@ def overview():
         s = events.get(meta.get("id"))
         if s is None:
             continue
-        key = (s.id, len(s.events), json.dumps(s.meta.get("grants")), json.dumps(s.meta.get("claims")), s.meta.get("title"), s.id in agent.runners,
+        run = agent.runners.get(s.id)
+        key = (s.id, len(s.events), json.dumps(s.meta.get("grants")), json.dumps(s.meta.get("claims")), s.meta.get("title"),
+               run and (run.busy, run.waiting_user),
                bool(s.meta.get("no_questions")), json.dumps(s.meta.get("schedules")),
                int(time.time() / 2) if s.events and s.events[-1].get("kind") != "done" else 0)
         cached = _overview_cache.get(s.id)

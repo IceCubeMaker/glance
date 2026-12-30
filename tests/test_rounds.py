@@ -139,6 +139,17 @@ class RoundsTest(unittest.TestCase):
             self.assertEqual(self.finish(s)["exit"], 0)
             self.assertEqual(s.open_events(), [])
 
+    def test_the_shown_status_is_right_at_once(self):
+        s, r = self.start([Reply("hm")] * 3, ["one"])
+        self.until(lambda: r.waiting_user, "waiting")
+        r.stop()
+        self.finish(s)
+        self.agent.set_brief(s.id, title="x")
+        self.assertNotEqual(self.server.overview()[0]["status"], "working")
+        self.model.replies = [lambda m: (time.sleep(0.3), Reply("hm"))[1]]
+        r.say("again")
+        self.assertEqual(self.server.overview()[0]["status"], "working")
+
     def test_step_limit_only_ends_the_round(self):
         old = dict(self.agent.MAX_STEPS)
         self.agent.MAX_STEPS["main"] = 2

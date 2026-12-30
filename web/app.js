@@ -14,7 +14,8 @@ const NAMES = {"explore": "reading / searching", "write": "editing code", "write
   "review": "reviewing", "plan": "planning", "delegate": "delegating to a subagent", "commit": "committing",
   "say": "model message", "wait-model": "waiting for the model", "wait-command": "waiting on a command",
   "wait-user": "waiting for you", "ask": "waiting for you", "gate": "one-way door: needs approval",
-  "error": "error", "loop": "going in circles", "done": "done", "start": "session start"};
+  "error": "error", "loop": "going in circles", "done": "done", "start": "session start",
+  "access": "access", "tasks": "tasks changed", "continue": "tasks still open: going on"};
 
 let S;
 let sessionId = null;
@@ -167,6 +168,7 @@ function renderSidebar() {
 async function refreshOverview() {
   try { OV = await (await fetch("/api/overview")).json(); } catch (e) { return; }
   renderSidebar();
+  renderNeeds();
   renderSelPanel();
   renderAgentPanel();
   if (MAP) {
@@ -215,9 +217,9 @@ function renderAgentPanel(force) {
   if (!s || s.closed) { box.hidden = true; return; }
   box.hidden = false;
   const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea");
-  if (!force && brief.id === s.id && (editing || brief.dirty)) return;   // never overwrite what you are typing
+  if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status]);
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules]);
   if (!force && brief.id === s.id && brief.sig === sig) return;
   const openLists = new Set([...box.querySelectorAll("details.chg[open]")].map(d => d.closest("li").dataset.i));
   const oldAdd = box.querySelector(".add-task textarea"), draft = brief.id === s.id && oldAdd ? oldAdd.value : "";
@@ -238,7 +240,8 @@ function renderAgentPanel(force) {
       ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input placeholder="what should change?"><button>Send back</button></form>` : ""}</span>
       <button class="del" title="remove">✕</button></li>`).join("")}</ol>
     <form class="add-task"><textarea rows="2" placeholder="New task… (Enter adds, Shift+Enter new line)"></textarea><div class="add-row"><button type="submit">Add</button></div></form>
-    <div class="btns"><button class="save" hidden>Save</button><button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>`;
+    <div class="btns"><button class="save" hidden>Save</button><button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>${settingsHtml(s)}`;
+  wireSettings(box, s);
   box.querySelectorAll("details.chg").forEach(d => { if (openLists.has(d.closest("li").dataset.i)) d.open = true; });
   const tasks = () => [...box.querySelectorAll(".tasks > li")].map(li => {
     const t = (s.tasks || [])[+li.dataset.i] || {};
@@ -595,8 +598,11 @@ function renderStatus() {
   const t = now();
   let icon = "start", cls = "start", text = "";
   const tools = S.events.filter(e => e.phase === "start" && !e.end && !["gate", "ask", "wait-model", "review", "delegate"].includes(e.kind));
-  if (openOf("gate").length) { icon = "gate"; cls = "gate"; text = "waiting for you"; }
-  else if (openOf("ask").length) { icon = "wait-user"; cls = "wait-user"; text = "waiting for you"; }
+  const s = current(), held = !s || s.status === "waiting";   // with a request open it may still work on something else
+  const paused = openOf("wait-model").find(e => e.data && e.data.until);
+  if (held && openOf("gate").length) { icon = "gate"; cls = "gate"; text = "waiting for you"; }
+  else if (held && openOf("ask").length) { icon = "wait-user"; cls = "wait-user"; text = "waiting for you"; }
+  else if (paused) { icon = "wait-host"; cls = "wait-model"; text = paused.detail; }
   else if (openOf("wait-model").length) { icon = "wait-model"; cls = "wait-model"; }
   else if (tools.length) {
     const e = tools[tools.length - 1], secs = Math.round(t - e.ts);
@@ -622,32 +628,21 @@ function renderAttention() {
   document.body.classList.remove("att-gate", "att-ask", "att-error", "att-loop");
   if (!a) { box.hidden = true; box._key = null; return; }
   document.body.classList.add("att-" + a.kind);
-  const key = a.seq;
+  const asked = a === gate || a === ask, more = asked ? openOf("gate").length + openOf("ask").length - 1 : 0;
+  const key = a.seq + "/" + more;
   box.hidden = false;
   if (box._key === key) return;
   box._key = key;
   box.className = "k-" + kindOf(a);
-  let what = "", btns = "";
-  if (a.kind === "gate") {
-    what = `<b>${esc(a.detail || "one-way door")}</b><code>${esc(a.target)}</code>`;
-    btns = `<button class="yes" data-d="approve">${iconSvg("done")}Approve</button><button class="no" data-d="deny">${iconSvg("error")}Deny</button>`;
-  } else if (a.kind === "ask") {
-    const opts = (a.data && a.data.options) || [];
-    what = `<b>${esc(a.detail)}</b>`;
-    btns = opts.map(o => `<button data-a="${esc(o)}">${esc(o)}</button>`).join("") + `<input placeholder="answer…"><button data-send>send</button>`;
-  } else {
-    what = `<b>${esc(a.detail || NAMES[a.kind])}</b>`;
-    btns = `<button data-show>show</button><button data-dismiss>dismiss</button>`;
-  }
-  box.innerHTML = iconSvg(a.icon) + `<div class="what">${what}</div><div class="btns">${btns}</div>`;
-  box.querySelectorAll("[data-d]").forEach(b => b.onclick = () => answer(a, {decision: b.dataset.d}));
-  box.querySelectorAll("[data-a]").forEach(b => b.onclick = () => answer(a, {answer: b.dataset.a}));
-  const inp = box.querySelector("input");
-  if (inp) {
-    const send = () => inp.value.trim() && answer(a, {answer: inp.value.trim()});
-    box.querySelector("[data-send]").onclick = send;
-    inp.onkeydown = e => e.key === "Enter" && send();
-  }
+  const typed = asked && box._id === a.id && box.querySelector(".btns input");   // only the count changed: keep a half-typed answer
+  const draft = typed ? typed.value : "", focused = typed && document.activeElement === typed;
+  box._id = a.id;
+  const {what, btns} = asked ? requestHtml(a) : {what: `<b>${esc(a.detail || NAMES[a.kind])}</b>`,
+    btns: `<button data-show>show</button><button data-dismiss>dismiss</button>`};
+  box.innerHTML = iconSvg(a.icon) + `<div class="what">${what}${more ? `<span class="why">and ${more} more after this</span>` : ""}</div><div class="btns">${btns}</div>`;
+  if (asked) wireRequest(box, sessionId, a);
+  if (draft) box.querySelector(".btns input").value = draft;
+  if (focused) box.querySelector(".btns input").focus();
   const show = box.querySelector("[data-show]");
   if (show) show.onclick = () => {
     const ref = a.data && a.data.ref && S.byId.get(a.data.ref);
@@ -667,23 +662,6 @@ async function post(path, body, timeout = 60000) {
     return {ok: r.ok, status: r.status, data};
   } catch (e) {
     return {ok: false, status: 0, data: {error: e && e.name === "TimeoutError" ? "glance did not answer, try again" : "no connection to glance, try again"}};
-  }
-}
-
-async function answer(ev, payload) {
-  const box = $("#attention");
-  const ctl = () => Array.from(box.querySelectorAll("button, input"));
-  if (box._key === ev.seq) {
-    ctl().forEach(b => { b.disabled = true; });
-    box.querySelectorAll(".err").forEach(e => e.remove());
-  }
-  const r = await post("/api/answer", Object.assign({session: sessionId, id: ev.id}, payload));
-  if (!r.ok && box._key === ev.seq) {
-    ctl().forEach(b => { b.disabled = false; });
-    const err = document.createElement("p");
-    err.className = "err";
-    err.textContent = r.data.error || "could not send the answer (" + r.status + ")";
-    box.querySelector(".btns").before(err);
   }
 }
 

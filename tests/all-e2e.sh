@@ -18,7 +18,8 @@ echo "== layout"; run python3 tests/e2e_layout.py http://127.0.0.1:47797 /tmp/gl
 echo "== phone permissions"; serve; run python3 tests/e2e_phone_permissions.py http://127.0.0.1:47797 /tmp/glance-all/phone-perm /tmp/glance-all/state
 echo "== delete"; serve; run python3 tests/e2e_delete.py http://127.0.0.1:47797 /tmp/glance-all/delete
 echo "== world"; run python3 tests/e2e_world.py http://127.0.0.1:47797 /tmp/glance-all/world
-echo "== install"; run python3 tests/e2e_install.py http://127.0.0.1:47797 /tmp/glance-all/install
+echo "== needs"; run python3 tests/e2e_needs.py /tmp/glance-all/needs
+echo "== install";run python3 tests/e2e_install.py http://127.0.0.1:47797 /tmp/glance-all/install
 echo "== preview"; serve; run python3 tests/e2e_preview.py http://127.0.0.1:47797 /tmp/glance-all/preview
 echo "== models"; run python3 tests/e2e_models.py http://127.0.0.1:47797 /tmp/glance-all/models
 echo "== tasks"; serve; run python3 tests/e2e_tasks.py http://127.0.0.1:47797 /tmp/glance-all/tasks testbox tb-1

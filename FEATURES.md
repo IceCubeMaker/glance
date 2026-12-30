@@ -20,7 +20,13 @@
 | Work on tasks: saves a task still in the box first, then starts; with no open task it says so; greyed out only while the agent works | agent panel (right) |
 | Continue a finished turn with another message | box in the top bar (when idle) |
 | Stop a running turn (kills a running command) | Stop (top bar, while working) |
-| Approve / Deny one-way-door commands for real (the command waits); failed answers show the reason and can be retried | attention card |
+| Approve / Deny one-way-door commands for real (one run of exactly that command); failed answers show the reason and can be retried | attention card, Needs you |
+| Needs you: requests of all agents in one list, count on ☰ and in the title; answer without switching agent; a half-typed answer stays | agents sidebar (☰ on phones) |
+| An agent asks for access to a file or folder: Read, Read + write or Deny | attention card, Needs you |
+| Agents work until every task is ready for your review; requests are queued and they wait only when nothing else is left | everywhere |
+| Usage limits are waited out ("going on at 14:05"), restarts of glance are survived, being stuck becomes a question | status, attention card |
+| Never ask me: the agent decides itself; what needs approval or more access is refused | agent panel |
+| Schedule: every day, on some days, every few hours, once; on/off, change, remove, next run shown | agent panel |
 | Answer the agent's questions (options or free text) | attention card |
 | Review / worker subagents drawn as a branch with their own icons and cursor | plan column, map |
 | Providers: Claude Code (your Claude subscription, no API key), OpenCode Go, Anthropic, Gemini, OpenRouter free, Dory, Nanbeige, Ollama | New dialog |
