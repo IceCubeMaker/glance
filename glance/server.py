@@ -43,7 +43,7 @@ MAX_FILES = 4000
 # build/cache output that git may not ignore in a fresh repo; it would crowd the map
 JUNK = re.compile(r"(^|/)(__pycache__|node_modules|\.git|\.venv|\.mypy_cache|\.pytest_cache|result)(/|$)|\.(pyc|pyo|o|so)$")
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
-         ".json": "application/json", ".png": "image/png"}
+         ".json": "application/json", ".png": "image/png", ".webmanifest": "application/manifest+json"}
 
 # Requests must name this server as Host (and Origin, when a browser sends one): blocks DNS rebinding,
 # where a web page re-points its own hostname at 127.0.0.1 and drives the agent. GLANCE_HOSTS adds names

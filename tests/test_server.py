@@ -210,6 +210,35 @@ class Server(unittest.TestCase):
         self.assertNotIn("<!--", boot)
         self.assertEqual(json.loads(boot)["events"][-1]["detail"], evil)
 
+    def test_web_app_manifest(self):
+        """GET / links the manifest; it parses and every declared icon matches its real PNG size."""
+        import struct
+        code, page = self.req("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b'<link rel="manifest" href="/web/manifest.webmanifest">', page)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/web/manifest.webmanifest", headers={"X-Glance": "1"})
+        r = c.getresponse()
+        ctype, code, body = r.getheader("Content-Type"), r.status, r.read()
+        c.close()
+        self.assertEqual(code, 200)
+        self.assertEqual(ctype.split(";")[0], "application/manifest+json")
+        m = json.loads(body)
+        self.assertEqual(m["name"], "glance")
+        self.assertEqual(m["short_name"], "glance")
+        self.assertEqual(m["start_url"], "/")
+        self.assertEqual(m["scope"], "/")
+        self.assertEqual(m["display"], "standalone")
+        self.assertEqual(m["background_color"], "#1a110f")
+        self.assertEqual(m["theme_color"], "#1a110f")
+        self.assertTrue(m["icons"])
+        for icon in m["icons"]:
+            code, png = self.req("GET", icon["src"])
+            self.assertEqual(code, 200, icon["src"])
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"), icon["src"])
+            w, h = struct.unpack(">II", png[16:24])
+            self.assertEqual("%dx%d" % (w, h), icon["sizes"], icon["src"])
+
 
 if __name__ == "__main__":
     unittest.main()
