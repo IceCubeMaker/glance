@@ -14,10 +14,11 @@
 <div id="app">
 <aside id="agents">
   <div class="ahd"><b>Agents</b><button id="new" title="start a new agent">+ New</button></div>
+  <section id="needs" hidden><div class="ph"></div><ul></ul></section>
   <ul id="agent-list"></ul>
 </aside>
 <header id="top">
-  <button id="menu" title="agents" aria-label="agents">☰</button>
+  <button id="menu" title="agents" aria-label="agents">☰<span id="menu-badge" hidden></span></button>
   <div id="status" title="what the agent is doing now"></div>
   <div id="who"></div>
   <form id="sayform" hidden><input id="say" placeholder="tell the agent…" autocomplete="off"></form>
@@ -63,6 +64,7 @@
 <script src="/web/model3d.js"></script>
 <script src="/web/preview.js"></script>
 <script src="/web/map.js"></script>
+<script src="/web/needs.js"></script>
 <script src="/web/app.js"></script>
 </body>
 </html>

@@ -25,7 +25,7 @@ class Scripted:
 
     def chat(self, messages, tools):
         self.seen.append((list(messages), [t["name"] for t in tools]))
-        return self.replies.pop(0)
+        return self.replies.pop(0) if self.replies else Reply("nothing left")
 
 
 class AgentLoop(unittest.TestCase):
@@ -34,12 +34,18 @@ class AgentLoop(unittest.TestCase):
         os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
         self.root = pathlib.Path(self.tmp.name, "proj")
         self.root.mkdir()
-        from glance import agent, events
+        from glance import agent, events, rounds
         events._sessions.clear()
         agent.runners.clear()   # agents of earlier tests must not count as "active"
         self.agent, self.events = agent, events
+        self.rounds, self.waits = rounds, (rounds.ANSWER_QUIET, rounds.RETRY_WAITS)
+        rounds.ANSWER_QUIET, rounds.RETRY_WAITS = 0.1, (0.05, 0.05, 0.05)
 
     def tearDown(self):
+        self.rounds.ANSWER_QUIET, self.rounds.RETRY_WAITS = self.waits
+        for r in list(self.agent.runners.values()):
+            r.stop()
+        time.sleep(0.05)
         self.tmp.cleanup()
 
     def run_script(self, replies, answers):
@@ -55,7 +61,7 @@ class AgentLoop(unittest.TestCase):
             seen = set()
             while not done.is_set():
                 for ev in s.open_events():
-                    if ev["kind"] in answers and ev["id"] not in seen and ev["id"] in r.pending:
+                    if ev["kind"] in answers and ev["id"] not in seen:
                         seen.add(ev["id"])
                         self.assertTrue(r.answer(ev, answers[ev["kind"]]))
                 time.sleep(0.02)
@@ -115,9 +121,9 @@ class AgentLoop(unittest.TestCase):
         self.assertEqual(sum(1 for e in ev if e["kind"] == "wait-model" and e.get("phase") == "start"), len(prov.seen))
         # what the model got back
         main_msgs = prov.seen[-1][0]
-        results = [m["content"] for m in main_msgs if m["role"] == "tool"]
+        results = [str(m["content"]) for m in main_msgs if m["role"] != "system"]   # answers come with the next step or round
         self.assertTrue(any("denied" in t for t in results))
-        self.assertTrue(any("The user answered: No" in t for t in results))
+        self.assertTrue(any("the user answered: No" in t for t in results))
         self.assertTrue(any(t.startswith("Subagent report:\nPASS") for t in results))
         # subagents get neither spawn_subagent nor ask_user
         sub_tools = prov.seen[7][1]
@@ -127,7 +133,8 @@ class AgentLoop(unittest.TestCase):
 
     def test_approved_gate_runs_command(self):
         (self.root / "build").mkdir()
-        s, _ = self.run_script([call("bash", command="rm -rf build"), Reply("cleaned")], {"gate": {"decision": "approve"}})
+        s, _ = self.run_script([call("bash", command="rm -rf build"), call("wait_for_user"), Reply("waiting"),
+                                call("bash", command="rm -rf build"), Reply("cleaned")], {"gate": {"decision": "approve"}})
         self.assertFalse((self.root / "build").exists())
         self.assertEqual([e for e in s.events if e["kind"] == "gate"][1]["data"]["decision"], "approve")
 
@@ -199,7 +206,7 @@ class AgentLoop(unittest.TestCase):
         self.assertEqual(gates[-1]["data"]["decision"], "deny")
         self.assertTrue((self.root / "build").exists())
 
-    def test_daily_quota_is_not_retried(self):
+    def test_daily_quota_is_waited_for_not_retried(self):
         from glance.providers import ProviderError
         calls = []
 
@@ -213,6 +220,12 @@ class AgentLoop(unittest.TestCase):
         s.emit("start")
         r = self.agent.Runner(s, Quota(), str(self.root))
         r.say("hi")
+        for _ in range(100):
+            if s.events[-1].get("icon") == "wait-host":
+                break
+            time.sleep(0.02)
+        self.assertGreater(s.events[-1]["data"]["until"], time.time() + 3000)
+        r.stop()
         for _ in range(100):
             if s.events[-1]["kind"] == "done":
                 break
@@ -456,7 +469,8 @@ class AgentLoop(unittest.TestCase):
             s = self.agent.start(None, "w", None, None, "writer", identity="You write release notes.")
             self.agent.set_brief(s.id, tasks=[{"text": "draft notes"}, {"text": "fix typos"}])
             r = self.agent.runners[s.id]
-            prov.script = [call("tasks", number=1, state="doing"), call("tasks", number=1, state="done"), Reply("drafted")]
+            prov.script = [call("tasks", number=1, state="doing"), call("tasks", number=1, state="done"),
+                           call("tasks", number=2, state="done"), Reply("drafted")]
             self.assertTrue(r.say("work on your tasks"))
             for _ in range(200):
                 if any(e["kind"] == "done" for e in s.events):
@@ -468,7 +482,7 @@ class AgentLoop(unittest.TestCase):
             # the agent cannot accept: only the user does
             self.assertTrue(any(e["kind"] == "tasks" and e["data"]["by"] == "agent" for e in s.events))
             # send it back with feedback: the idle agent is woken with the feedback
-            prov.script = [Reply("redone")]
+            prov.script = [Reply("redone"), call("tasks", number=1, state="done"), Reply("marked")]
             n_done = sum(1 for e in s.events if e["kind"] == "done")
             n_seen_before_redo = len(seen)
             self.agent.review(s.id, 1, False, "mention the new map")
@@ -479,9 +493,8 @@ class AgentLoop(unittest.TestCase):
             redo_turn = "\n".join(seen[n_seen_before_redo:])
             self.assertIn("Feedback from the user: mention the new map", redo_turn)
             self.assertIn("feedback: mention the new map", redo_turn)
-            self.assertIn("are not marked done", redo_turn)            # it stopped with open tasks: reminded once
-            self.assertEqual(redo_turn.count("are not marked done"), 1)
-            self.assertEqual(s.meta["tasks"][0]["state"], "redo")
+            self.assertIn("These tasks are not finished", redo_turn)   # it stopped with an open task: sent on
+            self.assertEqual(s.meta["tasks"][0]["state"], "review")
             # accept
             self.agent.review(s.id, 1, True)
             self.assertEqual(s.meta["tasks"][0]["state"], "accepted")
@@ -597,7 +610,13 @@ class AgentLoop(unittest.TestCase):
         s.emit("start")
         r = self.agent.Runner(s, Broken(), str(self.root))
         r.say("hi")
-        for _ in range(200):
+        for _ in range(200):   # tried again a few times, then the user is asked
+            if r.waiting_user:
+                break
+            time.sleep(0.02)
+        self.assertIn("401", [e for e in s.events if e["kind"] == "ask"][0]["detail"])
+        r.stop()
+        for _ in range(100):
             if s.events[-1]["kind"] == "done":
                 break
             time.sleep(0.02)

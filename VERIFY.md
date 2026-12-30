@@ -118,7 +118,15 @@ six times. The live test prints INFO instead of checking subtasks when the model
     lacks that command), theme-color equals the theme's bg, and no page errors. `test_web_app_manifest` in
     tests/test_server.py checks the manifest's content type and that every icon has its declared pixel size.
 
-16. File moves/creations on the map, no browser needed (web/map.js under node with a recording canvas and a fake
+16. Requests, "never ask me" and schedules (phone, then desktop; starts its own server with a stand-in for claude, costs
+    nothing): `python3 tests/e2e_needs.py OUT [PYTHON]`, PYTHON = the interpreter from the glance wrapper. Unit:
+    tests/test_rounds.py, tests/test_schedule.py.
+
+17. Claude Code's sandbox is real (after changing `sandbox_settings` or the packaging): with a real agent, let it run
+    `ls ~; touch ~/x` without access to home. Both must fail. The stand-in cannot show this: without socat every command
+    once ran unconfined while all tests passed. Likewise approve one command that only works outside the sandbox.
+
+18. File moves/creations on the map, no browser needed (web/map.js under node with a recording canvas and a fake
     /api/fs): `node tests/js_fileops.js` (13 checks: flight, outline left behind, rings, glowing tile, old tile gone,
     a vanished path re-listed once only). Unit: `FileOps` in tests/test_classify.py, `test_overview_file_ops` in
     tests/test_server.py.
