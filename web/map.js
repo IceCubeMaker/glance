@@ -107,10 +107,7 @@ function createMap(canvas, hooks) {
     n.children = kids;
     n.info.n = d.entries.length + (d.more || 0);   // the folder's own listing is fresher than its parent's count
     if (n === world) return layoutWorld(kids);
-    n.order = refOrder(n);
-    const [x, y, w, h] = n.rect;
-    const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
-    squarify(n.order || kids, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head, !!n.order);
+    layoutChildren(n);
   }
   // the map is This PC; servers (files over ssh) and GitHub repos (files from GitHub) sit beside it on the right as
   // folders; devices hold no files, so they are not tiles: they are round icons in a column on the left, one band per
@@ -168,8 +165,8 @@ function createMap(canvas, hooks) {
   }
   function layoutWorld(kids) {
     for (const c of kids) {
-      c.rect = c.path === "/" ? [0, 0, WW, WH] : c.name === "servers" ? [WW * 1.06, 0, WW * 0.32, WH * 0.48]
-        : c.name === "github" ? [WW * 1.06, WH * 0.52, WW * 0.32, WH * 0.48] : null;
+      c.rect = c.path === "/" ? [0, 0, WW, WH] : c.name === "servers" ? [WW * 1.1, 0, WW * 0.3, WH * 0.46]
+        : c.name === "github" ? [WW * 1.1, WH * 0.54, WW * 0.3, WH * 0.46] : null;
     }
   }
   // code references inside a project (glance/refs.py), asked once per project when one of its code folders opens:
@@ -181,9 +178,10 @@ function createMap(canvas, hooks) {
     for (const [root, edges] of refRoots) if (path === root || path.startsWith(root + "/")) return edges;
     return null;
   }
-  // the folder's children in reference order (users first), the files without references after them by size; null
-  // when nothing in it uses anything else in it
-  function refOrder(n) {
+  // the folder's children in layers by reference (a file above the files it uses, users first), each layer ordered
+  // by where its users sit so the arrows cross little, then the files without references; null when nothing in it
+  // uses anything else in it
+  function refLayers(n) {
     const edges = n.children && n.dir && n.path[0] === "/" ? edgesUnder(n.path) : null;
     if (!edges || !edges.length) return null;
     const pre = n.path === "/" ? "/" : n.path + "/", byName = new Map(n.children.map(c => [c.name, c]));
@@ -201,9 +199,20 @@ function createMap(canvas, hooks) {
       for (const [a, b] of deps) if (depth.get(b) < depth.get(a) + 1 && depth.get(a) + 1 < part.size) { depth.set(b, depth.get(a) + 1); moved = true; }
       if (!moved) break;
     }
-    const used = [...part].sort((a, b) => depth.get(a) - depth.get(b) || b.weight - a.weight);
+    const layers = [];
+    for (const c of part) (layers[depth.get(c)] = layers[depth.get(c)] || []).push(c);
+    const pos = new Map();
+    layers.filter(Boolean).forEach((layer, li) => {
+      const users = c => deps.filter(([a, b]) => b === c && pos.has(a)).map(([a]) => pos.get(a));
+      const bary = c => { const u = users(c); return u.length ? u.reduce((p, q) => p + q, 0) / u.length : Infinity; };
+      if (li) layer.sort((a, b) => bary(a) - bary(b) || b.weight - a.weight);
+      else layer.sort((a, b) => b.weight - a.weight);
+      layer.forEach((c, i) => pos.set(c, i / Math.max(1, layer.length - 1)));
+    });
     const rest = n.children.filter(c => !part.has(c)).sort((a, b) => b.weight - a.weight);
-    return used.concat(rest);
+    const out = layers.filter(Boolean);
+    out.coded = out.length;   // the groups after these are the files without references
+    return rest.length ? out.concat([rest]) : out;
   }
   function askRefs(n) {
     if (refAsked.has(n.path) || edgesUnder(n.path) || !(n.children || []).some(c => !c.dir && CODE_RE.test(c.name))) return;
@@ -211,36 +220,61 @@ function createMap(canvas, hooks) {
     fetch("/api/refs?path=" + encodeURIComponent(n.path)).then(r => r.ok ? r.json() : null).then(d => {
       if (!d || !d.edges || !d.edges.length) return;
       refRoots.set(d.root, d.edges);
+      buildRefPairs();
+      const keep = holdView();
       for (const m of nodes.values()) if (m.dir && m.children && m.rect && (m.path === d.root || m.path.startsWith(d.root + "/"))) {
-        if (refOrder(m)) layoutTree(m);   // the project's folders: laid out again in reference order
+        if (refLayers(m)) layoutTree(m);   // the project's folders: laid out again in reference order
       }
+      keep();
       dirty = true; schedule();
     }).catch(() => {});
   }
   // the band above a folder's contents that holds its name (layout and drawing use the same proportions)
   function headOf(w, h) { return Math.min(h * 0.1, w * 0.12, 8 + Math.min(w, h) * 0.04); }   // big tiles: no huge bands
-  function squarify(items, x, y, w, h, ordered) {   // ordered: keep the items' order (else biggest first)
-    const list = items.filter(n => n.weight > 0);
-    if (!ordered) list.sort((a, b) => b.weight - a.weight);
-    const total = list.reduce((s, n) => s + n.weight, 0);
-    if (!total || w <= 0 || h <= 0) return;
-    const scale = w * h / total;
-    const worst = (row, side) => {
-      const a = row.map(n => n.weight * scale), s = a.reduce((p, q) => p + q, 0);
-      return Math.max(side * side * Math.max(...a) / (s * s), s * s / (side * side * Math.min(...a)));
+  // a folder's contents as a flowchart: separate boxes in rows with room between them for the lines (see drawFlow).
+  // Code that uses other code in the folder comes in layers, one per row (a file above the files it uses); other
+  // folders are a tree: a trunk on the left, a branch over each row. A box's area is its space on disk, as in a
+  // treemap (all boxes have the same shape, so a 4x bigger file is a box twice as wide and twice as high).
+  function layoutChildren(n) {
+    const [x, y, w, h] = n.rect, head = headOf(w, h);
+    const list = (n.children || []).filter(c => c.weight > 0);
+    if (!list.length) { n.flow = null; return; }
+    const layers = refLayers(n);
+    const groups = layers || [list.slice().sort((a, b) => b.weight - a.weight)];
+    const topW = Math.sqrt(Math.max(...list.map(c => c.weight)));
+    const size = c => Math.sqrt(c.weight) / topW;
+    const bx = x + w * 0.01, by = y + head, bw = w * 0.98, bh = h - head - h * 0.01;
+    // rows at scale s (a box is 1.6 s x s times its size); a row's gaps follow its own boxes, so a row of tiny files
+    // does not take the room of big folders; code layers keep room for their arrows
+    const rowsAt = s => {
+      const rows = [];
+      groups.forEach((grp, gi) => {
+        const coded = layers && gi < layers.coded;
+        let row = null;
+        for (const c of grp) {
+          const cw2 = 1.6 * s * size(c), chh = s * size(c);
+          const rg = coded ? 0.45 * s : 0.35 * Math.max(chh, row ? row.h : 0);
+          if (!row || row.w + rg + cw2 > bw - 0.9 * s) { row = {items: [], w: -rg, h: 0, rg, coded}; rows.push(row); }
+          row.items.push([c, cw2, chh]); row.w += row.rg + cw2; row.h = Math.max(row.h, chh);
+        }
+      });
+      for (const r of rows) r.vg = r.coded ? 0.7 * s : Math.max(0.45 * r.h, 0.08 * s);
+      return {rows, height: rows.reduce((p, r) => p + r.h + r.vg, 0) + 0.3 * s};
     };
-    const place = row => {
-      const s = row.reduce((p, n) => p + n.weight * scale, 0);
-      if (w >= h) { const cw2 = s / h; let cy = y; for (const n of row) { const nh = n.weight * scale / cw2; n.rect = [x, cy, cw2, nh]; cy += nh; } x += cw2; w -= cw2; }
-      else { const rh = s / w; let cx = x; for (const n of row) { const nw = n.weight * scale / rh; n.rect = [cx, y, nw, rh]; cx += nw; } y += rh; h -= rh; }
-    };
-    let row = [];
-    while (list.length) {
-      const side = Math.min(w, h), n = list[0];
-      if (!row.length || worst([...row, n], side) <= worst(row, side)) { row.push(n); list.shift(); }
-      else { place(row); row = []; }
+    let lo = 0, hi = Math.min(bw, bh);
+    for (let i = 0; i < 32; i++) { const m = (lo + hi) / 2; if (rowsAt(m).height <= bh) lo = m; else hi = m; }
+    const {rows, height} = rowsAt(lo);
+    const extra = Math.min(lo * 0.6, (bh - height) / (rows.length + 1));   // spare room: more air between rows
+    let cy = by;
+    const flow = {layered: !!layers, trunk: bx + 0.45 * lo, top: by, rows: []};
+    for (const r of rows) {
+      cy += r.vg + extra;
+      let cx = layers ? bx + (bw - r.w) / 2 : bx + 0.9 * lo;   // layers centred under each other, the tree hangs off its trunk
+      for (const [c, cw2, chh] of r.items) { c.rect = [cx, cy + (r.h - chh) / 2, cw2, chh]; cx += cw2 + r.rg; }
+      flow.rows.push({y: cy, h: r.h, vg: r.vg + extra, items: r.items.map(i => i[0])});
+      cy += r.h;
     }
-    if (row.length) place(row);
+    n.flow = flow;
   }
 
   // folder sizes arrive from the server's background measuring: ask again, re-lay out when they change much
@@ -258,8 +292,18 @@ function createMap(canvas, hooks) {
   }
   // new sizes for a folder's children: update them in place and lay the whole loaded subtree out again (nothing
   // loaded is thrown away); the camera follows the tile in the middle of the view so it does not jump
-  function relayout(n, d) {
+  // the tile in the middle of the view stays where it is on screen while the layout changes under it: call before,
+  // then call what it returns after
+  function holdView() {
     const anchor = deepestAt(cw / 2, ch / 2), before = anchor && screenRect(anchor);
+    return () => {
+      if (!anchor || !before || !anchor.rect) return;
+      const k = before[2] / anchor.rect[2];
+      cam = {k, x: anchor.rect[0] - before[0] / k, y: anchor.rect[1] - before[1] / k};
+    };
+  }
+  function relayout(n, d) {
+    const keep = holdView();
     const byName = new Map((n.children || []).filter(c => !c.info.more).map(c => [c.name, c]));
     const kids = [];
     for (const e of d.entries) {
@@ -274,10 +318,7 @@ function createMap(canvas, hooks) {
     n.children = kids;
     boost(n, kids);
     layoutTree(n);
-    if (anchor && before && anchor.rect) {   // keep the tile in the middle where it was on screen
-      const k = before[2] / anchor.rect[2];
-      cam = {k, x: anchor.rect[0] - before[0] / k, y: anchor.rect[1] - before[1] / k};
-    }
+    keep();   // the tile in the middle stays where it was on screen
     dirty = true; schedule();
   }
   function dropSubtree(n) {
@@ -300,10 +341,7 @@ function createMap(canvas, hooks) {
   function layoutTree(n) {
     if (n === world) layoutWorld(n.children);
     else {
-      const [x, y, w, h] = n.rect;
-      const pad = Math.min(w, h) * 0.012, head = headOf(w, h);
-      n.order = refOrder(n);
-      squarify(n.order || n.children, x + pad, y + pad + head, w - 2 * pad, h - 2 * pad - head, !!n.order);
+      layoutChildren(n);
     }
     for (const c of n.children) if (c.children && c.rect) layoutTree(c);
   }
@@ -389,7 +427,6 @@ function createMap(canvas, hooks) {
     drawTrails(ov);
     drawTalks(ov);
     drawLinks();
-    drawAutoRefs();
     drawRefs();
     drawTriggers(ov);
     drawFileOps(ov);
@@ -577,7 +614,10 @@ function createMap(canvas, hooks) {
   }
   function drawNode(n, depth, ov) {
     if (n === world) {   // no box of its own: This PC is the map (and servers beside it)
-      if (n.children) for (const c of n.children) drawNode(c, depth, ov);
+      if (n.children) {
+        drawWorldLinks();
+        for (const c of n.children) drawNode(c, depth, ov);
+      }
       else if (n.state === "idle") load(n);
       return;
     }
@@ -593,17 +633,18 @@ function createMap(canvas, hooks) {
     // filled in an agent's colour: a file it has claimed (stripes when several agents share it)
     const cl = ov.claims.get(n.path);
     const t = cl && cl.length ? cl : null;
+    const rad = Math.min(10, w * 0.06, h * 0.08);   // flowchart boxes: rounded corners
     g.fillStyle = t ? mix(base, cl[0], 0.6) : base;
-    g.fillRect(x, y, w, h);
+    g.beginPath(); g.roundRect(x, y, w, h, rad); g.fill();
     if (cl && cl.length > 1 && w > 4 && h > 4) {
-      g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip();
+      g.save(); g.beginPath(); g.roundRect(x, y, w, h, rad); g.clip();
       const step = Math.max(6, Math.min(16, Math.min(w, h) / 4));
       for (let k = 0, d = -h; d < w; k++, d += step) {
         g.beginPath(); g.moveTo(x + d, y + h); g.lineTo(x + d + h, y); g.strokeStyle = mix(base, cl[k % cl.length], 0.6); g.lineWidth = step / 2; g.stroke();
       }
       g.restore();
     }
-    if (w > 3 && h > 3) { g.strokeStyle = pal.bg; g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1); }
+    if (w > 3 && h > 3) { g.strokeStyle = mix(base, pal.fg, 0.18); g.lineWidth = 1; g.beginPath(); g.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, rad); g.stroke(); }
     // a device, server or repo: its kind's icon in the middle; offline ones dimmed
     const dv = n.info.device;
     if (dv && w > 18 && h > 18 && !(n.dir && n.children && w > 50 && h > 34)) {   // not once a server is open
@@ -615,6 +656,8 @@ function createMap(canvas, hooks) {
     const head = headOf(w, h);
     const open = n.dir && n.children && w > 110 && h > 70;
     if (open) {
+      drawFlow(n);
+      drawRefsIn(n);
       for (const c of n.children) drawNode(c, depth + 1, ov);
       if (n.path[0] === "/") askRefs(n);   // a code folder on screen: which of its files use which
     }
@@ -627,7 +670,7 @@ function createMap(canvas, hooks) {
     // an open folder whose band is too thin gets its name on a backed label over its contents (drawn after them,
     // so where nested folders share a corner only the outer name shows); below 10 px a name is noise
     const pill = open && head * 0.85 < 11;
-    const fs = pill ? 11 : open ? Math.min(16, head * 0.85) : Math.min(15, h * 0.22, w / 5.5);
+    const fs = pill ? 11 : open ? Math.min(16, head * 0.85) : Math.min(15, h * 0.4, w / 5.5);   // flowchart boxes: names fit smaller boxes
     // a tile reaching past the canvas edge keeps its name on the part still in view
     const lx = Math.max(x, 0), lw = Math.min(x + w, cw) - lx;
     if (fs >= 10 && lw > 36) {   // queued: placed after the whole tree, outer names first (see placeLabels)
@@ -673,6 +716,41 @@ function createMap(canvas, hooks) {
       g.strokeRect(x + inset, y + inset, w - 2 * inset, h - 2 * inset);
       g.setLineDash([]);
     });
+  }
+  // the lines of an open folder's flowchart (see layoutChildren): a tree folder gets a trunk down its left side and
+  // a branch over each row with a short drop into every box; a layered code folder gets its arrows from drawRefsIn
+  function drawFlow(n) {
+    const f = n.flow, k = cam.k;
+    if (!f || f.layered) return;
+    const X = v => (v - cam.x) * k, Y = v => (v - cam.y) * k;
+    g.strokeStyle = pal.sub; g.lineWidth = 1; g.globalAlpha = 0.35;
+    g.beginPath();
+    let lowest = null;
+    for (const r of f.rows) {   // only to boxes big enough to be drawn (see drawNode), only where there is room
+      const by = Y(r.y - r.vg / 2);
+      const shown = r.items.filter(c => c.rect && c.rect[2] * k >= 5 && c.rect[3] * k >= 5);
+      if (!shown.length || r.vg * k < 6) continue;
+      const xs = shown.map(c => X(c.rect[0] + c.rect[2] / 2));
+      g.moveTo(X(f.trunk), by); g.lineTo(Math.max(...xs), by);
+      for (const c of shown) { const cx = X(c.rect[0] + c.rect[2] / 2); g.moveTo(cx, by); g.lineTo(cx, Y(c.rect[1])); }
+      lowest = by;
+    }
+    if (lowest != null) { g.moveTo(X(f.trunk), Y(f.top)); g.lineTo(X(f.trunk), lowest); }
+    g.stroke(); g.globalAlpha = 1;
+  }
+  // This PC tied to the servers and GitHub beside it (devices tie in from the left, see drawDevices)
+  function drawWorldLinks() {
+    const pc = nodes.get("/"), a = pc && screenRect(pc);
+    if (!a) return;
+    g.strokeStyle = pal.sub; g.lineWidth = 1.5; g.globalAlpha = 0.45;
+    for (const c of world.children) {
+      if (c === pc || !c.rect) continue;
+      const b = screenRect(c), sx = a[0] + a[2], sy = b[1] + b[3] / 2, ex = b[0];
+      if (ex <= sx) continue;
+      g.beginPath(); g.moveTo(sx, sy); g.lineTo(ex - 6, sy); g.stroke();
+      g.beginPath(); g.moveTo(ex, sy); g.lineTo(ex - 8, sy - 4.5); g.lineTo(ex - 8, sy + 4.5); g.closePath(); g.fillStyle = pal.sub; g.fill();
+    }
+    g.globalAlpha = 1;
   }
   // where a path really is on screen: its own tile even when too small to draw (a folder's middle is usually some
   // other file), else its nearest laid-out folder (may be off screen)
@@ -796,30 +874,74 @@ function createMap(canvas, hooks) {
     const s = Math.min(dx ? Math.abs(r[2] / 2 / dx) : Infinity, dy ? Math.abs(r[3] / 2 / dy) : Infinity);
     return [cx2 + dx * s, cy2 + dy * s];
   }
-  function drawAutoRefs() {
-    if (!refRoots.size) return;
-    const drawn = new Map();
-    for (const n of hits) if (!n.dir) { const r = screenRect(n); if (r[2] >= 24 && r[3] >= 16) drawn.set(n.path, r); }
-    if (drawn.size < 2) return;
-    let count = 0;
-    g.strokeStyle = pal.sub; g.fillStyle = pal.sub; g.lineWidth = 1.5;
+  // code references as flowchart arrows, only ever between boxes side by side in one open folder: a reference
+  // between two files deep in different sub-folders is drawn once between those sub-folders, thicker the more there
+  // are (zoom into a folder to see the references inside it). They are drawn with their folder, under its boxes, so
+  // an arrow past a box goes behind it. Arrows leave the bottom of the user and enter the top of the used box, ports
+  // spread along the edges so they do not pile up in one point.
+  let refPairs = new Map();   // folder -> [{a, b, count}]: its children a and b, a uses b
+  function buildRefPairs() {
+    const pairs = new Map();
     for (const edges of refRoots.values()) for (const [from, to] of edges) {
-      const ra = drawn.get(from), rb = drawn.get(to);
-      if (!ra || !rb || ++count > 500) continue;
-      // boxes touch each other: the arrow crosses between them, from inside the user into the used file
-      const ca = [ra[0] + ra[2] / 2, ra[1] + ra[3] / 2], cb = [rb[0] + rb[2] / 2, rb[1] + rb[3] / 2];
-      const ea = border(ra, cb[0], cb[1]), eb = border(rb, ca[0], ca[1]);
-      const a = [ca[0] + (ea[0] - ca[0]) * 0.55, ca[1] + (ea[1] - ca[1]) * 0.55], b = [cb[0] + (eb[0] - cb[0]) * 0.55, cb[1] + (eb[1] - cb[1]) * 0.55];
-      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 8) continue;
-      const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
-      const tip = [b[0] - Math.cos(ang) * 5, b[1] - Math.sin(ang) * 5];
-      g.globalAlpha = 0.5; g.strokeStyle = pal.bg; g.lineWidth = 4;   // a dark halo: readable over file previews
-      g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(tip[0], tip[1]); g.stroke();
-      g.globalAlpha = 0.85; g.strokeStyle = pal.sub; g.lineWidth = 1.5;
-      g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(tip[0], tip[1]); g.stroke();
-      g.save(); g.translate(b[0], b[1]); g.rotate(ang);
-      g.beginPath(); g.moveTo(0, 0); g.lineTo(-8, -4.5); g.lineTo(-8, 4.5); g.closePath(); g.fill();
+      const fa = from.split("/"), ta = to.split("/");
+      let i = 0;
+      while (i < fa.length && i < ta.length && fa[i] === ta[i]) i++;
+      if (i >= fa.length || i >= ta.length) continue;
+      const key = fa.slice(0, i + 1).join("/") + "\n" + ta.slice(0, i + 1).join("/");
+      pairs.set(key, (pairs.get(key) || 0) + 1);
+    }
+    refPairs = new Map();
+    for (const [key, count] of pairs) {
+      const [a, b] = key.split("\n"), parent = a.slice(0, a.lastIndexOf("/")) || "/";
+      (refPairs.get(parent) || refPairs.set(parent, []).get(parent)).push({a, b, count});
+    }
+  }
+  function drawRefsIn(n) {
+    const pairs = refPairs.get(n.path);
+    if (!pairs) return;
+    const big = r => r && r[2] >= 16 && r[3] >= 12;
+    const list = [];
+    for (const p of pairs) {
+      const na = nodes.get(p.a), nb = nodes.get(p.b), ra = na && screenRect(na), rb = nb && screenRect(nb);
+      if (big(ra) && big(rb)) list.push({count: p.count, a: p.a, b: p.b, ra, rb});
+    }
+    if (!list.length) return;
+    const cx = r => r[0] + r[2] / 2;
+    const outs = new Map(), ins = new Map();
+    for (const e of list) {
+      (outs.get(e.a) || outs.set(e.a, []).get(e.a)).push(e);
+      (ins.get(e.b) || ins.set(e.b, []).get(e.b)).push(e);
+    }
+    for (const es of outs.values()) es.sort((p, q) => cx(p.rb) - cx(q.rb)).forEach((e, i) => { e.ox = e.ra[0] + e.ra[2] * (i + 1) / (es.length + 1); });
+    for (const es of ins.values()) es.sort((p, q) => cx(p.ra) - cx(q.ra)).forEach((e, i) => { e.ix = e.rb[0] + e.rb[2] * (i + 1) / (es.length + 1); });
+    for (const e of list) {
+      const {ra, rb} = e, down = rb[1] >= ra[1] + ra[3] - 1;
+      let a, b, c1, c2, ang;
+      if (down) {   // the usual way: down to the next layer
+        a = [e.ox, ra[1] + ra[3]]; b = [e.ix, rb[1] - 7];
+        const d = Math.max(18, (b[1] - a[1]) * 0.5);
+        c1 = [a[0], a[1] + d]; c2 = [b[0], b[1] - d]; ang = Math.PI / 2;
+      } else {      // same row or back up (a cycle): side to side
+        const right = cx(rb) >= cx(ra);
+        a = [right ? ra[0] + ra[2] : ra[0], ra[1] + ra[3] / 2]; b = [right ? rb[0] - 7 : rb[0] + rb[2] + 7, rb[1] + rb[3] / 2];
+        const d = Math.max(24, Math.abs(b[0] - a[0]) * 0.5) * (right ? 1 : -1);
+        c1 = [a[0] + d, a[1]]; c2 = [b[0] - d, b[1]]; ang = right ? 0 : Math.PI;
+      }
+      const lw = 1.3 + Math.log2(e.count) * 0.9;
+      g.globalAlpha = 0.5; g.strokeStyle = pal.bg; g.lineWidth = lw + 3;   // a dark halo: readable over file previews
+      g.beginPath(); g.moveTo(...a); g.bezierCurveTo(...c1, ...c2, ...b); g.stroke();
+      g.globalAlpha = 0.85; g.strokeStyle = pal.sub; g.lineWidth = lw;
+      g.beginPath(); g.moveTo(...a); g.bezierCurveTo(...c1, ...c2, ...b); g.stroke();
+      g.save(); g.translate(b[0] + Math.cos(ang) * 7, b[1] + Math.sin(ang) * 7); g.rotate(ang);
+      g.beginPath(); g.moveTo(0, 0); g.lineTo(-8 - lw, -4 - lw / 2); g.lineTo(-8 - lw, 4 + lw / 2); g.closePath(); g.fillStyle = pal.sub; g.fill();
       g.restore();
+      if (e.count > 1) {   // how many references this one arrow stands for
+        const m = down ? [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] : [(a[0] + b[0]) / 2, a[1]];
+        g.font = "600 10px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
+        const tw = g.measureText(e.count).width + 8;
+        g.globalAlpha = 1; g.fillStyle = pal.bg; g.beginPath(); g.roundRect(m[0] - tw / 2, m[1] - 7, tw, 14, 7); g.fill();
+        g.fillStyle = pal.sub; g.fillText(e.count, m[0], m[1]); g.textAlign = "start";
+      }
     }
     g.globalAlpha = 1;
   }
