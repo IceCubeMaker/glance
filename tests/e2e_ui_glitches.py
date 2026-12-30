@@ -34,7 +34,7 @@ try:
     p.click("#map-fit"); time.sleep(3)
     cx, cy = box[0] + box[2] * 0.3, box[1] + box[3] * 0.5
     for _ in range(4):
-        p.call("Input.dispatchMouseEvent", type="mouseWheel", x=cx, y=cy, deltaX=0, deltaY=-300); time.sleep(0.5)
+        p.call("Input.dispatchMouseEvent", type="mouseWheel", x=cx, y=cy, deltaX=0, deltaY=-180); time.sleep(0.5)   # -180 x 4 at 0.003 per unit: about 9x in
     time.sleep(2.5)   # folders load as they get room
     # drag across the map and out over the top bar and sidebar, as a pan does
     p.js("getSelection().removeAllRanges(), true")

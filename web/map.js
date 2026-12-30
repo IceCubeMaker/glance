@@ -245,34 +245,39 @@ function createMap(canvas, hooks) {
     const topW = Math.sqrt(Math.max(...list.map(c => c.weight)));
     const size = c => Math.sqrt(c.weight) / topW;
     const bx = x + w * 0.01, by = y + head, bw = w * 0.98, bh = h - head - h * 0.01;
-    // rows at scale s (a box is 1.6 s x s times its size); a row's gaps follow its own boxes, so a row of tiny files
+    // rows at scale s (a box is asp*s x s times its size); a row's gaps follow its own boxes, so a row of tiny files
     // does not take the room of big folders; code layers keep room for their arrows
-    const rowsAt = s => {
+    const rowsAt = (s, asp) => {
       const rows = [];
       groups.forEach((grp, gi) => {
         const coded = layers && gi < layers.coded;
         let row = null;
         for (const c of grp) {
-          const cw2 = 1.6 * s * size(c), chh = s * size(c);
-          if (!row || row.w + row.rg + cw2 > bw - 0.9 * s) {   // a new row; its gaps follow its first (biggest) box
-            const rg = coded ? 0.45 * s : 0.35 * chh;
+          const cw2 = asp * s * size(c), chh = s * size(c);
+          if (!row || row.w + row.rg + cw2 > bw - 0.5 * s) {   // a new row; its gaps follow its first (biggest) box
+            const rg = coded ? 0.25 * s : 0.12 * chh;
             row = {items: [], w: -rg, h: 0, rg, coded}; rows.push(row);
           }
           row.items.push([c, cw2, chh]); row.w += row.rg + cw2; row.h = Math.max(row.h, chh);
         }
       });
-      for (const r of rows) r.vg = r.coded ? 0.7 * s : Math.max(0.45 * r.h, 0.08 * s);
-      return {rows, height: rows.reduce((p, r) => p + r.h + r.vg, 0) + 0.3 * s};
+      for (const r of rows) r.vg = r.coded ? 0.4 * s : Math.max(0.2 * r.h, 0.06 * s);
+      return {rows, height: rows.reduce((p, r) => p + r.h + r.vg, 0) + 0.15 * s};
     };
-    let lo = 0, hi = Math.min(bw, bh);
-    for (let i = 0; i < 32; i++) { const m = (lo + hi) / 2; if (rowsAt(m).height <= bh) lo = m; else hi = m; }
-    const {rows, height} = rowsAt(lo);
-    const extra = Math.min(lo * 0.6, (bh - height) / (rows.length + 1));   // spare room: more air between rows
+    // every box has the same shape (so area stays size); the shape that lets the boxes fill the folder most wins
+    let best = null;
+    for (const asp of [1, 1.3, 1.6, 2, 2.6, 3.4]) {
+      let lo = 0, hi = Math.min(bw / asp, bh);
+      for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (rowsAt(m, asp).height <= bh) lo = m; else hi = m; }
+      if (!best || lo * lo * asp > best.s * best.s * best.asp) best = {s: lo, asp};
+    }
+    const lo = best.s, {rows, height} = rowsAt(lo, best.asp);
+    const extra = Math.min(lo * 0.15, (bh - height) / (rows.length + 1));   // spare room: a little more air between rows
     let cy = by;
-    const flow = {layered: !!layers, trunk: bx + 0.45 * lo, top: by, rows: []};
+    const flow = {layered: !!layers, trunk: bx + 0.25 * lo, top: by, rows: []};
     for (const r of rows) {
       cy += r.vg + extra;
-      let cx = layers ? bx + (bw - r.w) / 2 : bx + 0.9 * lo;   // layers centred under each other, the tree hangs off its trunk
+      let cx = layers ? bx + (bw - r.w) / 2 : bx + 0.5 * lo;   // layers centred under each other, the tree hangs off its trunk
       for (const [c, cw2, chh] of r.items) { c.rect = [cx, cy + (r.h - chh) / 2, cw2, chh]; cx += cw2 + r.rg; }
       flow.rows.push({y: cy, h: r.h, vg: r.vg + extra, items: r.items.map(i => i[0])});
       cy += r.h;
@@ -657,14 +662,14 @@ function createMap(canvas, hooks) {
     // a folder opens into its contents once they get room to be read; its name sits in the header band the
     // layout keeps free above them (same proportions as setChildren)
     const head = headOf(w, h);
-    const open = n.dir && n.children && w > 110 && h > 70;
+    const open = n.dir && n.children && w > 80 && h > 50;
     if (open) {
       drawFlow(n);
       drawRefsIn(n);
       for (const c of n.children) drawNode(c, depth + 1, ov);
       if (n.path[0] === "/") askRefs(n);   // a code folder on screen: which of its files use which
     }
-    else if (n.dir && !n.children && n.state === "idle" && w > 110 && h > 70) load(n);
+    else if (n.dir && !n.children && n.state === "idle" && w > 80 && h > 50) load(n);
     // activity inside a folder too small (or not yet loaded) to show it: one dot per agent colour
     if (n.dir && !open && w > 10 && h > 8) {
       const cols = ov.anc.get(n.path);
@@ -1208,7 +1213,7 @@ function createMap(canvas, hooks) {
     e.preventDefault();
     const d = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
     const r = canvas.getBoundingClientRect();
-    zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-d * (e.ctrlKey ? 0.01 : 0.0018)));
+    zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-d * (e.ctrlKey ? 0.01 : 0.003)));
     hooks.onCamera && hooks.onCamera();
   }, {passive: false});
   // pointer input (mouse, touch, pen): one pointer drags, two pinch-zoom, a tap selects, a double tap/click zooms in
@@ -1287,13 +1292,13 @@ function createMap(canvas, hooks) {
     const dt = Math.min(0.2, (now - lastKey) / 1000);   // slow frames (previews decoding) must not slow the keys down
     lastKey = now;
     anim = null;
-    const speed = 0.9 * Math.min(cw, ch) / cam.k;   // screens per second, whatever the zoom
+    const speed = 1.3 * Math.min(cw, ch) / cam.k;   // screens per second, whatever the zoom
     if (held.has("a")) cam.x -= speed * dt;
     if (held.has("d")) cam.x += speed * dt;
     if (held.has("w")) cam.y -= speed * dt;
     if (held.has("s")) cam.y += speed * dt;
-    if (held.has("q")) zoomAt(cw / 2, ch / 2, Math.exp(1.6 * dt));
-    if (held.has("e")) zoomAt(cw / 2, ch / 2, Math.exp(-1.6 * dt));
+    if (held.has("q")) zoomAt(cw / 2, ch / 2, Math.exp(2.3 * dt));
+    if (held.has("e")) zoomAt(cw / 2, ch / 2, Math.exp(-2.3 * dt));
     dirty = true; schedule();
     hooks.onCamera && hooks.onCamera();
     requestAnimationFrame(keyLoop);
