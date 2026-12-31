@@ -38,9 +38,11 @@
               pkgs.ripgrep
               pkgs.python3Packages.vulture
               pkgs.ruff
+              pkgs.python3Packages.mypy
               pkgs.deadnix
               pkgs.nodejs
               pkgs.eslint
+              pkgs.typescript
             ];
             text = ''
               export GLANCE_PASTA=${pkgs.passt}/bin/pasta

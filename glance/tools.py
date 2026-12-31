@@ -113,7 +113,8 @@ SPECS = [
     },
     {
         "name": "dead_code",
-        "description": "Show syntax errors and dead code (unused functions, classes, variables, imports, unreachable code) "
+        "description": "Show syntax errors, dead code (unused functions, classes, variables, imports, unreachable code), "
+        "untyped variables/parameters/returns, naming, goto, long functions, and layout problems "
         "in the project or under path. Code with any of these is refused when you run, test or build it, so fix or remove "
         "the reported code before running. Give path to check a subfolder or file instead of the whole project.",
         "parameters": _obj({"path": S}, []),
@@ -1029,31 +1030,37 @@ def _project_root(ctx):
     root = deadcode.project_root(proj, ctx.root)
     return pathlib.Path(root) if root else ctx.root
 
-def _deadcode_paths(root, target, ctx):
-    if not isinstance(target, str) or not target.strip():
-        return None
-    p = ctx.path(target)  # access check
-    if p.is_dir():
-        # check under this dir by passing it as root-like? easier: collect files
-        return [p]
-    return [p]
+
+def _max_function_lines(ctx):
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    if isinstance(proj, dict) and proj.get("max_function_lines") is not None:
+        return proj.get("max_function_lines")
+    meta = getattr(getattr(ctx, "session", None), "meta", None) or {}
+    return meta.get("max_function_lines")
+
 
 def _deadcode_check_for_tool(ctx, a):
     target = a.get("path")
     root = _project_root(ctx)
+    mfl = _max_function_lines(ctx)
     if isinstance(target, str) and target.strip():
         p = ctx.path(target)
         if p.is_dir():
-            return deadcode.check(p)
-        return deadcode.check(root, paths=[p])
-    return deadcode.check(root)
+            return deadcode.check(p, max_function_lines=mfl)
+        return deadcode.check(root, paths=[p], max_function_lines=mfl)
+    return deadcode.check(root, max_function_lines=mfl)
+
 
 def _gate_deadcode(ctx, cmd):
-    # refuse commands that touch the keep-list
     if deadcode.touches_keep(cmd):
         return deadcode.keep_write_refusal()
     kind = classify_tool("bash", {"command": cmd})[0]
     if kind not in deadcode.GATE_KINDS:
+        return None
+    if kind == "run" and not classify.code_run(cmd):
         return None
     proj = None
     try:
@@ -1065,7 +1072,7 @@ def _gate_deadcode(ctx, cmd):
     root = deadcode.project_root(proj, ctx.root)
     if not root:
         return None
-    res = deadcode.check(root)
+    res = deadcode.check(root, max_function_lines=_max_function_lines(ctx))
     if res.get("problems"):
         return deadcode.gate_message(res, limit=60)
     return None

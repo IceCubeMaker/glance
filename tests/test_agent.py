@@ -50,7 +50,7 @@ class AgentLoop(unittest.TestCase):
 
     def run_script(self, replies, answers):
         """Run one turn with a scripted model; `answers` maps gate/ask kind -> payload given when it opens."""
-        s = self.events.create({"title": "t", "root": str(self.root)})
+        s = self.events.create({"title": "t", "root": str(self.root), "dead_code_gate": False})
         s.emit("start", data=s.meta)
         prov = Scripted(replies)
         r = self.agent.Runner(s, prov, str(self.root))
@@ -278,6 +278,7 @@ class AgentLoop(unittest.TestCase):
             A = self.agent.start(None, "pa", None, None, "alpha")
             B = self.agent.start(None, "pb", None, None, "beta")
             for s in (A, B):   # overlapping write access is fine now: claims decide per file
+                s.meta["dead_code_gate"] = False
                 self.agent.set_grants(s.id, [{"path": str(work), "mode": "rw"}])
             ra, rb = self.agent.runners[A.id], self.agent.runners[B.id]
             ca, cb = self.agent.Claims(ra, "main"), self.agent.Claims(rb, "main")

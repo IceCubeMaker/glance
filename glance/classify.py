@@ -31,9 +31,11 @@ RULES = [
                   r"^cargo (fetch|add)" + END, r"^(apt|apt-get|dnf|yum|brew|zypper) install" + END, r"^pacman -S",
                   r"^nix profile install" + END, r"^nix-env -i"]),
     ("explore", [r"^(ls|cat|head|tail|less|grep|rg|fd|find|tree|wc|file|stat|du|pwd|which|realpath)" + END, r"^sed -n" + END,
-                 r"^git (status|log|diff|show|blame|branch|ls-files)" + END, r"^nix (eval|search|path-info)" + END]),
+                 r"^git (status|log|diff|show|blame|branch|ls-files)" + END, r"^nix (eval|search|path-info)" + END,
+                 r"^git" + END]),
     ("run", [r"^(python3?|py|pypy3?) \S", r"^node \S", r"^(bash|sh|zsh|dash) \S", r"^\./\S",
-             r"^(ruby|perl|php|lua) \S", r"^(npm|yarn|pnpm|bun) run" + END]),
+             r"^(ruby|perl|php|lua) \S", r"^(npm|yarn|pnpm|bun) run" + END,
+             r"^(cargo|go) run" + END]),
 ]
 
 ONE_WAY = [
@@ -165,6 +167,17 @@ def classify_command(cmd):
         if best is None or PRIORITY.index(kind) < PRIORITY.index(best):
             best = kind
     return best or "run"
+
+
+def code_run(cmd):
+    """True when a segment explicitly matches a test, rebuild, or run-code rule."""
+    for seg in segments(cmd):
+        for k, pats in RULES:
+            if k not in ("test", "rebuild", "run"):
+                continue
+            if any(re.search(p, v) for p in pats for v in _variants(seg)):
+                return True
+    return False
 
 
 FILE_PROGS = {"mv": "move", "cp": "copy", "mkdir": "create", "touch": "create"}

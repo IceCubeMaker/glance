@@ -4,7 +4,7 @@ import shutil
 import tempfile
 import unittest
 
-from glance import deadcode, events, org, tools
+from glance import deadcode, events, tools
 
 
 def _have(name):
@@ -44,7 +44,6 @@ class DeadCode(unittest.TestCase):
     def test_unused_function_variable_import_found(self):
         self.w("a.py", "import os\n\ndef unused_func():\n    x = 1\n    return 2\n")
         r = deadcode.check(self.root)
-        names = {(p["file"], p["name"]) for p in r["problems"]}
         tools_used = {p["tool"] for p in r["problems"]}
         # at least the unused function is found (vulture) or unused import/var (ruff)
         self.assertTrue(any(p["name"] in ("unused_func", "os", "x") for p in r["problems"]), r)
@@ -52,7 +51,7 @@ class DeadCode(unittest.TestCase):
 
     @unittest.skipUnless(_have("vulture") or _have("ruff"), "vulture/ruff not installed")
     def test_used_code_not_reported(self):
-        self.w("a.py", "def used():\n    return 1\n\nprint(used())\n")
+        self.w("a.py", "def used() -> int:\n    return 1\n\nprint(used())\n")
         r = deadcode.check(self.root)
         self.assertFalse([p for p in r["problems"] if p["file"] == "a.py"])
 
@@ -74,9 +73,9 @@ class DeadCode(unittest.TestCase):
     @unittest.skipUnless(_have("vulture"), "vulture not installed")
     def test_test_methods_not_reported(self):
         (self.root / "tests").mkdir()
-        self.w("tests/test_x.py", "class T:\n    def test_thing(self):\n        pass\n")
+        self.w("tests/test_x.py", "class T:\n    def test_thing(self) -> None:\n        pass\n")
         r = deadcode.check(self.root)
-        self.assertFalse([p for p in r["problems"] if p["name"] == "test_thing"])
+        self.assertFalse([p for p in r["problems"] if p["name"] == "test_thing" and p["kind"] == "dead"])
 
     @unittest.skipUnless(_have("node"), "node not installed")
     def test_js_syntax_error(self):
@@ -152,6 +151,13 @@ class DeadCode(unittest.TestCase):
         text, err = tools.run(ctx, "bash", {"command": "python3 -m unittest"})
         self.assertNotIn("Refused: the code has syntax errors or dead code.", text)
 
+    def test_git_command_not_gated(self):
+        # git commands are not run/test/build code; they must not be gated
+        self.w("bad.py", "def f(\n")  # syntax error would be caught if gate ran
+        ctx = self.ctx()
+        text, err = tools.run(ctx, "bash", {"command": "git --version"})
+        self.assertNotIn("Refused: the code has syntax errors, dead code, or untyped/naming/layout problems.", text)
+
     def test_write_glance_keep_refused(self):
         ctx = self.ctx()
         text, err = tools.run(ctx, "write", {"path": ".glance-keep", "content": "x\n"})
@@ -205,6 +211,240 @@ class DeadCode(unittest.TestCase):
         self.assertIn("bad.py:1", text)
         self.assertIn("syntax", text)
 
+
+
+
+
+    # --- round 2: untyped ---
+
+    def test_gdscript_untyped_var_refused(self):
+        self.w("a.gd", "extends Node\nvar x = 5\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.gd" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+
+    def test_gdscript_inferred_type_refused(self):
+        self.w("a.gd", "extends Node\nvar x := 5\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.gd" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+        self.assertIn(":=", probs[0]["what"])
+
+    def test_gdscript_untyped_param_and_missing_return(self):
+        self.w("a.gd", "extends Node\nfunc foo(x):\n\treturn x\n")
+        r = deadcode.check(self.root)
+        names = {(p["name"], p["kind"]) for p in r["problems"] if p["file"] == "a.gd"}
+        self.assertIn(("x", "untyped"), names)
+        self.assertIn(("foo", "untyped"), names)
+
+    def test_gdscript_untyped_for_var_refused(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\tfor i in range(3):\n\t\tpass\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.gd" and p["kind"] == "untyped" and p["name"] == "i"]
+        self.assertTrue(probs, r)
+
+    def test_gdscript_fully_typed_passes(self):
+        self.w("a.gd", "extends Node\nvar x: int = 5\nconst C: int = 1\nfunc foo(y: int) -> int:\n\tfor i: int in range(3):\n\t\tpass\n\treturn y\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.gd" and p["kind"] == "untyped"]
+        self.assertFalse(probs, r)
+
+    def test_gdscript_comment_string_ignored(self):
+        self.w("a.gd", 'extends Node\n# var x = 1\nvar s: String = "var y = 2"\nfunc foo() -> void:\n\tpass\n')
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.gd" and p["kind"] == "untyped"]
+        self.assertFalse(probs, r)
+
+    @unittest.skipUnless(_have("ruff"), "ruff not installed")
+    def test_python_unannotated_param_and_return(self):
+        self.w("a.py", "def foo(x):\n    return x\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "untyped"]
+        self.assertTrue(probs, r)
+
+    def test_python_unannotated_module_and_class_var(self):
+        self.w("a.py", "X = 1\nclass C:\n    y = 2\n")
+        r = deadcode.check(self.root)
+        names = {(p["name"], p["kind"]) for p in r["problems"] if p["file"] == "a.py"}
+        self.assertIn(("X", "untyped"), names)
+        self.assertIn(("y", "untyped"), names)
+
+    @unittest.skipUnless(_have("ruff"), "ruff not installed")
+    def test_python_annotated_locals_not_required(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    y = x + 1\n    return y\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "untyped"]
+        self.assertFalse(probs, r)
+
+    @unittest.skipUnless(_have("mypy"), "mypy not installed")
+    def test_python_wrong_hint_caught_by_mypy(self):
+        self.w("a.py", "def foo(x: int) -> str:\n    return x\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "untyped" and p["tool"] == "mypy"]
+        self.assertTrue(probs, r)
+
+    def test_ts_untyped_const_refused_and_typed_passes(self):
+        self.w("a.ts", "const n = 5;\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.ts" and p["kind"] == "untyped" and p["name"] == "n"]
+        self.assertTrue(probs, r)
+        self.w("b.ts", "const n: number = 5;\n")
+        r2 = deadcode.check(self.root)
+        probs2 = [p for p in r2["problems"] if p["file"] == "b.ts" and p["kind"] == "untyped" and p["name"] == "n"]
+        self.assertFalse(probs2, r2)
+
+    def test_ts_untyped_arrow_param(self):
+        self.w("a.ts", "const f = (x) => x;\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.ts" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+
+    def test_rust_untyped_let(self):
+        self.w("a.rs", "fn main() {\n    let x = 5;\n}\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.rs" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+        self.w("b.rs", "fn main() {\n    let x: i32 = 5;\n}\n")
+        r2 = deadcode.check(self.root)
+        probs2 = [p for p in r2["problems"] if p["file"] == "b.rs" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertFalse(probs2, r2)
+
+    def test_go_short_decl_refused(self):
+        self.w("a.go", "package main\nfunc main() {\n    x := 5\n    _ = x\n}\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.go" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+
+    def test_csharp_var_refused(self):
+        self.w("A.cs", "class A { void M() { var x = 5; } }\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "A.cs" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+
+    def test_kotlin_val_untyped_refused(self):
+        self.w("A.kt", "fun main() {\n    val x = 5\n}\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "A.kt" and p["kind"] == "untyped" and p["name"] == "x"]
+        self.assertTrue(probs, r)
+
+    def test_plain_js_untouched(self):
+        self.w("a.js", "const n = 5;\nfunction f(x) { return x; }\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.js" and p["kind"] == "untyped"]
+        self.assertFalse(probs, r)
+
+    def test_keep_list_drops_untyped_name(self):
+        self.w("a.gd", "extends Node\nvar x = 5\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "untyped" and p["name"] == "x" for p in r["problems"]))
+        (self.root / ".glance-keep").write_text("x\n")
+        r2 = deadcode.check(self.root)
+        self.assertFalse(any(p["kind"] == "untyped" and p["name"] == "x" for p in r2["problems"]))
+
+    def test_gate_refuses_untyped_then_allows_after_fix(self):
+        self.w("a.gd", "extends Node\nvar x = 5\n")
+        ctx = self.ctx()
+        text, err = tools.run(ctx, "bash", {"command": "python3 -c 'pass'"})
+        self.assertTrue(err)
+        self.assertIn("Refused:", text)
+        self.assertIn("untyped", text.lower())
+        self.w("a.gd", "extends Node\nvar Value: int = 5\n")
+        text2, err2 = tools.run(ctx, "bash", {"command": "python3 -c 'pass'"})
+        self.assertNotIn("Refused: the code has syntax errors, dead code, or untyped/naming/layout problems.", text2)
+
+    # --- naming ---
+
+    def test_python_naming_local_bad_and_good(self):
+        self.w("a.py", "def foo() -> int:\n    Bad_Name = 1\n    return Bad_Name\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "Bad_Name" for p in r["problems"]), r)
+        self.w("b.py", "def foo() -> int:\n    goodName = 1\n    return goodName\n")
+        r2 = deadcode.check(self.root)
+        self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "naming" for p in r2["problems"]), r2)
+
+    def test_python_global_and_constant_naming(self):
+        self.w("a.py", "bad_global: int = 1\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "bad_global" for p in r["problems"]), r)
+        self.w("b.py", "GoodGlobal: int = 1\nMAX_SIZE: int = 1\n")
+        r2 = deadcode.check(self.root)
+        self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "naming" for p in r2["problems"]), r2)
+
+    def test_python_member_self_bad(self):
+        self.w("a.py", "class C:\n    def __init__(self) -> None:\n        self.max_size = 1\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "max_size" for p in r["problems"]), r)
+
+    def test_python_reassigned_constant_fails(self):
+        self.w("a.py", "MAX_SIZE: int = 1\nMAX_SIZE = 2\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "MAX_SIZE" and "reassigned" in p["what"] for p in r["problems"]), r)
+
+    def test_leading_underscore_param_allowed_and_keyword_arg_not_reported(self):
+        self.w("a.py", "def foo(_unused: int) -> int:\n    return 1\n\nfoo(_unused=1)\n")
+        r = deadcode.check(self.root)
+        self.assertFalse(any(p["kind"] == "naming" and p["name"] == "_unused" for p in r["problems"]), r)
+
+    # --- goto ---
+
+    def test_goto_c_refused(self):
+        self.w("a.c", "int main() { goto end; end: return 0; }\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "goto" and p["file"] == "a.c" for p in r["problems"]), r)
+
+    def test_goto_go_refused(self):
+        self.w("a.go", "package main\nfunc main() {\n\tgoto End\nEnd:\n\treturn\n}\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "goto" and p["file"] == "a.go" for p in r["problems"]), r)
+
+    def test_goto_lua_refused(self):
+        self.w("a.lua", "goto done\n::done::\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "goto" and p["file"] == "a.lua" for p in r["problems"]), r)
+
+    def test_goto_batch_refused(self):
+        self.w("a.bat", "@echo off\nGOTO end\n:end\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "goto" and p["file"] == "a.bat" for p in r["problems"]), r)
+
+    def test_goto_in_comment_or_string_not_reported(self):
+        self.w("a.c", 'int main() { /* goto end */ char *s = "goto end"; return 0; }\n')
+        r = deadcode.check(self.root)
+        self.assertFalse(any(p["kind"] == "goto" and p["file"] == "a.c" for p in r["problems"]), r)
+
+    def test_python_variable_named_goto_not_reported(self):
+        self.w("a.py", "goto: int = 1\nprint(goto)\n")
+        r = deadcode.check(self.root)
+        self.assertFalse(any(p["kind"] == "goto" for p in r["problems"]), r)
+
+    # --- length ---
+
+    def test_python_long_function_refused_and_short_passes(self):
+        body = "".join(f"    x{i}: int = {i}\n" for i in range(45))
+        self.w("long.py", f"def big() -> int:\n{body}    return 0\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "too long" and p["name"] == "big" for p in r["problems"]), r)
+        body2 = "".join(f"    x{i}: int = {i}\n" for i in range(5))
+        self.w("short.py", f"def small() -> int:\n{body2}    return 0\n")
+        r2 = deadcode.check(self.root)
+        self.assertFalse(any(p["file"] == "short.py" and p["kind"] == "too long" for p in r2["problems"]), r2)
+
+    def test_python_long_function_comments_not_counted(self):
+        body = "".join(f"    # comment {i}\n" for i in range(50))
+        body += "    x: int = 1\n    return x\n"
+        self.w("a.py", f"def foo() -> int:\n{body}")
+        r = deadcode.check(self.root)
+        self.assertFalse(any(p["kind"] == "too long" and p["name"] == "foo" for p in r["problems"]), r)
+
+    # --- layout ---
+
+    def test_layout_comma_space(self):
+        self.w("a.py", "def f(a: int,b: int) -> int:\n    return a+b\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "layout" and p["file"] == "a.py" and "comma" in p["what"] for p in r["problems"]), r)
+        self.w("b.py", "def f(a: int, b: int) -> int:\n    return a + b\n")
+        r2 = deadcode.check(self.root)
+        self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "layout" and "comma" in p["what"] for p in r2["problems"]), r2)
 
 if __name__ == "__main__":
     unittest.main()

@@ -230,17 +230,27 @@ def delete_role(role_id: str) -> None:
 # --- Projects ---
 
 
+def _validate_max_function_lines(n):
+    if n is None:
+        return 40
+    if not isinstance(n, int) or isinstance(n, bool) or n < 5 or n > 500:
+        raise OrgError("max_function_lines must be an integer between 5 and 500")
+    return n
+
+
 def create_project(
     name: str,
     description: str = "",
     root: str = "",
     tests: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
     dead_code_gate: bool = True,
+    max_function_lines: int = 40,
 ) -> dict[str, Any]:
     name = _validate_name(name)
     description = _validate_description(description)
     root = root.strip()
     validated_tests = _validate_tests(list(tests))
+    max_function_lines = _validate_max_function_lines(max_function_lines)
     with LOCK:
         load()
         pid = _new_id("p")
@@ -252,6 +262,7 @@ def create_project(
             "tests": validated_tests,
             "last_test": None,
             "dead_code_gate": bool(dead_code_gate),
+            "max_function_lines": max_function_lines,
         }
         _org["projects"][pid] = project
         save()
@@ -265,6 +276,7 @@ def update_project(
     root: str | None = None,
     tests: list[dict[str, str]] | None = None,
     dead_code_gate: bool | None = None,
+    max_function_lines: int | None = None,
 ) -> dict[str, Any]:
     with LOCK:
         load()
@@ -281,6 +293,8 @@ def update_project(
             project["tests"] = _validate_tests(tests)
         if dead_code_gate is not None:
             project["dead_code_gate"] = bool(dead_code_gate)
+        if max_function_lines is not None:
+            project["max_function_lines"] = _validate_max_function_lines(max_function_lines)
         save()
         return project
 
