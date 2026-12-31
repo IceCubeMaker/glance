@@ -48,8 +48,9 @@ def signatures(text: str) -> dict[str, str]:
             name = m.group(1)
             joined, depth = "", 0
             while i < len(lines):   # the header ends at the ":" that closes all brackets
-                joined += "\n" + lines[i]
-                depth += sum({"(": 1, ")": -1, "[": 1, "]": -1, "{": 1, "}": -1}.get(ch, 0) for ch in lines[i])
+                code = lines[i].split("#", 1)[0]   # a comment never counts towards the header
+                joined += "\n" + code
+                depth += sum({"(": 1, ")": -1, "[": 1, "]": -1, "{": 1, "}": -1}.get(ch, 0) for ch in code)
                 i += 1
                 if depth <= 0 and joined.rstrip().endswith(":"):
                     break

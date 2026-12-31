@@ -44,6 +44,9 @@ law double_add:
       something"""
         self.assertEqual(law_names(text), [])
 
+    def test_trailing_space_after_law_name(self):
+        self.assertEqual(law_names("law  a:\n  {x}\n"), ["a"])
+
 
 class TestSignatures(unittest.TestCase):
     def test_basic(self):
@@ -81,7 +84,7 @@ class TestContractViolations(unittest.TestCase):
         real = """def double(
   x: Bool
 ) -> Bool:
-  ?TODO"""   # also split over lines: the first lines of both headers are equal
+  ?TODO"""  # also split over lines: the first lines of both headers are equal
         violations = contract_violations(contract, real)
         # Check that the violation message contains the expected text
         self.assertTrue(
@@ -114,7 +117,7 @@ def double(x: Nat) -> Nat:
         real = """def double(
   x: Bool
 ) -> Bool:
-  ?TODO"""   # also split over lines: the first lines of both headers are equal
+  ?TODO"""  # also split over lines: the first lines of both headers are equal
         violations = contract_violations(contract, real)
         self.assertTrue(
             any(v for v in violations), f"Expected violations, got {violations!r}"
@@ -371,6 +374,18 @@ class TestParserEdges(unittest.TestCase):
         self.assertEqual(list(signatures(contract)), ["merge"])
         self.assertEqual(len(contract_violations(contract, real)), 1)
 
+    def test_comments_in_headers_do_not_count(self):
+        contract = "def f(a: Nat) -> Nat:\n  ?TODO\n\ndef g(b: Nat) -> Nat:\n  ?TODO\n"
+        real = ("def f(a: Nat) -> Nat: # note (see g\n  a\n\n"
+                "def g(  # the input (\n  b: Nat) -> Nat:\n  b\n")
+        self.assertEqual(contract_violations(contract, real), [])
+        self.assertEqual(len(contract_violations(contract, real.replace("b: Nat)", "b: Bool)"))), 1)
+
+    def test_unclosed_header_fails_closed(self):
+        contract = "def f(a: Nat) -> Nat:\n  ?TODO\ndef g(b: Nat) -> Nat:\n  ?TODO\n"
+        real = "def f(a: Nat -> Nat:\n  a\ndef g(b: Nat) -> Nat:\n  b\n"
+        self.assertIn("missing def 'g' in real", contract_violations(contract, real))
+
     def test_blank_line_inside_a_law_is_part_of_it(self):
         old = "law a:\n  for x: Nat\n\n  {x == x : Nat}\n"
         new = "law a:\n  for x: Nat\n\n  {True == True : Bool}\n"
@@ -396,11 +411,17 @@ class TestGate(unittest.TestCase):
         self.assertEqual(gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0), [])
 
     def test_failing_proofs_block(self):
-        self.assertIn("proofs do not check", gate(self.ws, self.project, "SOME PROOFS FAIL\n", 1))
+        self.assertIn(
+            "proofs do not check", gate(self.ws, self.project, "SOME PROOFS FAIL\n", 1)
+        )
 
     def test_laws_import_swapped_for_a_fake(self):
         laws = self.project / "LAWS.bend"
-        laws.write_text(laws.read_text().replace("import ./api.bend as Api", "import ./fake.bend as Api"))
+        laws.write_text(
+            laws.read_text().replace(
+                "import ./api.bend as Api", "import ./fake.bend as Api"
+            )
+        )
         self.assertEqual(len(laws_intact(self.ws, self.project)), 1)
         self.assertTrue(gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0))
 
@@ -408,15 +429,22 @@ class TestGate(unittest.TestCase):
         laws = self.project / "LAWS.bend"
         laws.unlink()
         self.assertEqual(len(laws_intact(self.ws, self.project)), 1)
-        laws.symlink_to(self.ws / "LAWS.bend")   # same bytes behind it, still refused
+        laws.symlink_to(self.ws / "LAWS.bend")  # same bytes behind it, still refused
         self.assertEqual(len(laws_intact(self.ws, self.project)), 1)
 
     def test_changed_contract_blocks(self):
         api = self.project / "api.bend"
-        api.write_text(api.read_text().replace("def double(x: Nat) -> Nat:", "def double(x: Nat) -> Bool:"))
+        api.write_text(
+            api.read_text().replace(
+                "def double(x: Nat) -> Nat:", "def double(x: Nat) -> Bool:"
+            )
+        )
         self.assertTrue(gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0))
         api.unlink()
-        self.assertIn("api.bend missing in the project", gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0))
+        self.assertIn(
+            "api.bend missing in the project",
+            gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0),
+        )
 
     def test_law_name_spacing(self):
         self.assertEqual(law_names("law  a :\n  {x}\n"), ["a"])
