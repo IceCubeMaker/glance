@@ -1106,20 +1106,20 @@ function modelEditor(box, models, providers, onChange) {
       const list = (p && Array.isArray(p.models)) ? p.models : [];
       const inList = !r.model || list.includes(r.model);
       return `<div class="mrow" data-i="${i}">
-        <select class="mprov">${provHtml(r.provider)}</select>
-        <select class="mmodel">${optHtml(list)}<option value="${OTHER}"${inList ? "" : " selected"}>Other…</option></select>
-        <input class="mother" placeholder="model id" value="${esc(inList ? "" : r.model)}" ${inList ? "hidden" : ""}>
-        <button type="button" class="mini mrefresh" data-refresh title="Refresh available models">↻</button>
-        <span class="mctrl">
-          <button type="button" class="mini" data-mv="up" title="Higher priority">↑</button>
+        <div class="mfield"><span class="mlab">Provider</span><select class="mprov">${provHtml(r.provider)}</select></div>
+        <div class="mfield"><span class="mlab">Model</span><select class="mmodel">${optHtml(list)}<option value="${OTHER}"${inList ? "" : " selected"}>Custom model ID…</option></select></div>
+        <input class="mother" placeholder="Custom model ID" value="${esc(inList ? "" : r.model)}" ${inList ? "hidden" : ""}>
+        <div class="macts">
+          <button type="button" class="mini mrefresh" data-refresh title="Refresh model list">Refresh models</button>
+          ${rows.length > 1 ? `<button type="button" class="mini" data-mv="up" title="Higher priority">↑</button>
           <button type="button" class="mini" data-mv="down" title="Lower priority">↓</button>
-          <button type="button" class="mini" data-mv="del" title="Remove">✕</button>
-        </span>
+          <button type="button" class="mini" data-mv="del" title="Remove fallback">Remove</button>` : ""}
+        </div>
       </div>`;
     };
-    box.innerHTML = rows.map((r, i) => rowHtml(r, i)).join("") +
-      `<button type="button" class="mini" data-add>+ fallback model</button>
-      <div class="hint">Tried top to bottom: when one fails, the next one is used.</div>`;
+    box.innerHTML = `<div class="mrows">${rows.map((r, i) => rowHtml(r, i)).join("")}</div>
+      <div class="mfoot"><button type="button" class="mini" data-add>+ Add fallback model</button>
+      <span class="hint">If the first model fails, Glance tries the next one.</span></div>`;
     rows.forEach((_, i) => {
       const row = box.querySelector(`.mrow[data-i="${i}"]`);
       if (!row) return;
@@ -1136,7 +1136,7 @@ function modelEditor(box, models, providers, onChange) {
         rows[i].provider = sel.value;
         const p = provByName.get(sel.value);
         const list = (p && Array.isArray(p.models)) ? p.models : [];
-        if (list.length && !list.includes(rows[i].model)) rows[i].model = list[0] || "";
+        rows[i].model = list.length ? (list.includes(rows[i].model) ? rows[i].model : list[0]) : "";
         render(); commit();
       };
     });
@@ -1144,8 +1144,8 @@ function modelEditor(box, models, providers, onChange) {
       sel.onchange = () => {
         const row = sel.closest(".mrow"), i = +row.dataset.i;
         const inp = row.querySelector(".mother");
-        if (sel.value === OTHER) { if (inp) { inp.hidden = false; inp.focus(); } }
-        else { rows[i].model = sel.value; if (inp) { inp.hidden = true; inp.value = ""; } render(); commit(); }
+        if (sel.value === OTHER) { if (inp) { inp.hidden = false; inp.focus(); } return; }
+        rows[i].model = sel.value; if (inp) { inp.hidden = true; inp.value = ""; } commit();
       };
     });
     box.querySelectorAll(".mother").forEach(inp => {
@@ -1158,7 +1158,7 @@ function modelEditor(box, models, providers, onChange) {
     box.querySelectorAll("[data-refresh]").forEach(b => b.onclick = async () => {
       const row = b.closest(".mrow"), i = +row.dataset.i;
       const name = rows[i].provider;
-      b.disabled = true; b.textContent = "…";
+      b.disabled = true; b.textContent = "Loading…";
       try {
         const r = await fetch("/api/provider-models?name=" + encodeURIComponent(name));
         const data = await r.json();

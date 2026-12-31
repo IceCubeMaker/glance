@@ -644,3 +644,14 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
   #agent-panel input[type=checkbox] { width: 24px; height: 24px; }
   #agent-list .close { opacity: 1; }   /* no hover on touch */
 }
+
+/* model editor */
+.mrows { display: flex; flex-direction: column; gap: 10px; }
+.mrow { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 10px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--bg) 55%, transparent); }
+.mfield { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mlab { font-size: 11px; color: var(--dim); }
+.mrow select, .mrow input { width: 100%; }
+.mother { grid-column: 1 / -1; }
+.macts { grid-column: 1 / -1; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.mfoot { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+.mfoot .hint { color: var(--dim); font-size: 11px; }
