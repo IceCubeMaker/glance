@@ -1243,12 +1243,59 @@ function absPath(t) {
   const root = S.meta.root || "/";
   return (t.startsWith("/") ? t : root.replace(/\/$/, "") + "/" + t.replace(/^\.\//, ""));
 }
+async function loadEditorFile(path) {
+  const st = document.getElementById('editor-status');
+  const ta = document.getElementById('editor-text');
+  const inp = document.getElementById('editor-path');
+  if (!path) return;
+  if (inp) inp.value = path;
+  if (st) st.textContent = 'Loading…';
+  try {
+    const r = await fetch('/api/file?path=' + encodeURIComponent(path));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'failed to load');
+    if (ta) ta.value = d.text || '';
+    if (st) st.textContent = `Opened ${d.path}`;
+  } catch (e) {
+    if (st) st.textContent = `Error: ${e.message || e}`;
+  }
+}
+
+async function saveEditorFile() {
+  const st = document.getElementById('editor-status');
+  const ta = document.getElementById('editor-text');
+  const inp = document.getElementById('editor-path');
+  const path = inp ? inp.value.trim() : '';
+  if (!path) { if (st) st.textContent = 'Missing file path.'; return; }
+  if (st) st.textContent = 'Saving…';
+  try {
+    const r = await post('/api/file', {path, text: ta ? ta.value : ''});
+    if (!r.ok) throw new Error((r.data && r.data.error) || 'failed to save');
+    if (st) st.textContent = `Saved ${r.data.path || path}`;
+  } catch (e) {
+    if (st) st.textContent = `Error: ${e.message || e}`;
+  }
+}
+
+function setupEditor() {
+  const openBtn = document.getElementById('editor-open');
+  const saveBtn = document.getElementById('editor-save');
+  const inp = document.getElementById('editor-path');
+  if (openBtn) openBtn.onclick = () => loadEditorFile(inp ? inp.value.trim() : '');
+  if (saveBtn) saveBtn.onclick = () => saveEditorFile();
+  if (inp) inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); loadEditorFile(inp.value.trim()); } };
+}
+
 function openFile(path) {
   const evs = S.events.filter(e => e.phase === "start" && absPath(e.target) && inside(absPath(e.target), path));
   showDrawer(iconSvg("explore", "k-explore"), path,
     evs.length ? `<p>${evs.map(e => `<span class="ev k-${kindOf(e)}" style="display:inline-grid" data-seq="${e.seq}" title="${esc(e.target)}">${iconSvg(e.icon)}</span>`).join("")}</p>`
       : `<p class="hint">This agent has not touched it.</p>`);
   $("#drawer").querySelectorAll("[data-seq]").forEach(n => n.onclick = () => openEvent(S.events.find(e => e.seq === +n.dataset.seq)));
+  // also load into editor for text editing
+  loadEditorFile(path);
+  const edTab = document.querySelector('.rptab[data-rtab="editor"]');
+  if (edTab) edTab.click();
 }
 
 function openEvent(ev) {
@@ -1805,10 +1852,7 @@ function setupRightTabs() {
     if (!btn) return;
     const tab = btn.dataset.rtab;
     wrap.querySelectorAll('.rptab').forEach(b => b.classList.toggle('on', b === btn));
-    const insp = document.getElementById('rtab-inspector');
-    const out = document.getElementById('rtab-output');
-    if (insp) insp.hidden = tab !== 'inspector';
-    if (out) out.hidden = tab !== 'output';
+    wrap.querySelectorAll('.rtab-pane[id^="rtab-"]').forEach(p => { p.hidden = p.id !== `rtab-${tab}`; });
     if (tab === 'output') renderOutput();
   });
 }
@@ -1848,5 +1892,6 @@ function renderOutput() {
 const _renderOutputHooked = true;
 function render() { _renderInner(); try { renderOutput(); } catch (e) { console.error(e); } }
 setupRightTabs();
+setupEditor();
 setupOrg();
 boot();

@@ -73,6 +73,7 @@
     <div class="rpanel-tabs" aria-label="Right panel tabs">
       <button class="rptab on" data-rtab="inspector" type="button">Inspector</button>
       <button class="rptab" data-rtab="output" type="button">Output</button>
+      <button class="rptab" data-rtab="editor" type="button">Editor</button>
     </div>
     <div id="rtab-inspector" class="rtab-pane">
       <div id="agent-panel" hidden></div>
@@ -80,6 +81,17 @@
     </div>
     <div id="rtab-output" class="rtab-pane" hidden>
       <div id="agent-output" class="agent-output"><p class="muted">Select an agent to see its output.</p></div>
+    </div>
+    <div id="rtab-editor" class="rtab-pane" hidden>
+      <div class="editor-wrap">
+        <div class="editor-bar">
+          <input id="editor-path" placeholder="File path..." spellcheck="false">
+          <button id="editor-open" type="button" class="mini">Open</button>
+          <button id="editor-save" type="button" class="mini">Save</button>
+        </div>
+        <div id="editor-status" class="editor-status muted">No file open.</div>
+        <textarea id="editor-text" spellcheck="false" placeholder="Open a file to edit..."></textarea>
+      </div>
     </div>
   </aside>
   <section id="tiles"></section>

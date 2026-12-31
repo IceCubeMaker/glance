@@ -672,3 +672,11 @@ body.snap *, body.snap *::before, body.snap *::after { animation: none !importan
 .sorg-seat .role { color:var(--accent2); }
 .sorg-seat .agent { color:var(--fg); text-align:right; }
 .sorg-empty { font-size:11px; color:var(--dim); padding:2px 0; }
+
+/* editor */
+.editor-wrap { display:flex; flex-direction:column; height:100%; min-height:320px; gap:8px; padding:8px; }
+.editor-bar { display:flex; gap:8px; align-items:center; }
+#editor-path { flex:1; min-width:0; font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.editor-status { font-size:11px; color:var(--dim); min-height:1.2em; }
+#editor-text { flex:1; min-height:420px; width:100%; resize:vertical; border:1px solid var(--border); border-radius:10px; background: color-mix(in srgb, var(--bg) 70%, black); color:var(--fg); padding:12px; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size:2; }
+#editor-text:focus { outline:1px solid color-mix(in srgb, var(--accent) 60%, white); border-color: color-mix(in srgb, var(--accent) 60%, white); }
