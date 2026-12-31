@@ -32,6 +32,19 @@
     },
     "context": 128000
   },
+  "opencode": {
+    "label": "OpenCode Zen",
+    "api": "openai",
+    "base_url": "https://opencode.ai/zen/v1",
+    "key": "",
+    "models": [
+      "muse-ember-1.1-free",
+      "flint-v1.1-free",
+      "crux-alpha-free",
+      "big-pickle",
+      "minimax-m3.1-flash"
+    ]
+  },
   "anthropic": {
     "label": "Anthropic",
     "api": "anthropic",
@@ -95,6 +108,8 @@
     "tools": false,
     "timeout": 600,
     "context": 8000,
-    "extra": {"temperature": 0.2}
+    "extra": {
+      "temperature": 0.2
+    }
   }
 }
