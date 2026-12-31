@@ -1093,24 +1093,38 @@ async function post(path, body, timeout = 60000) {
 let PROVIDERS = [];
 let modelSaves = Promise.resolve();   // the agent panel's model changes, saved one after another
 function modelEditor(box, models, providers, onChange) {
-  const OTHER = "__other__";
   let rows = models.map(m => ({provider: m.provider, model: m.model || ""}));
   const provByName = new Map(providers.map(p => [p.name, p]));
-  const optHtml = list => list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  const fetched = new Set();
+  const optHtml = (list, cur) => {
+    const items = Array.isArray(list) ? [...list] : [];
+    if (cur && !items.includes(cur)) items.unshift(cur);
+    return items.map(m => `<option value="${esc(m)}"${m===cur?" selected":""}>${esc(m)}</option>`).join("");
+  };
   const provHtml = sel => (provByName.has(sel) ? "" : `<option value="${esc(sel)}" selected>${esc(sel)} (not available here)</option>`)
     + providers.map(p => `<option value="${esc(p.name)}"${p.name === sel ? " selected" : ""}>${esc(p.label)}${p.has_key ? "" : " (no key)"}</option>`).join("");
   const commit = () => { onChange(rows.map(r => ({provider: r.provider, model: r.model}))); };
+  const ensureModels = async (name) => {
+    if (!name || fetched.has(name)) return false;
+    fetched.add(name);
+    try {
+      const r = await fetch("/api/provider-models?name=" + encodeURIComponent(name));
+      const data = await r.json();
+      const list = Array.isArray(data.models) ? data.models : [];
+      const p = provByName.get(name);
+      if (p && list.length) p.models = list;
+      return list.length > 0;
+    } catch (e) { return false; }
+  };
   const render = () => {
     const rowHtml = (r, i) => {
       const p = provByName.get(r.provider);
       const list = (p && Array.isArray(p.models)) ? p.models : [];
-      const inList = !r.model || list.includes(r.model);
       return `<div class="mrow" data-i="${i}">
         <div class="mfield"><span class="mlab">Provider</span><select class="mprov">${provHtml(r.provider)}</select></div>
-        <div class="mfield"><span class="mlab">Model</span><select class="mmodel">${optHtml(list)}<option value="${OTHER}"${inList ? "" : " selected"}>Custom model ID…</option></select></div>
-        <input class="mother" placeholder="Custom model ID" value="${esc(inList ? "" : r.model)}" ${inList ? "hidden" : ""}>
+        <div class="mfield"><span class="mlab">Model</span><select class="mmodel">${optHtml(list, r.model)}</select></div>
         <div class="macts">
-          <button type="button" class="mini mrefresh" data-refresh title="Refresh model list">Refresh models</button>
+          <button type="button" class="mini mrefresh" data-refresh title="Reload model list">Reload models</button>
           ${rows.length > 1 ? `<button type="button" class="mini" data-mv="up" title="Higher priority">↑</button>
           <button type="button" class="mini" data-mv="down" title="Lower priority">↓</button>
           <button type="button" class="mini" data-mv="del" title="Remove fallback">Remove</button>` : ""}
@@ -1119,54 +1133,37 @@ function modelEditor(box, models, providers, onChange) {
     };
     box.innerHTML = `<div class="mrows">${rows.map((r, i) => rowHtml(r, i)).join("")}</div>
       <div class="mfoot"><button type="button" class="mini" data-add>+ Add fallback model</button>
-      <span class="hint">If the first model fails, Glance tries the next one.</span></div>`;
-    rows.forEach((_, i) => {
-      const row = box.querySelector(`.mrow[data-i="${i}"]`);
-      if (!row) return;
-      const p = provByName.get(rows[i].provider);
-      const list = (p && Array.isArray(p.models)) ? p.models : [];
-      const ms = row.querySelector(".mmodel");
-      if (ms) ms.value = (rows[i].model && list.includes(rows[i].model)) ? rows[i].model : OTHER;
-      const inp = row.querySelector(".mother");
-      if (inp) inp.value = rows[i].model || "";
-    });
+      <span class="hint">Pick a provider and model. If the first fails, Glance tries the next one.</span></div>`;
     box.querySelectorAll(".mprov").forEach(sel => {
-      sel.onchange = () => {
+      sel.onchange = async () => {
         const row = sel.closest(".mrow"), i = +row.dataset.i;
         rows[i].provider = sel.value;
         const p = provByName.get(sel.value);
-        const list = (p && Array.isArray(p.models)) ? p.models : [];
-        rows[i].model = list.length ? (list.includes(rows[i].model) ? rows[i].model : list[0]) : "";
+        let list = (p && Array.isArray(p.models)) ? p.models : [];
+        if (list.length) rows[i].model = list.includes(rows[i].model) ? rows[i].model : list[0];
         render(); commit();
+        await ensureModels(sel.value);
+        const p2 = provByName.get(sel.value);
+        const list2 = (p2 && Array.isArray(p2.models)) ? p2.models : [];
+        if (list2.length) {
+          if (!list2.includes(rows[i].model)) rows[i].model = list2[0];
+          render(); commit();
+        }
       };
     });
     box.querySelectorAll(".mmodel").forEach(sel => {
       sel.onchange = () => {
         const row = sel.closest(".mrow"), i = +row.dataset.i;
-        const inp = row.querySelector(".mother");
-        if (sel.value === OTHER) { if (inp) { inp.hidden = false; inp.focus(); } return; }
-        rows[i].model = sel.value; if (inp) { inp.hidden = true; inp.value = ""; } commit();
-      };
-    });
-    box.querySelectorAll(".mother").forEach(inp => {
-      inp.onchange = () => {
-        const row = inp.closest(".mrow"), i = +row.dataset.i;
-        rows[i].model = inp.value.trim();
+        rows[i].model = sel.value;
         commit();
       };
     });
     box.querySelectorAll("[data-refresh]").forEach(b => b.onclick = async () => {
       const row = b.closest(".mrow"), i = +row.dataset.i;
       const name = rows[i].provider;
+      fetched.delete(name);
       b.disabled = true; b.textContent = "Loading…";
-      try {
-        const r = await fetch("/api/provider-models?name=" + encodeURIComponent(name));
-        const data = await r.json();
-        const list = Array.isArray(data.models) ? data.models : [];
-        const p = provByName.get(name);
-        if (p) p.models = list;
-        if (list.length && !list.includes(rows[i].model)) rows[i].model = list[0];
-      } catch (e) { /* keep existing list */ }
+      await ensureModels(name);
       render(); commit();
     });
     box.querySelectorAll("[data-mv]").forEach(b => b.onclick = () => {
@@ -1177,15 +1174,33 @@ function modelEditor(box, models, providers, onChange) {
       render(); commit();
     });
     const add = box.querySelector("[data-add]");
-    if (add) add.onclick = () => {
+    if (add) add.onclick = async () => {
       if (!providers.length) return;
-      const p = provByName.get(providers[0].name);
+      const name = providers[0].name;
+      const p = provByName.get(name);
       const list = (p && Array.isArray(p.models)) ? p.models : [];
-      rows.push({provider: providers[0].name, model: list.length ? list[0] : ""});
+      rows.push({provider: name, model: list.length ? list[0] : ""});
       render(); commit();
+      await ensureModels(name);
+      const p2 = provByName.get(name);
+      const list2 = (p2 && Array.isArray(p2.models)) ? p2.models : [];
+      const last = rows[rows.length-1];
+      if (last && last.provider === name && list2.length && !list2.includes(last.model)) { last.model = list2[0]; render(); commit(); }
     };
   };
   render();
+  // Auto-load full model lists for selected providers.
+  (async () => {
+    const names = [...new Set(rows.map(r => r.provider).filter(Boolean))];
+    let changed = false;
+    for (const name of names) {
+      const before = ((provByName.get(name) || {}).models || []).length;
+      await ensureModels(name);
+      const after = ((provByName.get(name) || {}).models || []).length;
+      if (after !== before) changed = true;
+    }
+    if (changed) render();
+  })();
   return {get: () => rows.map(r => ({provider: r.provider, model: r.model}))};
 }
 async function setupControls() {
