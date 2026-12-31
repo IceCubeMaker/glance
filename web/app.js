@@ -1103,15 +1103,18 @@ function modelEditor(box, models, providers, onChange) {
   const render = () => {
     const rowHtml = (r, i) => {
       const p = provByName.get(r.provider);
-      const listed = p ? p.models : [];
-      const other = !(r.model && listed.includes(r.model));
+      const list = (p && Array.isArray(p.models)) ? p.models : [];
+      const inList = !r.model || list.includes(r.model);
       return `<div class="mrow" data-i="${i}">
         <select class="mprov">${provHtml(r.provider)}</select>
-        <select class="mmodel">${optHtml(listed)}<option value="${OTHER}"${other ? " selected" : ""}>Other…</option></select>
-        ${other ? `<input class="mother" placeholder="exact model id">` : ""}
-        <button type="button" class="mini" data-mv="up"${i === 0 ? " disabled" : ""}>↑</button>
-        <button type="button" class="mini" data-mv="down"${i === rows.length - 1 ? " disabled" : ""}>↓</button>
-        <button type="button" class="mini" data-mv="del"${rows.length === 1 ? " disabled" : ""}>✕</button>
+        <select class="mmodel">${optHtml(list)}<option value="${OTHER}"${inList ? "" : " selected"}>Other…</option></select>
+        <input class="mother" placeholder="model id" value="${esc(inList ? "" : r.model)}" ${inList ? "hidden" : ""}>
+        <button type="button" class="mini mrefresh" data-refresh title="Refresh available models">↻</button>
+        <span class="mctrl">
+          <button type="button" class="mini" data-mv="up" title="Higher priority">↑</button>
+          <button type="button" class="mini" data-mv="down" title="Lower priority">↓</button>
+          <button type="button" class="mini" data-mv="del" title="Remove">✕</button>
+        </span>
       </div>`;
     };
     box.innerHTML = rows.map((r, i) => rowHtml(r, i)).join("") +
@@ -1121,8 +1124,9 @@ function modelEditor(box, models, providers, onChange) {
       const row = box.querySelector(`.mrow[data-i="${i}"]`);
       if (!row) return;
       const p = provByName.get(rows[i].provider);
+      const list = (p && Array.isArray(p.models)) ? p.models : [];
       const ms = row.querySelector(".mmodel");
-      if (ms) ms.value = (rows[i].model && (p ? p.models : []).includes(rows[i].model)) ? rows[i].model : OTHER;
+      if (ms) ms.value = (rows[i].model && list.includes(rows[i].model)) ? rows[i].model : OTHER;
       const inp = row.querySelector(".mother");
       if (inp) inp.value = rows[i].model || "";
     });
@@ -1130,23 +1134,40 @@ function modelEditor(box, models, providers, onChange) {
       sel.onchange = () => {
         const row = sel.closest(".mrow"), i = +row.dataset.i;
         rows[i].provider = sel.value;
-        const p = provByName.get(rows[i].provider);
-        rows[i].model = p && p.models.length ? p.models[0] : "";
+        const p = provByName.get(sel.value);
+        const list = (p && Array.isArray(p.models)) ? p.models : [];
+        if (list.length && !list.includes(rows[i].model)) rows[i].model = list[0] || "";
         render(); commit();
       };
     });
     box.querySelectorAll(".mmodel").forEach(sel => {
       sel.onchange = () => {
         const row = sel.closest(".mrow"), i = +row.dataset.i;
-        rows[i].model = sel.value === OTHER ? (row.querySelector(".mother") ? row.querySelector(".mother").value : "") : sel.value;
-        render(); commit();
+        const inp = row.querySelector(".mother");
+        if (sel.value === OTHER) { if (inp) { inp.hidden = false; inp.focus(); } }
+        else { rows[i].model = sel.value; if (inp) { inp.hidden = true; inp.value = ""; } render(); commit(); }
       };
     });
     box.querySelectorAll(".mother").forEach(inp => {
       inp.onchange = () => {
-        rows[+inp.closest(".mrow").dataset.i].model = inp.value;
-        render(); commit();
+        const row = inp.closest(".mrow"), i = +row.dataset.i;
+        rows[i].model = inp.value.trim();
+        commit();
       };
+    });
+    box.querySelectorAll("[data-refresh]").forEach(b => b.onclick = async () => {
+      const row = b.closest(".mrow"), i = +row.dataset.i;
+      const name = rows[i].provider;
+      b.disabled = true; b.textContent = "…";
+      try {
+        const r = await fetch("/api/provider-models?name=" + encodeURIComponent(name));
+        const data = await r.json();
+        const list = Array.isArray(data.models) ? data.models : [];
+        const p = provByName.get(name);
+        if (p) p.models = list;
+        if (list.length && !list.includes(rows[i].model)) rows[i].model = list[0];
+      } catch (e) { /* keep existing list */ }
+      render(); commit();
     });
     box.querySelectorAll("[data-mv]").forEach(b => b.onclick = () => {
       const row = b.closest(".mrow"), i = +row.dataset.i;
@@ -1159,7 +1180,8 @@ function modelEditor(box, models, providers, onChange) {
     if (add) add.onclick = () => {
       if (!providers.length) return;
       const p = provByName.get(providers[0].name);
-      rows.push({provider: providers[0].name, model: p && p.models.length ? p.models[0] : ""});
+      const list = (p && Array.isArray(p.models)) ? p.models : [];
+      rows.push({provider: providers[0].name, model: list.length ? list[0] : ""});
       render(); commit();
     };
   };

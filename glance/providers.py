@@ -164,6 +164,57 @@ def public_list():
     return out
 
 
+def fetch_models(name):
+    """Fetch available model ids from a configured provider (best effort)."""
+    cfg = load_config()
+    p = cfg.get(name)
+    if not isinstance(p, dict):
+        raise ValueError("unknown provider")
+    api = p.get("api", "openai")
+    if api == "claude-code":
+        return list(p.get("models", []))
+    base = (p.get("base_url") or "").rstrip("/")
+    key = _key(p, name)
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    urls = []
+    if base.endswith("/v1"):
+        urls.append(base + "/models")
+        urls.append(base[: -len("/v1")] + "/api/tags")  # ollama fallback
+    elif base:
+        urls.append(base + "/v1/models")
+        urls.append(base + "/models")
+        urls.append(base + "/api/tags")
+    seen = set()
+    out = []
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as r:
+                raw = r.read().decode("utf-8", "replace")
+            data = json.loads(raw)
+        except Exception:
+            continue
+        items = []
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            items = data["data"]
+        elif isinstance(data, dict) and isinstance(data.get("models"), list):
+            items = data["models"]
+        elif isinstance(data, list):
+            items = data
+        for item in items:
+            mid = item.get("id") or item.get("name") or item.get("model")
+            if isinstance(mid, str) and mid and mid not in seen:
+                seen.add(mid)
+                out.append(mid)
+        if out:
+            break
+    if not out:
+        out = list(p.get("models", []))
+    return out
+
+
 def _own_keys():
     try:
         keys = json.loads(KEYS_FILE.read_text())

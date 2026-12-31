@@ -256,6 +256,14 @@ class Handler(BaseHTTPRequestHandler):
             from glance import providers
 
             return self.send(200, providers.public_list())
+        if path == "/api/provider-models":
+            from glance import providers
+            name = query.get("name", [""])[0]
+            try:
+                models = providers.fetch_models(name)
+            except Exception as e:
+                return self.send(400, {"error": str(e)})
+            return self.send(200, {"name": name, "models": models})
         if path == "/api/org":
             from glance import agent, org
 
