@@ -6,6 +6,11 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }  /* author display rules (button {display:flex}) must not undo hidden */
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.35 system-ui, sans-serif; overflow: hidden; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { background: color-mix(in srgb, var(--panel) 60%, transparent); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; transition: border-color .12s ease, background .12s ease, color .12s ease; }
+button:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); background: var(--selection); }
+input, select, textarea { background: color-mix(in srgb, var(--bg) 85%, #000 15%); border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); }
 /* the app has its own grid container: elements browser extensions put into <body> cannot shift the layout */
 #app { position: fixed; inset: 0; display: grid; grid-template-columns: 250px 1fr; grid-template-rows: 52px 1fr; }
 /* controls and names, not reading matter: a select-all or a stray click must not paint them blue */
