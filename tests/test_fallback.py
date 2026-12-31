@@ -167,6 +167,20 @@ class Chains(unittest.TestCase):
         self.assertEqual(r._round("go"), ("done by claude", "ok"))
         self.assertEqual(a.calls, 1)                    # no in-turn retries while another model can take over
 
+    def test_the_fallback_under_claude_code_really_works_with_files(self):
+        cc = Fake("cc", engine="claude-code")
+        writer = Fake("w")
+        replies = [Reply(None, [{"id": "c1", "name": "write", "args": {"path": "out.txt", "content": "hello"}}]),
+                   Reply("wrote it")]
+        writer.chat = lambda messages, tools: replies.pop(0) if replies else Reply("done")
+        self.fakes.update(cc=cc, w=writer)
+        s = self.agent.start(str(self.root), None, None, None, "t", models=[{"provider": "cc"}, {"provider": "w"}])
+        r = self.agent.runners[s.id]
+        r._cc_round = lambda text: ("claude ended with an error", "error")
+        self.assertEqual(r._round("write hello to out.txt"), ("wrote it", "ok"))
+        self.assertEqual((self.root / "out.txt").read_text(), "hello")
+        self.assertTrue(any(e["kind"] == "write" for e in s.events))
+
     def test_only_claude_code_models_change_the_model_of_the_process(self):
         c1, c2 = Fake("c1", engine="claude-code"), Fake("c2", engine="claude-code")
         s, r = self.runner(c1, c2)
