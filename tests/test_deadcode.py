@@ -51,7 +51,7 @@ class DeadCode(unittest.TestCase):
 
     @unittest.skipUnless(_have("vulture") or _have("ruff"), "vulture/ruff not installed")
     def test_used_code_not_reported(self):
-        self.w("a.py", "def used() -> int:\n    return 1\n\nprint(used())\n")
+        self.w("a.py", "# File: A module.\ndef used() -> int:\n    return 1\n\nprint(used())\n")
         r = deadcode.check(self.root)
         self.assertFalse([p for p in r["problems"] if p["file"] == "a.py"])
 
@@ -342,13 +342,13 @@ class DeadCode(unittest.TestCase):
         self.assertFalse(any(p["kind"] == "untyped" and p["name"] == "x" for p in r2["problems"]))
 
     def test_gate_refuses_untyped_then_allows_after_fix(self):
-        self.w("a.gd", "extends Node\nvar x = 5\n")
+        self.w("a.gd", "# File: A module.\nextends Node\nvar x = 5\n")
         ctx = self.ctx()
         text, err = tools.run(ctx, "bash", {"command": "python3 -c 'pass'"})
         self.assertTrue(err)
         self.assertIn("Refused:", text)
         self.assertIn("untyped", text.lower())
-        self.w("a.gd", "extends Node\nvar Value: int = 5\n")
+        self.w("a.gd", "# File: A module.\nextends Node\nvar Value: int = 5\n")
         text2, err2 = tools.run(ctx, "bash", {"command": "python3 -c 'pass'"})
         self.assertNotIn("Refused: the code has syntax errors, dead code, or untyped/naming/layout problems.", text2)
 
@@ -445,6 +445,111 @@ class DeadCode(unittest.TestCase):
         self.w("b.py", "def f(a: int, b: int) -> int:\n    return a + b\n")
         r2 = deadcode.check(self.root)
         self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "layout" and "comma" in p["what"] for p in r2["problems"]), r2)
+
+
+class HeaderCommentDescribe(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def test_valid_header_python_js_lua(self):
+        self.w("a.py", "# File: A module.\n\ndef f() -> int:\n    return 1\n")
+        self.w("b.js", "// File: A module.\nfunction f() { return 1; }\n")
+        self.w("c.lua", "-- File: A module.\nlocal function f() return 1 end\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["kind"] in ("header", "comment")]
+        self.assertFalse(probs, r)
+
+    def test_header_with_docstring_instead_refused(self):
+        self.w("a.py", '"""File: A module."""\n\ndef f() -> int:\n    return 1\n')
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "header"]
+        self.assertTrue(probs, r)
+
+    def test_comment_in_function_body_refused(self):
+        self.w("a.py", "# File: A module.\n\ndef f() -> int:\n    # bad comment\n    return 1\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "comment"]
+        self.assertTrue(probs, r)
+
+    def test_trailing_comment_refused(self):
+        self.w("a.py", "# File: A module.\n\nx = 1  # trailing\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "comment"]
+        self.assertTrue(probs, r)
+
+    def test_block_comment_refused(self):
+        self.w("a.js", "// File: A module.\n/* bad */\nfunction f() { return 1; }\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.js" and p["kind"] == "comment"]
+        self.assertTrue(probs, r)
+
+    def test_python_function_docstring_refused(self):
+        self.w("a.py", '# File: A module.\n\ndef f() -> int:\n    """Bad docstring."""\n    return 1\n')
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] == "comment"]
+        self.assertTrue(probs, r)
+
+    def test_header_first_line_must_have_file_and_period(self):
+        self.w("a.py", "# Not a header\n\ndef f() -> int:\n    return 1\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "header" for p in r["problems"]), r)
+        self.w("b.py", "# File: missing period\n\ndef f() -> int:\n    return 1\n")
+        r2 = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "header" and p["file"] == "b.py" for p in r2["problems"]), r2)
+
+    def test_four_header_lines_refused(self):
+        self.w("a.py", "# File: A module.\n# line2\n# line3\n# line4\n\ndef f() -> int:\n    return 1\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(any(p["kind"] == "header" for p in r["problems"]), r)
+
+    def test_shebang_spdx_header_ok(self):
+        self.w("a.py", "#!/usr/bin/env python3\n# SPDX-License-Identifier: MIT\n# File: A module.\n\ndef f() -> int:\n    return 1\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["file"] == "a.py" and p["kind"] in ("header", "comment")]
+        self.assertFalse(probs, r)
+
+    def test_describe_output_valid_missing_malformed(self):
+        p = self.w("a.py", "# File: A module.\n\nx = 1\n")
+        status, text, _ = deadcode.parse_file_header(p)
+        self.assertEqual(status, "ok")
+        self.assertIn("File: A module.", text)
+        p2 = self.w("b.py", "x = 1\n")
+        status2, text2, _ = deadcode.parse_file_header(p2)
+        self.assertEqual(status2, "missing")
+        p3 = self.w("c.py", "# bad header\nx = 1\n")
+        status3, text3, _ = deadcode.parse_file_header(p3)
+        self.assertEqual(status3, "malformed")
+        self.assertTrue(text3)
+        # tool format
+        from glance import tools, events
+        s = events.create({"root": str(self.root)})
+        ctx = tools.Ctx(s, "main", self.root)
+        text, err = tools.run(ctx, "describe", {"path": str(p)})
+        self.assertFalse(err)
+        self.assertIn("A module.", text)
+        text2, err2 = tools.run(ctx, "describe", {"path": str(p2)})
+        self.assertIn("(no description)", text2)
+        text3, err3 = tools.run(ctx, "describe", {"path": str(p3)})
+        self.assertIn("(malformed header:", text3)
+
+    def test_empty_catch_no_intentional_exception(self):
+        self.w("a.py", "# File: A module.\n\ntry:\n    pass\nexcept Exception:\n    pass\n")
+        r = deadcode.check(self.root)
+        probs = [p for p in r["problems"] if p["kind"] == "empty-catch"]
+        self.assertTrue(probs, r)
 
 if __name__ == "__main__":
     unittest.main()

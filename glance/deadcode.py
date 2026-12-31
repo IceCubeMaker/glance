@@ -4717,6 +4717,360 @@ def _c_like_round4(root, files, kind):
         if k in seen: continue
         seen.add(k); out.append(p)
     return out
+def _header_problem(rel, line, reason):
+    return {"file": rel, "line": line, "kind": "header", "name": "header", "what": reason, "tool": "header"}
+
+def _comment_problem(rel, line, name, what):
+    return {"file": rel, "line": line, "kind": "comment", "name": name, "what": what, "tool": "comments"}
+
+def _source_files(root, paths=None):
+    out = []
+    for p in _iter_files(root, paths=paths):
+        kind = _file_kind(p)
+        if kind is None:
+            continue
+        suf = p.suffix.lower()
+        # gate reads source files; not Markdown/JSON/data
+        if suf in {'.md', '.markdown', '.json', '.jsonl', '.toml', '.yaml', '.yml', '.xml', '.csv', '.txt'}:
+            # toml is sometimes source-like but gate reads .toml? _file_kind returns None for toml
+            pass
+        out.append((p, kind))
+    return out
+
+def _header_comment_check(root, files):
+    problems = []
+    for p, kind in files:
+        rel = _rel(root, p)
+        status, reason, header_end = parse_file_header(p)
+        if status != "ok":
+            # missing or malformed
+            msg = reason if status == "malformed" else "missing file header; first line must be: <token> File: <one sentence ending with '.'>"
+            if status == "malformed":
+                msg = "malformed file header: " + reason
+            problems.append(_header_problem(rel, 1, msg))
+        # comment problems: everything else that is a comment
+        try:
+            src = p.read_text(errors="replace")
+        except OSError:
+            continue
+        lines = src.splitlines()
+        # determine allowed header line numbers (1-based)
+        allowed = set()
+        if status == "ok":
+            # header_end is index after header in lines (0-based count consumed)
+            # parse_file_header consumed up to j; the actual header lines are the last 1-3 comment lines before j
+            # easier: recompute
+            allowed = _header_line_numbers(pathlib.Path(p), lines)
+        # python: use tokenize for comments and docstrings
+        if kind == "python":
+            problems.extend(_python_comment_problems(rel, src, lines, allowed))
+        elif kind == "gdscript":
+            problems.extend(_gdscript_comment_problems(rel, lines, allowed))
+        elif kind in ("js", "ts", "tsx", "c", "cpp", "java", "cs", "go", "rust", "kotlin", "swift", "php"):
+            problems.extend(_c_like_comment_problems(rel, src, lines, allowed))
+        elif kind == "lua":
+            problems.extend(_lua_comment_problems(rel, src, lines, allowed))
+        elif kind in ("shell", "nix", "perl", "batch", "fortran"):
+            problems.extend(_hash_comment_problems(rel, lines, allowed, kind))
+        else:
+            # fallback: line-comment token based
+            problems.extend(_hash_comment_problems(rel, lines, allowed, kind))
+    return problems
+
+def _header_line_numbers(path, lines):
+    token = header_comment_token(path)
+    if token is None:
+        return set()
+    i = 0
+    if i < len(lines) and lines[i].startswith("#!"):
+        i += 1
+    if i < len(lines) and re.match(r'^[ \t\f]*#.*coding[:=][ \t]*([-_.a-zA-Z0-9]+)', lines[i]):
+        i += 1
+    if i < len(lines) and re.search(r'SPDX-License-Identifier:', lines[i]):
+        i += 1
+    out = set()
+    j = i
+    while j < len(lines) and lines[j].lstrip().startswith(token):
+        # only the header block (1-3 lines) counts
+        out.add(j+1)
+        j += 1
+        if len(out) >= 3:
+            # if there are more, they will be caught as malformed by parse_file_header; but don't mark as allowed
+            break
+    # but if parse_file_header said ok, the block is exactly 1-3 lines
+    # verify: count
+    if len(out) == 0:
+        return set()
+    # ensure contiguous from i
+    return out
+
+def _is_special_line(line):
+    s = line.lstrip()
+    if line.startswith('#!'):
+        return True
+    if re.match(r'^[ \t\f]*#.*coding[:=][ \t]*([-_.a-zA-Z0-9]+)', line):
+        return True
+    if 'SPDX-License-Identifier:' in line:
+        return True
+    return False
+
+def _python_comment_problems(rel, src, lines, allowed):
+    problems = []
+    # comments via tokenize
+    try:
+        import tokenize, io
+        toks = list(tokenize.generate_tokens(io.StringIO(src).readline))
+    except Exception:
+        toks = []
+    for tok in toks:
+        if tok.type == tokenize.COMMENT:
+            line = tok.start[0]
+            if line in allowed:
+                continue
+            if line <= len(lines) and _is_special_line(lines[line-1]):
+                continue
+            problems.append(_comment_problem(rel, line, "comment", "remove comment: only the file header comment is allowed"))
+    # docstrings: module/class/function first statement string literal
+    try:
+        tree = ast.parse(src)
+    except Exception:
+        return problems
+    def docstring_line(node):
+        body = getattr(node, "body", None) or []
+        if not body:
+            return None
+        first = body[0]
+        if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Constant) and isinstance(first.value.value, str):
+            return getattr(first, "lineno", None)
+        # python <3.8 style
+        if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Str):
+            return getattr(first, "lineno", None)
+        return None
+    # module docstring
+    ml = docstring_line(tree)
+    if ml is not None:
+        problems.append(_comment_problem(rel, ml, "comment", "remove docstring: use a '# File:' header comment instead"))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            dl = docstring_line(node)
+            if dl is not None:
+                problems.append(_comment_problem(rel, dl, "comment", "remove docstring: only the file header comment is allowed"))
+    return problems
+
+def _gdscript_comment_problems(rel, lines, allowed):
+    problems = []
+    for i, line in enumerate(lines, 1):
+        if i in allowed:
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith('#'):
+            if _is_special_line(line):
+                continue
+            problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+        else:
+            # trailing/inline comment? detect # outside strings (rough)
+            # mask strings simply
+            in_str = False
+            q = None
+            j = 0
+            while j < len(line):
+                c = line[j]
+                if in_str:
+                    if c == '\\':
+                        j += 2; continue
+                    if c == q:
+                        in_str = False
+                else:
+                    if c in ('"', "'"):
+                        in_str = True; q = c
+                    elif c == '#':
+                        # make sure it's not inside
+                        problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+                        break
+                j += 1
+    return problems
+
+def _c_like_comment_problems(rel, src, lines, allowed):
+    problems = []
+    i = 0
+    n = len(src)
+    line = 1
+    while i < n:
+        ch = src[i]
+        if ch == '\n':
+            line += 1; i += 1; continue
+        # strings/chars
+        if ch == '"' or ch == "'" or ch == '`':
+            quote = ch
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == '\n':
+                    line += 1
+                    i += 1
+                    if quote == '`':
+                        continue
+                    else:
+                        break
+                if c == '\\' and i + 1 < n:
+                    i += 2; continue
+                if c == quote:
+                    i += 1; break
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and src[i+1] == '/':
+            # line comment
+            if line not in allowed:
+                # allow SPDX on its own line
+                line_text = lines[line-1] if line <= len(lines) else ''
+                if not _is_special_line(line_text):
+                    problems.append(_comment_problem(rel, line, "comment", "remove comment: only the file header comment is allowed"))
+            while i < n and src[i] != '\n':
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and src[i+1] == '*':
+            # block comment
+            start_line = line
+            i += 2
+            while i + 1 < n and not (src[i] == '*' and src[i+1] == '/'):
+                if src[i] == '\n':
+                    line += 1
+                i += 1
+            if i + 1 < n:
+                i += 2
+            # report block comment (even if starts on header line - header must be line comments)
+            if start_line not in allowed:
+                problems.append(_comment_problem(rel, start_line, "comment", "remove comment: only the file header comment is allowed"))
+            else:
+                # block comment at header position is not a valid header
+                problems.append(_comment_problem(rel, start_line, "comment", "remove comment: only the file header comment is allowed"))
+            continue
+        i += 1
+    return problems
+
+def _lua_comment_problems(rel, src, lines, allowed):
+    problems = []
+    i = 0
+    n = len(src)
+    line = 1
+    while i < n:
+        ch = src[i]
+        if ch == '\n':
+            line += 1; i += 1; continue
+        if ch == '"' or ch == "'":
+            quote = ch; i += 1
+            while i < n:
+                c = src[i]
+                if c == '\n':
+                    line += 1; i += 1; break
+                if c == '\\' and i + 1 < n:
+                    i += 2; continue
+                if c == quote:
+                    i += 1; break
+                i += 1
+            continue
+        if ch == '-' and i + 1 < n and src[i+1] == '-':
+            start_line = line
+            if i + 3 < n and src[i+2] == '[' and src[i+3] == '[':
+                # block comment
+                i += 4
+                while i + 1 < n and not (src[i] == ']' and src[i+1] == ']'):
+                    if src[i] == '\n':
+                        line += 1
+                    i += 1
+                if i + 1 < n:
+                    i += 2
+                problems.append(_comment_problem(rel, start_line, "comment", "remove comment: only the file header comment is allowed"))
+                continue
+            # line comment
+            if start_line not in allowed:
+                line_text = lines[start_line-1] if start_line <= len(lines) else ''
+                if not _is_special_line(line_text):
+                    problems.append(_comment_problem(rel, start_line, "comment", "remove comment: only the file header comment is allowed"))
+            while i < n and src[i] != '\n':
+                i += 1
+            continue
+        i += 1
+    return problems
+
+def _hash_comment_problems(rel, lines, allowed, kind):
+    problems = []
+    token = header_comment_token_for_kind(kind)
+    if token is None:
+        # try generic
+        token = '#'
+    for i, line in enumerate(lines, 1):
+        if i in allowed:
+            continue
+        stripped = line.lstrip()
+        if kind == 'batch':
+            if stripped.upper().startswith('REM ') or stripped.upper() == 'REM' or stripped.startswith('::'):
+                problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+            continue
+        if kind == 'fortran':
+            if stripped.startswith('!') or (line and line[0] in ('c','C','*') and len(line) > 1):
+                # fortran fixed/free form comments
+                if stripped.startswith('!'):
+                    problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+            continue
+        if token and stripped.startswith(token):
+            if _is_special_line(line):
+                continue
+            problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+            continue
+        # trailing comment for hash-style
+        if token == '#':
+            in_str = False
+            q = None
+            j = 0
+            while j < len(line):
+                c = line[j]
+                if in_str:
+                    if c == '\\':
+                        j += 2; continue
+                    if c == q:
+                        in_str = False
+                else:
+                    if c in ('"', "'"):
+                        in_str = True; q = c
+                    elif c == '#':
+                        problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+                        break
+                j += 1
+        elif token == '--':
+            # simple trailing -- detection
+            in_str = False
+            q = None
+            j = 0
+            while j < len(line)-1:
+                c = line[j]
+                if in_str:
+                    if c == '\\':
+                        j += 2; continue
+                    if c == q:
+                        in_str = False
+                else:
+                    if c in ('"', "'"):
+                        in_str = True; q = c
+                    elif c == '-' and line[j+1] == '-':
+                        problems.append(_comment_problem(rel, i, "comment", "remove comment: only the file header comment is allowed"))
+                        break
+                j += 1
+    return problems
+
+def header_comment_token_for_kind(kind):
+    if kind in ('python', 'gdscript', 'shell', 'nix', 'perl'):
+        return '#'
+    if kind in ('js','ts','tsx','c','cpp','java','cs','go','rust','kotlin','swift','php'):
+        return '//'
+    if kind == 'lua':
+        return '--'
+    if kind == 'batch':
+        return 'REM'
+    if kind == 'fortran':
+        return '!'
+    return None
+
 def check(root, paths=None, max_function_lines=None, max_complexity=None, max_nesting=None, max_tiny_classes=None, max_line_length=None, baseline=None):
     root = pathlib.Path(root)
     keep = _load_keep(root)
@@ -4779,6 +5133,18 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     problems.extend(v_probs); skipped.extend(v_skip)
     r_probs, r_skip = _py_ruff(root, py_ok)
     problems.extend(r_probs); skipped.extend(r_skip)
+
+    all_source_files = ([(p, "python") for p in py_files] + [(p, "js") for p in js_files] +
+        [(p, "ts") for p in ts_files] + [(p, "gdscript") for p in gd_files] +
+        [(p, "rust") for p in rs_files] + [(p, "go") for p in go_files] +
+        [(p, "csharp") for p in cs_files] + [(p, "kotlin") for p in kt_files] +
+        [(p, "swift") for p in sw_files] + [(p, "c") for p in c_files] +
+        [(p, "cpp") for p in cpp_files] + [(p, "java") for p in java_files] +
+        [(p, "php") for p in php_files] + [(p, "perl") for p in pl_files] +
+        [(p, "lua") for p in lua_files] + [(p, "batch") for p in bat_files] +
+        [(p, "fortran") for p in f90_files] + [(p, "shell") for p in sh_files] +
+        [(p, "nix") for p in nix_files])
+    problems.extend(_header_comment_check(root, all_source_files))
 
     # JS
     js_syn, js_syn_skip = _js_syntax(root, js_files)
@@ -5000,6 +5366,64 @@ def project_root(project, fallback):
         if r:
             return r
     return str(fallback) if fallback else None
+
+def problem_layer(problem):
+    kind = (problem or {}).get("kind") or ""
+    if kind in ("coverage", "untested"):
+        return "spec"
+    rel = ((problem or {}).get("file") or "").replace(os.sep, "/")
+    if not rel or rel == ".":
+        return "code"
+    name = pathlib.PurePosixPath(rel).name
+    parts = pathlib.PurePosixPath(rel).parts
+    if name.lower().endswith((".md", ".markdown")):
+        return "docs"
+    if name == "check" or (parts and parts[0] in ("tests", "laws", "spec", "specs")):
+        return "spec"
+    return "code"
+
+
+def layer_for_role(role):
+    name = ""
+    if isinstance(role, dict):
+        name = (role.get("name") or role.get("id") or "")
+    else:
+        name = str(role or "")
+    n = name.lower()
+    if "doc" in n:
+        return "docs"
+    if "spec" in n or "test" in n or "law" in n:
+        return "spec"
+    return "code"
+
+
+def owned_problems(problems, agent_id=None):
+    # no org -> session owns all
+    if not agent_id:
+        return list(problems or [])
+    try:
+        role = org_role_of(agent_id)
+    except Exception:
+        role = None
+    if role is None:
+        return list(problems or [])
+    layer = layer_for_role(role)
+    return [p for p in (problems or []) if problem_layer(p) == layer]
+
+
+def org_role_of(agent_id):
+    try:
+        from glance import org as _org
+        seat = _org.seat_of(agent_id)
+        if not seat:
+            return None
+        # try to get role
+        with _org.LOCK:
+            _org.load()
+            return _org._org.get("roles", {}).get(seat.get("role"))
+    except Exception:
+        return None
+
 
 def gate_message(result, limit=60):
     total = len(result.get("problems") or [])

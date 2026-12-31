@@ -187,6 +187,112 @@ class Rounds:
         self.session.save_meta()
         self.session.emit("tasks", data={"identity": meta.get("identity", ""), "tasks": meta.get("tasks", []), "by": by})
 
+    def _gate_agent_id(self):
+        try:
+            from glance import org as _org
+            if _org.seat_of(self.session.id):
+                return self.session.id
+        except Exception:
+            pass
+        return "main"
+
+    def _gate_project(self):
+        try:
+            from glance import org as _org
+            ag = self._gate_agent_id()
+            if ag != "main":
+                return _org.project_of(ag)
+            meta = self.session.meta or {}
+            pid = meta.get("project")
+            if pid:
+                _org.load()
+                return _org._org.get("projects", {}).get(pid)
+        except Exception:
+            pass
+        return None
+
+    def _gate_root(self):
+        proj = self._gate_project()
+        if isinstance(proj, dict) and proj.get("root"):
+            return proj.get("root")
+        return str(getattr(self, "root", "") or "")
+
+    def _gate_problems(self):
+        from glance import deadcode
+        root = self._gate_root()
+        if not root:
+            return []
+        try:
+            res = deadcode.check(root)
+        except Exception:
+            return []
+        probs = res.get("problems") or []
+        ag = self._gate_agent_id()
+        try:
+            from glance import org as _org
+            if _org.seat_of(ag):
+                role = deadcode.org_role_of(ag)
+                if role is None:
+                    return probs
+                layer = deadcode.layer_for_role(role)
+                return [p for p in probs if deadcode.problem_layer(p) == layer]
+        except Exception:
+            pass
+        return probs
+
+    def _gate_problem_key(self, p):
+        return (p.get("file"), p.get("line"), p.get("kind"), p.get("name"), p.get("message") or p.get("what"))
+
+    def _gate_format(self, probs, limit=40):
+        lines = []
+        for p in probs[:limit]:
+            rel = p.get("file") or "?"
+            line = p.get("line")
+            kind = p.get("kind") or "problem"
+            name = p.get("name") or ""
+            msg = p.get("message") or p.get("what") or ""
+            loc = f"{rel}:{line}" if line else rel
+            lines.append(f"- {loc} [{kind}] {name}: {msg}".rstrip())
+        if len(probs) > limit:
+            lines.append(f"... and {len(probs)-limit} more")
+        return "\n".join(lines)
+
+    def _gate_continuation(self):
+        if not hasattr(self, "_gate_stuck_counts"):
+            self._gate_stuck_counts = {}
+        probs = self._gate_problems()
+        if not probs:
+            self._gate_stuck_counts = {}
+            self._gate_prev_keys = None
+            return None
+        probs = sorted(probs, key=self._gate_problem_key)
+        prev = getattr(self, "_gate_prev_keys", None)
+        cur_keys = [self._gate_problem_key(p) for p in probs]
+        cur_set = set(cur_keys)
+        for k in list(self._gate_stuck_counts.keys()):
+            if k not in cur_set:
+                del self._gate_stuck_counts[k]
+        if prev is not None:
+            prev_set = set(prev)
+            for k in cur_keys:
+                if k in prev_set:
+                    self._gate_stuck_counts[k] = self._gate_stuck_counts.get(k, 0) + 1
+                else:
+                    self._gate_stuck_counts[k] = 0
+        else:
+            for k in cur_keys:
+                self._gate_stuck_counts.setdefault(k, 0)
+        self._gate_prev_keys = cur_keys
+        stuck = [p for p in probs if self._gate_stuck_counts.get(self._gate_problem_key(p), 0) >= 3]
+        live = [p for p in probs if self._gate_stuck_counts.get(self._gate_problem_key(p), 0) < 3]
+        if not live:
+            msg = "[glance] Stuck: the same gate problems remain after 3 identical continuations.\nStuck problems (set aside, you are stuck on these):\n" + self._gate_format(stuck)
+            return {"stop": True, "text": msg, "stuck": stuck, "live": []}
+        msg = "[glance] You cannot stop yet: fix these first:\n" + self._gate_format(live)
+        if stuck:
+            msg += "\n\nStuck problems (set aside, you are stuck on these):\n" + self._gate_format(stuck)
+        return {"stop": False, "text": msg, "stuck": stuck, "live": live}
+
     def go_on(self):
         lines = "\n".join("%d. [%s] %s" % (n, t["state"], clip(t.get("text"), 300)) for n, t in self.open_tasks())
         how = ("Nobody answers questions: decide yourself." if self.alone() else
@@ -298,7 +404,30 @@ class Rounds:
                 continue
             fails = limits = 0
             self._note_running(resumes=0)
+            gate = self._gate_continuation()
+            if gate is not None and gate.get("stop"):
+                stuck_probs = gate.get("stuck") or []
+                detail = "stuck: the same gate problems 3 times in a row\n" + self._gate_format(stuck_probs)
+                try:
+                    self.session.emit("error", detail=detail[:1200])
+                except Exception:
+                    pass
+                try:
+                    proj = self._gate_project(); ag = self._gate_agent_id()
+                    q = "Gate problems remain stuck after 3 identical continuations:\n" + self._gate_format(stuck_probs)
+                    if isinstance(proj, dict) and ag != "main" and proj.get("id"):
+                        from glance import org as _org
+                        _org.ask(proj["id"], ag, "question", q)
+                    else:
+                        self._open(ag, "ask", {"question": q, "options": []}, q, harness=False)
+                except Exception:
+                    pass
+                return detail, False
             if not self.open_tasks():
+                if gate is not None:
+                    text = self.take_answers() + gate["text"] + "\n" + self.go_on()
+                    idle = stale = 0
+                    continue
                 return final, True
             after = self._mark()
             worked, asked = after[:2] != before[:2], after[2] != before[2]
@@ -306,7 +435,10 @@ class Rounds:
             idle = 0 if worked or asked else idle + 1
             only_asked = only_asked + 1 if asked and not worked else 0
             stuck = 0 if worked else stuck
-            if self.has_answers():
+            if gate is not None:
+                idle = stale = 0
+                text = self.take_answers() + gate["text"] + "\n" + self.go_on()
+            elif self.has_answers():
                 idle = 0
                 text = self.take_answers() + self.go_on()
             elif self.open_requests():

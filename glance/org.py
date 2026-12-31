@@ -239,6 +239,123 @@ def _validate_max_function_lines(n):
     return n
 
 
+
+def _gate_scan_project(project):
+    root = (project or {}).get("root") or ""
+    if not root:
+        return None
+    try:
+        from glance import deadcode
+        res = deadcode.check(root)
+    except Exception:
+        return None
+    counts = {"code": 0, "spec": 0, "docs": 0}
+    for p in (res.get("problems") or []):
+        layer = deadcode.problem_layer(p)
+        counts[layer] = counts.get(layer, 0) + 1
+    return {"ts": __import__("time").time(), "counts": counts, "total": sum(counts.values())}
+
+
+def refresh_project_gate(pid):
+    with LOCK:
+        load()
+        project = _org["projects"].get(pid)
+        if not project:
+            return None
+        gate = _gate_scan_project(project)
+        project["gate"] = gate
+        save()
+        return gate
+
+
+def _start_gate_scan(pid):
+    def run():
+        try:
+            gate = refresh_project_gate(pid)
+            if gate and gate.get("total"):
+                _wake_gate_owners(pid, gate)
+        except Exception:
+            pass
+    __import__("threading").Thread(target=run, daemon=True).start()
+
+
+def _wake_gate_owners(pid, gate):
+    # best-effort: wake an on-duty agent of a group whose layer has problems
+    try:
+        from glance import agent as _agent
+    except Exception:
+        _agent = None
+    counts = (gate or {}).get("counts") or {}
+    try:
+        with LOCK:
+            load()
+            project = _org["projects"].get(pid) or {}
+            desks = [d for d in _org.get("desks", {}).values() if d.get("project") == pid]
+            desk_ids = {d.get("id") for d in desks}
+            seats = [s for s in _org.get("seats", {}).values() if s.get("desk") in desk_ids]
+            roles = _org.get("roles", {})
+    except Exception:
+        return
+    has_any_check = bool((project or {}).get("tests") or [])
+    for seat in seats:
+        aid = seat.get("agent")
+        role_id = seat.get("role")
+        if not aid or not role_id:
+            continue
+        try:
+            role = roles.get(role_id)
+            from glance import deadcode
+            layer = deadcode.layer_for_role(role)
+        except Exception:
+            layer = "code"
+        if counts.get(layer, 0) <= 0:
+            continue
+        try:
+            if has_unanswered_question(aid):
+                continue
+        except Exception:
+            pass
+        if not has_any_check and layer != "spec":
+            msg = "[glance] Wait until ./check exists and passes before cleaning up code."
+        elif not has_any_check and layer == "spec":
+            msg = "[glance] Your layer has gate problems: pin today's behaviour with tests before anything is cleaned up"
+        else:
+            msg = "[glance] Your layer has gate problems: fix them"
+        try:
+            if _agent is not None:
+                r = _agent.runner_for(aid)
+                if r is not None and not getattr(r, "busy", False):
+                    r.say(msg)
+        except Exception:
+            pass
+
+
+def has_unanswered_question(agent_id):
+    try:
+        with LOCK:
+            load()
+            for p in _org.get("projects", {}).values():
+                for a in p.get("asks", []) or []:
+                    if a.get("from") == agent_id and a.get("state") == "open":
+                        return True
+    except Exception:
+        return False
+    return False
+
+
+def ask(project_id, from_agent, kind, text):
+    with LOCK:
+        load()
+        project = _org["projects"].get(project_id)
+        if not project:
+            raise OrgError(f"no such project: {project_id}")
+        asks = project.setdefault("asks", [])
+        item = {"id": _new_id("ask"), "ts": _now(), "from": from_agent, "kind": kind, "text": str(text or "")[:4000], "state": "open"}
+        asks.append(item)
+        save()
+        return item
+
+
 def create_project(
     name: str,
     description: str = "",
@@ -267,7 +384,8 @@ def create_project(
         }
         _org["projects"][pid] = project
         save()
-        return project
+    _start_gate_scan(pid)
+    return project
 
 
 def update_project(
@@ -297,7 +415,9 @@ def update_project(
         if max_function_lines is not None:
             project["max_function_lines"] = _validate_max_function_lines(max_function_lines)
         save()
-        return project
+    if root is not None:
+        _start_gate_scan(pid)
+    return project
 
 
 def delete_project(pid: str) -> None:
@@ -833,6 +953,24 @@ def finish_task(
             raise OrgError(f"no such project: {task['project']}")
         project_copy = deepcopy(project)
         task_copy = deepcopy(task)
+
+    # Gate: refuse if own-layer problems exist
+    try:
+        from glance import deadcode as _deadcode
+        root = (project_copy or {}).get("root")
+        if root:
+            res = _deadcode.check(root)
+            probs = res.get("problems") or []
+            role = _deadcode.org_role_of(agent_id)
+            if role is not None:
+                layer = _deadcode.layer_for_role(role)
+                probs = [p for p in probs if _deadcode.problem_layer(p) == layer]
+            if probs:
+                raise OrgError("cannot finish task: fix your layer's gate problems first\n" + _deadcode.gate_message({"problems": probs}, limit=40))
+    except OrgError:
+        raise
+    except Exception:
+        pass
 
     # Run tests outside the lock
     if run is None:

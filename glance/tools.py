@@ -800,7 +800,7 @@ def sandbox_gitconfig():
     return f
 
 
-def sandbox_argv(root, grants=None, locked=()):
+def sandbox_argv(root, grants=None, locked=(), deny_md=True):
     """bwrap (inside pasta) command prefix. The filesystem is an allowlist: the system runtime read-only, an
     empty home with the nix profile and a cleaned gitconfig, and exactly the agent's grants. `root` is the
     working directory; without `grants` the project folder alone is granted read+write."""
@@ -861,6 +861,34 @@ def sandbox_argv(root, grants=None, locked=()):
             for rel in GIT_READONLY:
                 if os.path.exists(os.path.join(g["path"], rel)):
                     argv += ["--ro-bind", os.path.join(g["path"], rel), os.path.join(g["path"], rel)]
+    if deny_md:
+        md_cap = 2000
+        md_n = 0
+        for g in grants:
+            if g.get("mode") not in ("ro", "rw"):
+                continue
+            gp = g.get("path")
+            if not gp:
+                continue
+            if os.path.isfile(gp):
+                if gp.lower().endswith((".md", ".markdown")):
+                    argv += ["--ro-bind", "/dev/null", gp]
+                    md_n += 1
+                continue
+            if not os.path.isdir(gp):
+                continue
+            for dirpath, dirnames, filenames in os.walk(gp):
+                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d != ".git"]
+                for fn in filenames:
+                    if fn.lower().endswith((".md", ".markdown")):
+                        argv += ["--ro-bind", "/dev/null", os.path.join(dirpath, fn)]
+                        md_n += 1
+                        if md_n >= md_cap:
+                            break
+                if md_n >= md_cap:
+                    break
+            if md_n >= md_cap:
+                break
     argv += ["--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()),
              "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent"]
     if not pasta:
@@ -1221,6 +1249,34 @@ def _gate_deadcode(ctx, cmd):
         return deadcode.gate_message(res, limit=60)
     return None
 
+
+def _gate_own_problems(ctx):
+    proj = None
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    root = deadcode.project_root(proj, ctx.root) if hasattr(deadcode, "project_root") else ((proj or {}).get("root") or ctx.root)
+    if not root:
+        return []
+    try:
+        baseline = (ctx.session.meta or {}).get("deadcode_baseline")
+    except Exception:
+        baseline = None
+    try:
+        res = deadcode.check(root, baseline=baseline, **_deadcode_limits(ctx))
+    except Exception:
+        return []
+    probs = res.get("problems") or []
+    try:
+        role = deadcode.org_role_of(ctx.agent)
+        if role is not None:
+            layer = deadcode.layer_for_role(role)
+            probs = [p for p in probs if deadcode.problem_layer(p) == layer]
+    except Exception:
+        pass
+    return probs
+
 def t_dead_code(ctx, a):
     def go():
         res = _deadcode_check_for_tool(ctx, a)
@@ -1272,7 +1328,8 @@ def t_bash(ctx, a):
         cmd2 = deadcode.with_warning_flags(cmd)
         # an approved one-way command runs as the user (git push needs ~/.ssh); everything else in the sandbox
         locked = ctx.locked()
-        argv = ["bash", "-c", cmd2] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd2]
+        deny_md = not _md_ok(ctx)
+        argv = ["bash", "-c", cmd2] if approved else sandbox_argv(ctx.root, grants, locked, deny_md=deny_md) + ["bash", "-c", cmd2]
         env = dict(os.environ)
         env["CFLAGS"] = (env.get("CFLAGS", "") + " -Werror=parentheses").strip()
         env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " -Werror=parentheses").strip()
@@ -1449,6 +1506,10 @@ def t_tasks(ctx, a):
         raise ToolError("state must be todo, doing or done")
     tasks = ctx.session.meta.get("tasks") or []
     task = tasks[number - 1] if 1 <= number <= len(tasks) else {}
+    if a["state"] == "done":
+        probs = _gate_own_problems(ctx)
+        if probs:
+            return "Refused: fix your layer's gate problems before marking a task done.\n" + deadcode.gate_message({"problems": probs}, limit=40), True
     if a["state"] == "done" and task.get("min_minutes") and (task.get("worked") or 0) < task["min_minutes"] * 60:
         # the user wants this task worked on for a while: "finished" early means there is more to find
         left = max(1, round(task["min_minutes"] - (task.get("worked") or 0) / 60))
@@ -1679,11 +1740,27 @@ def t_finish_task(ctx, a):
             root = pathlib.Path(project.get("root") or ctx.root)
             baseline = (ctx.session.meta or {}).get("deadcode_baseline")
             dc = deadcode.check(root, baseline=baseline, **_deadcode_limits(ctx))
-            if dc.get("problems"):
-                results.append({"name": "deadcode", "ok": False, "output": deadcode.gate_message(dc, limit=40)})
+            probs = dc.get("problems") or []
+            try:
+                role = deadcode.org_role_of(ctx.agent)
+                if role is not None:
+                    layer = deadcode.layer_for_role(role)
+                    probs = [p for p in probs if deadcode.problem_layer(p) == layer]
+            except Exception:
+                pass
+            if probs:
+                results.append({"name": "deadcode", "ok": False, "output": deadcode.gate_message({"problems": probs}, limit=40)})
             cov = deadcode.coverage_gate(root, project.get("tests") or [])
-            if cov.get("problems"):
-                msg = "untested functions: " + ", ".join(f"{p['file']}:{p['line']} {p['name']}" for p in cov["problems"][:40])
+            cov_probs = cov.get("problems") or []
+            try:
+                role = deadcode.org_role_of(ctx.agent)
+                if role is not None:
+                    layer = deadcode.layer_for_role(role)
+                    cov_probs = [p for p in cov_probs if deadcode.problem_layer(p) == layer]
+            except Exception:
+                pass
+            if cov_probs:
+                msg = "untested functions: " + ", ".join(f"{p['file']}:{p['line']} {p['name']}" for p in cov_probs[:40])
                 results.append({"name": "coverage", "ok": False, "output": msg + "\nwrite unit tests for them"})
             for note in cov.get("skipped") or []:
                 results.append({"name": "coverage", "ok": True, "output": "skipped: " + note})

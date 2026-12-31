@@ -156,6 +156,7 @@ class ClaudeCodeRunner(agent.Runner):
         super().__init__(session, provider, root)
         self.proc = None
         self.proc_grants = None       # the grants the running process was started with
+        self.proc_deny_md = None      # whether markdown was sandbox-masked for the running process
         self.wlock = threading.Lock()
         self.tools = {}               # tool_use_id -> (event id, kind, agent)
         self.before = {}              # tool_use_id -> (path, content before, created) for write diffs
@@ -172,17 +173,24 @@ class ClaudeCodeRunner(agent.Runner):
         meta = self.session.meta
         return tools.normalize_grants(meta["grants"]) if "grants" in meta else [{"path": str(self.root), "mode": "rw"}]
 
+    def _deny_md(self):
+        try:
+            return "docs" not in org.permissions_of(self.session.id)
+        except Exception:
+            return True
+
     def _spawn(self):
         exe = claude_bin()
         if not exe:
             raise RuntimeError("the claude command is not installed")
         self.root = self.workdir()
         g = self.grants()
+        deny_md = self._deny_md()
         cmd = [exe, "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
                "--permission-prompt-tool", "stdio", "--model", self.provider.model,
                "--setting-sources", "", "--strict-mcp-config", "--tools", ",".join(TOOLS),
                "--mcp-config", json.dumps({"mcpServers": {"glance": {"type": "sdk", "name": "glance"}}}),
-               "--settings", json.dumps(sandbox_settings(g)),
+               "--settings", json.dumps(sandbox_settings(g, deny_md=deny_md)),
                "--append-system-prompt", SYSTEM_EXTRA + self.brief_text()]
         for x in g:
             if x["mode"] != "none" and os.path.isdir(x["path"]) and x["path"] != self.root:
@@ -192,6 +200,7 @@ class ClaudeCodeRunner(agent.Runner):
         self.proc = subprocess.Popen(cmd, cwd=self.root, env=subscription_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, bufsize=1)
         self.proc_grants = g
+        self.proc_deny_md = deny_md
         self.brief_seen = self.brief_version
         threading.Thread(target=self._drain_stderr, args=(self.proc,), daemon=True).start()
         self._send({"type": "control_request", "request_id": "init", "request": {
@@ -243,6 +252,7 @@ class ClaudeCodeRunner(agent.Runner):
                 self.session.meta["cc_stint"] = stint
                 self.session.save_meta()
             if self.proc and (self.proc.poll() is not None or self.proc_grants != self.grants()
+                              or self.proc_deny_md != self._deny_md()
                               or self.brief_seen != self.brief_version):
                 self._kill()
             if not self.proc:

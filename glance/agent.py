@@ -1120,6 +1120,8 @@ def dispatch():
         if r.open_requests():
             continue
         try:
+            if org.has_unanswered_question(sid):
+                continue
             accepted = org.tasks_of(sid)
             if accepted:
                 t = accepted[0]
@@ -1135,6 +1137,21 @@ def dispatch():
                     _nudge(r, sid, "open:" + role["id"],
                         "[glance] Your role has open tasks: accept one with accept_task and work on it.")
                     continue
+                if role and project and project.get("root"):
+                    from glance import deadcode as _deadcode
+                    gate = project.get("gate")
+                    layer = _deadcode.layer_for_role(role)
+                    counts = (gate or {}).get("counts") or {}
+                    if counts.get(layer, 0) > 0:
+                        has_any_check = bool(project.get("tests") or [])
+                        if not has_any_check and layer != "spec":
+                            _nudge(r, sid, "gate:waitcheck", "[glance] Wait until ./check exists and passes before cleaning up code.")
+                            continue
+                        if not has_any_check and layer == "spec":
+                            _nudge(r, sid, "gate:needcheck", "[glance] Your layer has gate problems: pin today's behaviour with tests before anything is cleaned up")
+                            continue
+                        _nudge(r, sid, "gate:" + layer, "[glance] Your layer has gate problems: fix them")
+                        continue
             res = org.auto_switch(sid)
             if res:
                 apply_seat(sid)
