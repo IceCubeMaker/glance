@@ -145,7 +145,22 @@ main { grid-row: 2; grid-column: 2; min-height: 0; display: grid; grid-template-
 #selpanel .btns { display: flex; gap: 6px; }
 #selpanel .btns button { padding: 4px 10px; }
 #selpanel .err { color: var(--error); margin: 0; font-size: 12px; }
-#plan-wrap { grid-area: 1 / 2 / 3 / 3; border-left: 1px solid var(--border); background: var(--panel); overflow: auto; }
+#plan-wrap { grid-area: 1 / 2 / 3 / 3; border-left: 1px solid var(--border); background: var(--panel); overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+.rpanel-tabs { display: flex; gap: 6px; padding: 10px 10px 0; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--panel) 92%, #000 8%); }
+.rptab { padding: 8px 12px; border: 1px solid transparent; border-bottom: none; border-radius: 10px 10px 0 0; background: transparent; color: var(--dim); font-weight: 600; }
+.rptab:hover { color: var(--fg); background: color-mix(in srgb, var(--selection) 70%, transparent); }
+.rptab.on { color: var(--fg); background: var(--panel); border-color: var(--border); position: relative; top: 1px; }
+.rtab-pane { min-height: 0; overflow: auto; flex: 1; }
+#rtab-output { padding: 10px; }
+.agent-output { display: flex; flex-direction: column; gap: 10px; font-size: 12px; line-height: 1.45; }
+.agent-output .muted { color: var(--dim); margin: 0; padding: 10px 4px; }
+.agent-output .msg { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, var(--bg) 70%, transparent); white-space: pre-wrap; word-break: break-word; }
+.agent-output .msg.user { border-color: color-mix(in srgb, var(--accent) 25%, var(--border)); }
+.agent-output .msg.say { border-color: color-mix(in srgb, var(--info) 20%, var(--border)); }
+.agent-output .msg.tool { color: var(--sub); background: color-mix(in srgb, var(--panel) 70%, transparent); font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; }
+.agent-output .msg .meta { display: block; margin-bottom: 6px; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; color: var(--dim); font-family: system-ui, sans-serif; }
+#rtab-inspector { display: flex; flex-direction: column; min-height: 0; }
+#plan { width: 100%; min-height: 180px; flex: 0 0 auto; }
 #plan { width: 100%; display: block; }
 /* no command tiles yet: the map gets the strip's height */
 main:has(#tiles:empty) { grid-template-rows: 1fr 0; }

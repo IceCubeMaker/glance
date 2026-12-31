@@ -65,7 +65,19 @@
     <div id="map-start" hidden></div>
     <div id="flash" hidden></div>
   </section>
-  <aside id="plan-wrap"><div id="agent-panel" hidden></div><svg id="plan"></svg></aside>
+  <aside id="plan-wrap">
+    <div class="rpanel-tabs" aria-label="Right panel tabs">
+      <button class="rptab on" data-rtab="inspector" type="button">Inspector</button>
+      <button class="rptab" data-rtab="output" type="button">Output</button>
+    </div>
+    <div id="rtab-inspector" class="rtab-pane">
+      <div id="agent-panel" hidden></div>
+      <svg id="plan"></svg>
+    </div>
+    <div id="rtab-output" class="rtab-pane" hidden>
+      <div id="agent-output" class="agent-output"><p class="muted">Select an agent to see its output.</p></div>
+    </div>
+  </aside>
   <section id="tiles"></section>
 </main>
 </div>

@@ -1246,7 +1246,7 @@ function schedule() {
   pending = true;
   requestAnimationFrame(() => { pending = false; render(); });
 }
-function render() {
+function _renderInner() {
   renderPlan(); renderTiles(); renderStatus(); renderAttention(); renderControls();
 }
 
@@ -1732,5 +1732,56 @@ function setupOrg() {
   }
 }
 
+function setupRightTabs() {
+  const wrap = document.querySelector('#plan-wrap');
+  if (!wrap) return;
+  wrap.addEventListener('click', (e) => {
+    const btn = e.target.closest('.rptab');
+    if (!btn) return;
+    const tab = btn.dataset.rtab;
+    wrap.querySelectorAll('.rptab').forEach(b => b.classList.toggle('on', b === btn));
+    const insp = document.getElementById('rtab-inspector');
+    const out = document.getElementById('rtab-output');
+    if (insp) insp.hidden = tab !== 'inspector';
+    if (out) out.hidden = tab !== 'output';
+    if (tab === 'output') renderOutput();
+  });
+}
+
+function renderOutput() {
+  const box = document.getElementById('agent-output');
+  if (!box) return;
+  const evs = (typeof S !== 'undefined' && Array.isArray(S.events)) ? S.events : [];
+  const items = [];
+  for (const ev of evs) {
+    if (!ev || ev.phase === 'end') continue;
+    if (ev.kind === 'say') {
+      const text = (ev.data && (ev.data.text || ev.data.message)) || ev.detail || '';
+      if (text) items.push({cls:'say', label:'Agent', text:String(text)});
+    } else if (ev.kind === 'user') {
+      const text = (ev.data && (ev.data.text || ev.data.message)) || ev.detail || '';
+      if (text) items.push({cls:'user', label:'You', text:String(text)});
+    } else if (COMMAND_KINDS.has(ev.kind)) {
+      const label = NAMES[ev.kind] || ev.kind;
+      const detail = ev.detail || (ev.data && (ev.data.cmd || ev.data.command || ev.data.path || ev.data.title)) || '';
+      items.push({cls:'tool', label, text: detail ? String(detail) : label});
+    } else if (ev.kind === 'error') {
+      const text = ev.detail || (ev.data && ev.data.message) || 'error';
+      items.push({cls:'tool', label:'Error', text:String(text)});
+    }
+  }
+  const last = items.slice(-120);
+  if (!last.length) {
+    box.innerHTML = '<p class="muted">No output yet for this agent.</p>';
+    return;
+  }
+  box.innerHTML = last.map(m => `<div class="msg ${m.cls}"><span class="meta">${esc(m.label)}</span>${esc(m.text)}</div>`).join('');
+  const pane = document.getElementById('rtab-output');
+  if (pane && !pane.hidden) pane.scrollTop = pane.scrollHeight;
+}
+
+const _renderOutputHooked = true;
+function render() { _renderInner(); try { renderOutput(); } catch (e) { console.error(e); } }
+setupRightTabs();
 setupOrg();
 boot();
