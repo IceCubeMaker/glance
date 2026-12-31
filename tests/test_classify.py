@@ -43,6 +43,10 @@ class CommandKinds(unittest.TestCase):
         ("/usr/bin/git -C /etc/nixos commit -m x", "commit"),
         ("pytest 2>&1 | tail -20", "test"),
         ("nix build .#foo  # comment-like #", "rebuild"),
+        ("bend PROOF.bend --check-only", "test"),
+        ("bend laws/LAWS.bend", "test"),
+        ("bend main.bend --verdict", "test"),
+        ("bend main.bend", "run"),
     ]
 
     def test_kinds(self):
