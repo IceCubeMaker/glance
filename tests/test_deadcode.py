@@ -348,7 +348,7 @@ class DeadCode(unittest.TestCase):
         self.assertTrue(err)
         self.assertIn("Refused:", text)
         self.assertIn("untyped", text.lower())
-        self.w("a.gd", "extends Node\nvar Value: int = 5\n")
+        self.w("a.gd", "extends Node\nvar value: int = 5\n")
         text2, err2 = tools.run(ctx, "bash", {"command": "python3 -c 'pass'"})
         self.assertNotIn("Refused: the code has syntax errors, dead code, or untyped/naming/layout problems.", text2)
 
@@ -982,3 +982,444 @@ class Round4Rules(unittest.TestCase):
     def test_recursion_base_case_c_ok(self):
         self.w("a.c", "int foo(int n) {\n    if (n <= 0) {\n        return 0;\n    }\n    return foo(n - 1);\n}\n")
         self.assertFalse(self.kinds("recursion-base-case", file="a.c"))
+
+class SilentErrorGuardrails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    # rule 2: log-and-swallow
+    def test_log_and_swallow_python_bad(self):
+        self.w("a.py", "def foo():\n    try:\n        1/0\n    except Exception as err:\n        print(err)\n")
+        self.assertTrue(self.kinds("log-and-swallow", file="a.py"))
+
+    def test_log_and_swallow_python_ok(self):
+        self.w("a.py", "def foo():\n    try:\n        1/0\n    except Exception as err:\n        print(err)\n        raise\n")
+        self.assertFalse(self.kinds("log-and-swallow", file="a.py"))
+
+    def test_log_and_swallow_js_bad(self):
+        self.w("a.js", "function f() {\n  try {\n    x();\n  } catch (err) {\n    console.error(err);\n  }\n}\n")
+        self.assertTrue(self.kinds("log-and-swallow", file="a.js"))
+
+    def test_log_and_swallow_js_ok(self):
+        self.w("a.js", "function f() {\n  try {\n    x();\n  } catch (err) {\n    console.error(err);\n    throw err;\n  }\n}\n")
+        self.assertFalse(self.kinds("log-and-swallow", file="a.js"))
+
+    # rule 3: silent-fallback
+    def test_silent_fallback_python_bad(self):
+        self.w("a.py", "def foo():\n    try:\n        return int('x')\n    except Exception:\n        return None\n")
+        self.assertTrue(self.kinds("silent-fallback", file="a.py"))
+
+    def test_silent_fallback_python_ok(self):
+        self.w("a.py", "def foo():\n    try:\n        return int('x')\n    except Exception as err:\n        raise err\n")
+        self.assertFalse(self.kinds("silent-fallback", file="a.py"))
+
+    def test_silent_fallback_js_bad(self):
+        self.w("a.js", "function f() {\n  try {\n    return JSON.parse(x);\n  } catch (err) {\n    return null;\n  }\n}\n")
+        self.assertTrue(self.kinds("silent-fallback", file="a.js"))
+
+    def test_silent_fallback_js_ok(self):
+        self.w("a.js", "function f() {\n  try {\n    return JSON.parse(x);\n  } catch (err) {\n    return fallback(err);\n  }\n}\n")
+        self.assertFalse(self.kinds("silent-fallback", file="a.js"))
+
+    # rule 4: assertion_delta function
+    def test_assertion_delta_detects_deleted_assertions(self):
+        old = "def test_x():\n    assert 1 == 1\n"
+        new = "def test_x():\n    pass\n"
+        probs = deadcode.assertion_delta(old, new, "tests/test_x.py")
+        self.assertTrue(probs)
+        self.assertEqual(probs[0]["kind"], "deleted-test-assertions")
+
+    def test_assertion_delta_ok_when_assertions_remain(self):
+        old = "def test_x():\n    assert 1 == 1\n"
+        new = "def test_x():\n    assert 2 == 2\n"
+        probs = deadcode.assertion_delta(old, new, "tests/test_x.py")
+        self.assertFalse(probs)
+
+    # rule 5: tautological assertions
+    def test_tautological_assert_python_bad(self):
+        self.w("tests/test_a.py", "def test_x():\n    assert True\n")
+        self.assertTrue(self.kinds("tautological-assertion", file="tests/test_a.py"))
+
+    def test_tautological_assert_python_ok(self):
+        self.w("tests/test_a.py", "def test_x():\n    x = 1\n    assert x == 1\n")
+        self.assertFalse(self.kinds("tautological-assertion", file="tests/test_a.py"))
+
+    def test_tautological_assert_js_bad(self):
+        self.w("tests/a.test.js", "test('x', () => { expect(true).toBe(true); });\n")
+        self.assertTrue(self.kinds("tautological-assertion", file="tests/a.test.js"))
+
+    def test_tautological_assert_js_ok(self):
+        self.w("tests/a.test.js", "test('x', () => { expect(x).toBe(1); });\n")
+        self.assertFalse(self.kinds("tautological-assertion", file="tests/a.test.js"))
+
+
+class GDScriptGuardrails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    # naming
+    def test_gd_naming_func_snake_bad(self):
+        self.w("a.gd", "extends Node\nfunc LoadLevel() -> void:\n\tpass\n")
+        self.assertTrue(self.kinds("naming", file="a.gd"))
+
+    def test_gd_naming_func_snake_ok(self):
+        self.w("a.gd", "extends Node\nfunc load_level() -> void:\n\tpass\n")
+        self.assertFalse([p for p in self.kinds("naming", file="a.gd") if p.get("name") == "LoadLevel"])
+
+    def test_gd_naming_const_bad(self):
+        self.w("a.gd", "extends Node\nconst maxSpeed: int = 200\n")
+        self.assertTrue(self.kinds("naming", file="a.gd"))
+
+    def test_gd_naming_const_ok(self):
+        self.w("a.gd", "extends Node\nconst MAX_SPEED: int = 200\n")
+        self.assertFalse([p for p in self.kinds("naming", file="a.gd") if p.get("name") == "MAX_SPEED"])
+
+    def test_gd_naming_signal_bad(self):
+        self.w("a.gd", "extends Node\nsignal DoorOpened\n")
+        self.assertTrue(self.kinds("naming", file="a.gd"))
+
+    def test_gd_naming_signal_ok(self):
+        self.w("a.gd", "extends Node\nsignal door_opened\n")
+        self.assertFalse([p for p in self.kinds("naming", file="a.gd") if p.get("name") == "door_opened"])
+
+    def test_gd_naming_class_name_bad(self):
+        self.w("a.gd", "extends Node\nclass_name bad_name\n")
+        self.assertTrue(self.kinds("naming", file="a.gd"))
+
+    def test_gd_naming_class_name_ok(self):
+        self.w("a.gd", "extends Node\nclass_name GoodName\n")
+        self.assertFalse([p for p in self.kinds("naming", file="a.gd") if p.get("name") == "GoodName"])
+
+    # perf
+    def test_gd_process_no_print_bad(self):
+        self.w("a.gd", "extends Node\nfunc _process(delta: float) -> void:\n\tprint(delta)\n")
+        self.assertTrue(self.kinds("gd-process-no-print", file="a.gd"))
+
+    def test_gd_process_no_print_ok(self):
+        self.w("a.gd", "extends Node\nfunc _ready() -> void:\n\tprint(\"hi\")\n")
+        self.assertFalse(self.kinds("gd-process-no-print", file="a.gd"))
+
+    def test_gd_process_no_get_node_bad(self):
+        self.w("a.gd", "extends Node\nfunc _process(delta: float) -> void:\n\tvar n: Node = get_node(\"A\")\n")
+        self.assertTrue(self.kinds("gd-process-no-get-node", file="a.gd"))
+
+    def test_gd_process_no_get_node_ok(self):
+        self.w("a.gd", "extends Node\n@onready var n: Node = get_node(\"A\")\nfunc _process(delta: float) -> void:\n\tpass\n")
+        self.assertFalse(self.kinds("gd-process-no-get-node", file="a.gd"))
+
+    def test_gd_process_no_is_instance_valid_bad(self):
+        self.w("a.gd", "extends Node\nfunc _physics_process(delta: float) -> void:\n\tif is_instance_valid(self):\n\t\tpass\n")
+        self.assertTrue(self.kinds("gd-process-no-is-instance-valid", file="a.gd"))
+
+    def test_gd_process_no_is_instance_valid_ok(self):
+        self.w("a.gd", "extends Node\nfunc _ready() -> void:\n\tif is_instance_valid(self):\n\t\tpass\n")
+        self.assertFalse(self.kinds("gd-process-no-is-instance-valid", file="a.gd"))
+
+    def test_gd_process_no_emit_bad(self):
+        self.w("a.gd", "extends Node\nsignal s\nfunc _process(delta: float) -> void:\n\temit_signal(\"s\")\n")
+        self.assertTrue(self.kinds("gd-process-no-emit", file="a.gd"))
+
+    def test_gd_process_no_emit_ok(self):
+        self.w("a.gd", "extends Node\nsignal s\nfunc _ready() -> void:\n\temit_signal(\"s\")\n")
+        self.assertFalse(self.kinds("gd-process-no-emit", file="a.gd"))
+
+    def test_gd_prefer_preload_bad(self):
+        self.w("a.gd", "extends Node\nvar tex = load(\"res://a.png\")\n")
+        self.assertTrue(self.kinds("gd-prefer-preload", file="a.gd"))
+
+    def test_gd_prefer_preload_ok(self):
+        self.w("a.gd", "extends Node\nvar tex = preload(\"res://a.png\")\n")
+        self.assertFalse(self.kinds("gd-prefer-preload", file="a.gd"))
+
+    def test_gd_hotpath_prefer_int_vectors_bad(self):
+        self.w("a.gd", "extends Node\nfunc f() -> void:\n\tvar grid_pos: Vector2 = Vector2(1, 2)\n")
+        self.assertTrue(self.kinds("gd-hotpath-prefer-int-vectors", file="a.gd"))
+
+    def test_gd_hotpath_prefer_int_vectors_ok(self):
+        self.w("a.gd", "extends Node\nfunc f() -> void:\n\tvar pos: Vector2 = Vector2(1.5, 2.5)\n")
+        self.assertFalse(self.kinds("gd-hotpath-prefer-int-vectors", file="a.gd"))
+
+    def test_gd_hotpath_prefer_packed_array_bad(self):
+        self.w("a.gd", "extends Node\nvar points_buffer: Array = []\n")
+        self.assertTrue(self.kinds("gd-hotpath-prefer-packed-array", file="a.gd"))
+
+    def test_gd_hotpath_prefer_packed_array_ok(self):
+        self.w("a.gd", "extends Node\nvar points_buffer: PackedVector2Array = PackedVector2Array()\n")
+        self.assertFalse(self.kinds("gd-hotpath-prefer-packed-array", file="a.gd"))
+
+
+class LuaGuardrails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    def test_lua_no_print_bad(self):
+        self.w("a.lua", "local function f()\n  print('hi')\nend\n")
+        self.assertTrue(self.kinds("lua-no-print", file="a.lua"))
+
+    def test_lua_no_print_ok(self):
+        self.w("a.lua", "local function f()\n  return 1\nend\n")
+        self.assertFalse(self.kinds("lua-no-print", file="a.lua"))
+
+    def test_lua_pcall_unchecked_bad(self):
+        self.w("a.lua", "pcall(function() end)\n")
+        self.assertTrue(self.kinds("lua-pcall-unchecked", file="a.lua"))
+
+    def test_lua_pcall_unchecked_ok(self):
+        self.w("a.lua", "local ok, err = pcall(function() end)\n")
+        self.assertFalse(self.kinds("lua-pcall-unchecked", file="a.lua"))
+
+    def test_lua_empty_error_handler_bad(self):
+        self.w("a.lua", "local ok, err = pcall(function() end)\nif not ok then\nend\n")
+        self.assertTrue(self.kinds("lua-no-empty-error-handler", file="a.lua"))
+
+    def test_lua_empty_error_handler_ok(self):
+        self.w("a.lua", "local ok, err = pcall(function() end)\nif not ok then\n  error(err)\nend\n")
+        self.assertFalse(self.kinds("lua-no-empty-error-handler", file="a.lua"))
+
+    def test_lua_naming_bad(self):
+        self.w("a.lua", "local function BadName()\nend\n")
+        self.assertTrue(self.kinds("lua-naming", file="a.lua"))
+
+    def test_lua_naming_ok(self):
+        self.w("a.lua", "local function good_name()\nend\n")
+        self.assertFalse(self.kinds("lua-naming", file="a.lua"))
+
+    def test_lua_unsafe_load_bad(self):
+        self.w("a.lua", "local f = loadstring('return 1')\n")
+        self.assertTrue(self.kinds("lua-unsafe-load", file="a.lua"))
+
+    def test_lua_unsafe_load_ok(self):
+        self.w("a.lua", "local m = require('mod')\n")
+        self.assertFalse(self.kinds("lua-unsafe-load", file="a.lua"))
+
+
+class PythonGuardrails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    def test_bare_except_bad(self):
+        self.w("a.py", "def f():\n    try:\n        x()\n    except:\n        return 1\n")
+        self.assertTrue(self.kinds("bare-except", file="a.py"))
+
+    def test_bare_except_ok(self):
+        self.w("a.py", "def f():\n    try:\n        x()\n    except ValueError:\n        return 1\n")
+        self.assertFalse(self.kinds("bare-except", file="a.py"))
+
+    def test_unsafe_eval_bad(self):
+        self.w("a.py", "def f(x):\n    return eval(x)\n")
+        self.assertTrue(self.kinds("unsafe-eval", file="a.py"))
+
+    def test_unsafe_eval_ok(self):
+        self.w("a.py", "def f(x):\n    return int(x)\n")
+        self.assertFalse(self.kinds("unsafe-eval", file="a.py"))
+
+    def test_shell_injection_bad(self):
+        self.w("a.py", "import subprocess\ndef f():\n    subprocess.run('ls', shell=True)\n")
+        self.assertTrue(self.kinds("shell-injection", file="a.py"))
+
+    def test_shell_injection_ok(self):
+        self.w("a.py", "import subprocess\ndef f():\n    subprocess.run(['ls'])\n")
+        self.assertFalse(self.kinds("shell-injection", file="a.py"))
+
+    def test_unsafe_deserialize_bad(self):
+        self.w("a.py", "import pickle\ndef f(b):\n    return pickle.loads(b)\n")
+        self.assertTrue(self.kinds("unsafe-deserialize", file="a.py"))
+
+    def test_unsafe_deserialize_ok(self):
+        self.w("a.py", "import json\ndef f(b):\n    return json.loads(b)\n")
+        self.assertFalse(self.kinds("unsafe-deserialize", file="a.py"))
+
+
+class HtmlGuardrails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    def test_html_missing_lang_bad(self):
+        self.w("a.html", "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"description\" content=\"x\"><link rel=\"canonical\" href=\"/\"><title>t</title></head><body></body></html>")
+        self.assertTrue(self.kinds("html-lang", file="a.html"))
+
+    def test_html_ok_minimal(self):
+        self.w("a.html", "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"description\" content=\"x\"><link rel=\"canonical\" href=\"/\"><title>t</title></head><body></body></html>")
+        self.assertFalse(self.kinds("html-lang", file="a.html"))
+        self.assertFalse(self.kinds("html-doctype", file="a.html"))
+
+    def test_html_img_alt_bad(self):
+        self.w("a.html", "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"description\" content=\"x\"><link rel=\"canonical\" href=\"/\"><title>t</title></head><body><img src=\"a.png\"></body></html>")
+        self.assertTrue(self.kinds("html-img-alt", file="a.html"))
+
+    def test_html_img_alt_ok(self):
+        self.w("a.html", "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"description\" content=\"x\"><link rel=\"canonical\" href=\"/\"><title>t</title></head><body><img src=\"a.png\" alt=\"a\"></body></html>")
+        self.assertFalse(self.kinds("html-img-alt", file="a.html"))
+
+
+class JsTsGuardrails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    def test_js_no_debugger_bad(self):
+        self.w("a.js", "function f() { debugger; }\n")
+        self.assertTrue(self.kinds("js-no-debugger", file="a.js"))
+
+    def test_js_no_debugger_ok(self):
+        self.w("a.js", "function f() { return 1; }\n")
+        self.assertFalse(self.kinds("js-no-debugger", file="a.js"))
+
+    def test_ts_no_any_bad(self):
+        self.w("a.ts", "const x: any = 1;\n")
+        self.assertTrue(self.kinds("ts-no-any", file="a.ts"))
+
+    def test_ts_no_any_ok(self):
+        self.w("a.ts", "const x: number = 1;\n")
+        self.assertFalse(self.kinds("ts-no-any", file="a.ts"))
+
+    def test_js_no_console_bad(self):
+        self.w("a.js", "function f() { console.log('x'); }\n")
+        self.assertTrue(self.kinds("js-no-console", file="a.js"))
+
+    def test_js_no_console_ok(self):
+        self.w("a.js", "function f() { return 1; }\n")
+        self.assertFalse(self.kinds("js-no-console", file="a.js"))

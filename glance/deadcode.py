@@ -247,6 +247,8 @@ def _file_kind(path):
         return "perl"
     if suf == ".lua":
         return "lua"
+    if suf in (".html", ".htm"):
+        return "html"
     if suf in (".bat", ".cmd"):
         return "batch"
     if suf in (".f90", ".f95", ".f03", ".f", ".for"):
@@ -1016,6 +1018,330 @@ def _iter_source_lines(src):
 def _add_problem(problems, file, line, kind, name, what, tool):
     problems.append({"file": file, "line": int(line), "kind": kind, "name": name, "what": what, "tool": tool})
 
+def _js_ts_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_c_like(src)
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+        suf = p.suffix.lower()
+        is_test = _is_test_file(rel)
+        for i, line in enumerate(mlines, 1):
+            s = line.strip()
+            if not s:
+                continue
+            # js-no-debugger
+            if re.search(r'\bdebugger\b\s*;?', s):
+                _add_problem(problems, rel, i, "js-no-debugger", "debugger",
+                             "remove debugger statement", "lint")
+            # js-no-console
+            if re.search(r'\bconsole\.log\s*\(', s):
+                _add_problem(problems, rel, i, "js-no-console", "console.log",
+                             "remove console.log; use a proper logger or remove debug output", "lint")
+            # js-no-alert
+            if re.search(r'\b(?:alert|confirm|prompt)\s*\(', s):
+                _add_problem(problems, rel, i, "js-no-alert", "alert",
+                             "avoid alert/confirm/prompt; use UI components", "lint")
+            # js-no-with
+            if re.search(r'\bwith\s*\(', s):
+                _add_problem(problems, rel, i, "js-no-with", "with",
+                             "do not use with(); it makes scope ambiguous", "lint")
+            # ts-no-any
+            if suf in ('.ts', '.tsx'):
+                if re.search(r':\s*any\b', s) or re.search(r'\bas\s+any\b', s) or re.search(r'<any>', s):
+                    _add_problem(problems, rel, i, "ts-no-any", "any",
+                                 "avoid explicit any; use a specific type or unknown", "types")
+                # ts-no-non-null-assertion (heuristic: x!./x![ / x!) but not != !==)
+                # match identifier/)/] followed by ! followed by . [ ) ; , or end
+                if re.search(r'[A-Za-z0-9_\)\]\']!\s*[\.\[\)\,;\n]', s) and not re.search(r'!=', s):
+                    _add_problem(problems, rel, i, "ts-no-non-null-assertion", "!",
+                                 "avoid non-null assertion (!); handle null/undefined explicitly", "types")
+            # js-no-var (prefer let/const)
+            if re.match(r'^(?:export\s+)?var\s+', s):
+                _add_problem(problems, rel, i, "js-no-var", "var",
+                             "use let or const instead of var", "lint")
+            # test-only: no arbitrary sleep
+            if is_test:
+                if re.search(r'\b(?:setTimeout|setInterval)\s*\(\s*[^,]+,\s*\d+\s*\)', s):
+                    _add_problem(problems, rel, i, "js-no-test-sleep", "sleep",
+                                 "avoid arbitrary sleep/timeouts in tests; wait for a condition/event", "tests")
+                if re.search(r'\b(?:sleep|delay)\s*\(\s*\d+\s*\)', s):
+                    _add_problem(problems, rel, i, "js-no-test-sleep", "sleep",
+                                 "avoid arbitrary sleep/timeouts in tests; wait for a condition/event", "tests")
+    return problems
+
+def _html_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        text = _read_text(p)
+        lower = text.lower()
+        lines = text.splitlines()
+
+        # doctype must be first non-comment content and be html5
+        stripped_lead = re.sub(r'<!--.*?-->', '', text, flags=re.S).lstrip()
+        if not stripped_lead.lower().startswith('<!doctype html'):
+            # find line
+            line = 1
+            for i, ln in enumerate(lines, 1):
+                s = ln.strip()
+                if not s or s.startswith('<!--'):
+                    continue
+                line = i
+                break
+            _add_problem(problems, rel, line, "html-doctype", "doctype",
+                         "DOCTYPE must be <!DOCTYPE html> and be the first non-comment content", "html")
+        # lang
+        mhtml = re.search(r'<html\b([^>]*)>', lower)
+        if mhtml:
+            if not re.search(r'\blang\s*=\s*["\'][^"\']+["\']', mhtml.group(1)):
+                line = text[:mhtml.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-lang", "html",
+                             "<html> must have a non-empty lang attribute", "html")
+        # title present and non-empty
+        mtitle = re.search(r'<title\b[^>]*>(.*?)</title>', text, flags=re.I|re.S)
+        if not mtitle:
+            _add_problem(problems, rel, 1, "html-title", "title", "<title> must be present and non-empty", "html")
+        elif not mtitle.group(1).strip():
+            line = text[:mtitle.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-title", "title", "<title> must be non-empty", "html")
+        # meta charset
+        if not re.search(r'<meta\b[^>]*charset\s*=\s*["\']?[^"\'>\s]+', lower):
+            _add_problem(problems, rel, 1, "html-meta-charset", "meta", "<meta charset> must be present", "html")
+        # meta viewport
+        if not re.search(r'<meta\b[^>]*name\s*=\s*["\']viewport["\']', lower):
+            _add_problem(problems, rel, 1, "html-meta-viewport", "meta", '<meta name="viewport"> must be present', "html")
+        # meta description non-empty
+        mdesc = re.search(r'<meta\b([^>]*name\s*=\s*["\']description["\'][^>]*)>', text, flags=re.I)
+        if not mdesc:
+            _add_problem(problems, rel, 1, "html-meta-description", "meta", '<meta name="description"> must be present and non-empty', "html")
+        else:
+            mcont = re.search(r'content\s*=\s*["\']([^"\']*)["\']', mdesc.group(1), flags=re.I)
+            if not mcont or not mcont.group(1).strip():
+                line = text[:mdesc.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-meta-description", "meta", '<meta name="description"> content must be non-empty', "html")
+        # canonical
+        mcanon = re.search(r'<link\b([^>]*rel\s*=\s*["\']canonical["\'][^>]*)>', text, flags=re.I)
+        if not mcanon:
+            _add_problem(problems, rel, 1, "html-link-canonical", "link", '<link rel="canonical"> must be present with non-empty href', "html")
+        else:
+            mhref = re.search(r'href\s*=\s*["\']([^"\']*)["\']', mcanon.group(1), flags=re.I)
+            if not mhref or not mhref.group(1).strip():
+                line = text[:mcanon.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-link-canonical", "link", 'canonical href must be non-empty', "html")
+        # script inside head (simple scope)
+        mhead = re.search(r'<head\b[^>]*>(.*?)</head>', text, flags=re.I|re.S)
+        if mhead:
+            head = mhead.group(1)
+            for sm in re.finditer(r'<script\b', head, flags=re.I):
+                line = text[:mhead.start(1) + sm.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-head-script", "script",
+                             "do not put <script> in <head>; move to end of body or use defer/module", "html")
+        # img alt
+        for m in re.finditer(r'<img\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            if not re.search(r'\balt\s*=', attrs, flags=re.I):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-img-alt", "img", "<img> must have an alt attribute", "html")
+        # inline style
+        for m in re.finditer(r'\bstyle\s*=\s*["\']', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-no-inline-style", "style",
+                         "avoid inline style attributes; use CSS classes", "html")
+            break
+        # inline event handlers
+        for m in re.finditer(r'\son(?:click|load|error|mouseover|mouseout|submit|change|input|keyup|keydown)\s*=\s*["\']', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-no-inline-handler", "on*",
+                         "avoid inline event handler attributes; use addEventListener", "html")
+            break
+        # button without type
+        for m in re.finditer(r'<button\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            if not re.search(r'\btype\s*=', attrs, flags=re.I):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-button-type", "button", "<button> must have an explicit type attribute", "html")
+        # duplicate ids
+        seen_ids = {}
+        for m in re.finditer(r'\bid\s*=\s*["\']([^"\']+)["\']', text, flags=re.I):
+            val = m.group(1)
+            if val in seen_ids:
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-duplicate-id", val, f'duplicate id "{val}"', "html")
+            else:
+                seen_ids[val] = True
+        # positive tabindex
+        for m in re.finditer(r'\btabindex\s*=\s*["\']([1-9]\d*)["\']', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-tabindex-positive", m.group(1), "avoid positive tabindex; use 0 or -1", "html")
+    return problems
+
+def _lua_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_python_like(src)  # good enough for -- comments and strings
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+        for i, line in enumerate(mlines, 1):
+            s = line.strip()
+            if not s:
+                continue
+            # lua-no-print
+            if re.search(r'\bprint\s*\(', s):
+                _add_problem(problems, rel, i, "lua-no-print", "print",
+                             "do not leave print() calls in code; use a logger or remove", "lint")
+            # lua-no-load-user-input / unsafe dynamic load
+            if re.search(r'\b(?:loadstring|dofile)\s*\(', s) or re.search(r'(?<!\.)\bload\s*\(', s):
+                _add_problem(problems, rel, i, "lua-unsafe-load", "load",
+                             "avoid dynamic code loading (load/loadstring/dofile); use safe static requires", "security")
+            # lua-pcall-unchecked: pcall/xpcall as bare statement (result discarded)
+            if re.match(r'^(?:pcall|xpcall)\s*\(', s):
+                _add_problem(problems, rel, i, "lua-pcall-unchecked", "pcall",
+                             "pcall result is ignored; capture ok, err and handle the error", "error")
+            # lua-no-empty-error-handler
+            if re.match(r'^if\s+not\s+[A-Za-z_]\w*\s+then\s*(?:--.*)?$', s):
+                # look ahead for end
+                j = i
+                while j < len(mlines) and not mlines[j].strip():
+                    j += 1
+                if j < len(mlines) and mlines[j].strip() == 'end':
+                    _add_problem(problems, rel, i, "lua-no-empty-error-handler", "if-not-ok",
+                                 "empty error handler hides failures; handle or propagate the error", "error")
+            if re.match(r'^if\s+not\s+[A-Za-z_]\w*\s+then\s+end\s*$', s):
+                _add_problem(problems, rel, i, "lua-no-empty-error-handler", "if-not-ok",
+                             "empty error handler hides failures; handle or propagate the error", "error")
+            # naming: function
+            m = re.match(r'^(?:local\s+)?function\s+([A-Za-z_][\w\.:]*)\s*\(', s)
+            if m:
+                name = m.group(1)
+                # take last segment for method names
+                simple = name.split(':')[-1].split('.')[-1]
+                if simple.startswith('_'):
+                    check = simple[1:] or simple
+                    ok = re.fullmatch(r'_*[a-z][a-z0-9_]*', simple) is not None
+                else:
+                    ok = re.fullmatch(r'[a-z][a-z0-9_]*', simple) is not None or re.fullmatch(r'[A-Z][A-Za-z0-9]*', simple) is not None
+                # enforce snake_case for functions
+                if not re.fullmatch(r'_?[a-z][a-z0-9_]*', simple):
+                    _add_problem(problems, rel, i, "lua-naming", simple,
+                                 "Lua function name must be snake_case", "naming")
+            # local variable naming (simple)
+            m = re.match(r'^local\s+([A-Za-z_]\w*)\s*=', s)
+            if m:
+                name = m.group(1)
+                # allow ALL_CAPS constants
+                if _is_const_name(name):
+                    pass
+                elif name.startswith('_'):
+                    if not re.fullmatch(r'_+[a-z][a-z0-9_]*|_+', name):
+                        _add_problem(problems, rel, i, "lua-naming", name,
+                                     "Lua local name must be snake_case (or _snake_case / ALL_CAPS for constants)", "naming")
+                else:
+                    if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+                        _add_problem(problems, rel, i, "lua-naming", name,
+                                     "Lua local name must be snake_case (or ALL_CAPS for constants)", "naming")
+    return problems
+
+def _gdscript_perf(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src_text = _read_text(p)
+        masked = _mask_python_like(src_text)
+        lines = src_text.splitlines()
+        mlines = masked.splitlines()
+
+        # collect per-frame function ranges (_process/_physics_process)
+        frame_ranges = []
+        func_stack = []  # (name, indent, start)
+        for i, raw in enumerate(mlines):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            mfunc = re.match(r'^(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(', stripped)
+            if mfunc:
+                # close any funcs at same or greater indent
+                while func_stack and indent <= func_stack[-1][1]:
+                    nm, ind, st = func_stack.pop()
+                    if nm in ('_process', '_physics_process'):
+                        frame_ranges.append((st, i-1, nm))
+                func_stack.append((mfunc.group(1), indent, i))
+        while func_stack:
+            nm, ind, st = func_stack.pop()
+            if nm in ('_process', '_physics_process'):
+                frame_ranges.append((st, len(mlines)-1, nm))
+
+        def in_frame(li):
+            for st, en, nm in frame_ranges:
+                if st < li <= en:
+                    return nm
+            return None
+
+        for i, raw in enumerate(mlines):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            lineno = i + 1
+            frame = in_frame(i)
+
+            if frame:
+                # 1. print / string formatting in per-frame
+                if re.search(r'\b(?:print|prints|printraw|print_debug|printerr)\s*\(', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-print", frame,
+                                 "do not print in per-frame callbacks; remove or throttle behind a debug flag", "perf")
+                # string formatting % or .format( (heuristic)
+                if re.search(r'"\s*%\s*[^\s=]|\bString\s*\(', stripped) or re.search(r'\.format\s*\(', stripped):
+                    # avoid false positives on simple cases? keep narrow
+                    if re.search(r'"\s*%', stripped) or re.search(r'\.format\s*\(', stripped):
+                        _add_problem(problems, rel, lineno, "gd-process-no-print", frame,
+                                     "avoid per-frame string formatting/allocation; precompute or throttle", "perf")
+
+                # 2. get_node / $NodePath
+                if re.search(r'\bget_node(?:_or_null)?\s*\(', stripped) or re.search(r'(?<!["\'])\$[A-Za-z_/"%]', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-get-node", frame,
+                                 "cache node lookups in @onready instead of per-frame get_node/$", "perf")
+
+                # 3. is_instance_valid()
+                if re.search(r'\bis_instance_valid\s*\(', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-is-instance-valid", frame,
+                                 "avoid per-frame is_instance_valid(); track validity via signals/lifecycle", "perf")
+
+                # 6. emit
+                if re.search(r'\bemit_signal\s*\(|\.emit\s*\(', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-emit", frame,
+                                 "avoid emitting signals every frame; throttle or switch to polling", "perf")
+
+            # 7. class-scope/top-level load() (prefer preload)
+            if indent == 0 and frame is None:
+                # top-level load() assignment/use
+                if re.search(r'(?<!pre)\bload\s*\(', stripped) and not re.search(r'^\s*func\b', stripped):
+                    # skip if inside a comment-like? masked already
+                    _add_problem(problems, rel, lineno, "gd-prefer-preload", "load",
+                                 "use preload() for class-scope resources; load() is runtime lookup", "perf")
+
+            # 4. hotpath prefer int vectors (narrow heuristic)
+            # flag Vector2/Vector3 in contexts with grid/cell/tile/map/floor/round variable names
+            if re.search(r'\bVector[23]\s*\(', stripped):
+                if re.search(r'\b(?:grid|cell|tile|map|coord|coords|index|idx|chunk|block)\w*\b', stripped, re.I):
+                    _add_problem(problems, rel, lineno, "gd-hotpath-prefer-int-vectors", "Vector",
+                                 "prefer Vector2i/Vector3i for grid/cell integer math (30-40% faster)", "perf")
+
+            # 5. generic Array for numeric buffers (narrow heuristic)
+            m = re.match(r'^(?:@export\s+)?(?:var|const)\s+([A-Za-z_]\w*)\s*:\s*Array\b(?!\[)', stripped)
+            if m:
+                name = m.group(1)
+                if re.search(r'(?:buffer|points|vertices|values|numbers|floats|ints|indices|data|samples|coords|positions)\b', name, re.I):
+                    _add_problem(problems, rel, lineno, "gd-hotpath-prefer-packed-array", name,
+                                 "prefer a Packed*Array for numeric buffers to avoid Variant boxing", "perf")
+
+    return problems
+
 def _gdscript_untyped(root, files):
     problems = []
     for p in files:
@@ -1661,70 +1987,144 @@ def _gdscript_naming(root, files):
         src = _read_text(p)
         masked = _mask_python_like(src)
         lines = masked.splitlines()
-        # determine top-level (indent 0) vs inside func
+
+        # file name: snake_case
+        stem = p.stem
+        if stem and not re.fullmatch(r'[a-z][a-z0-9_]*|[a-z][a-z0-9_]*[a-z0-9]', stem):
+            # allow common Godot names? keep conservative: only flag obvious non-snake_case
+            if re.search(r'[A-Z]', stem) or re.search(r'-', stem):
+                _add_problem(problems, rel, 1, "naming", p.name,
+                             "GDScript file name must be snake_case (e.g. yaml_parser.gd)", "naming")
+
         func_indent = None
-        for i, line in enumerate(lines, 1):
-            raw = line
+        for i, raw in enumerate(lines, 1):
             stripped = raw.strip()
             if not stripped:
                 continue
             indent = len(raw) - len(raw.lstrip(' \t'))
-            mfunc = re.match(r'^(\s*(?:static\s+)?)func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', stripped)
-            if indent == 0:
-                func_indent = None
-            if mfunc and indent == 0 or (mfunc and func_indent is None):
-                # top-level func
-                params = mfunc.group(3)
-                for param in _split_params(params):
-                    param=param.strip()
-                    if not param: continue
-                    pm = re.match(r'^(?:\.\.\.)?([A-Za-z_]\w*)', param)
-                    if pm:
-                        pname=pm.group(1)
-                        if not _is_camel(pname):
-                            _add_problem(problems, rel, i, "naming", pname, "local variable/parameter must be camelCase starting with a lowercase letter", "naming")
-                func_indent = indent
+
+            # class_name: PascalCase
+            m = re.match(r'^class_name\s+([A-Za-z_]\w*)\b', stripped)
+            if m:
+                name = m.group(1)
+                if not _is_pascal(name):
+                    _add_problem(problems, rel, i, "naming", name, "class_name must be PascalCase", "naming")
                 continue
-            # detect end of function by dedent
-            if func_indent is not None and indent <= func_indent and not stripped.startswith('#'):
-                # new top-level block
-                if mfunc:
-                    pass
+
+            # enum name and members
+            m = re.match(r'^enum\s+([A-Za-z_]\w*)\s*\{?(.*)$', stripped)
+            if m:
+                ename = m.group(1)
+                if not _is_pascal(ename):
+                    _add_problem(problems, rel, i, "naming", ename, "enum name must be PascalCase", "naming")
+                # members on same line
+                rest = m.group(2)
+                # collect until closing brace
+                enum_text = rest
+                if '{' in stripped and '}' not in stripped:
+                    for j in range(i, min(i+20, len(lines))):
+                        enum_text += " " + lines[j].strip()
+                        if '}' in lines[j]:
+                            break
+                for mm in re.finditer(r'\b([A-Za-z_]\w*)\b\s*(?==|,|})', enum_text):
+                    member = mm.group(1)
+                    if member == ename:
+                        continue
+                    if member and not _is_const_name(member):
+                        _add_problem(problems, rel, i, "naming", member, "enum member must be CONSTANT_CASE", "naming")
+                continue
+
+            # signal: snake_case (past tense heuristic conservative - only enforce snake_case)
+            m = re.match(r'^signal\s+([A-Za-z_]\w*)\b', stripped)
+            if m:
+                name = m.group(1)
+                if not re.fullmatch(r'[a-z_][a-z0-9_]*', name) or re.search(r'[A-Z]', name):
+                    _add_problem(problems, rel, i, "naming", name, "signal name must be snake_case", "naming")
+                continue
+
+            # function
+            mfunc = re.match(r'^(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', stripped)
+            if mfunc:
+                fname = mfunc.group(1)
+                # allow built-in callbacks like _ready, _process, _physics_process, _init
+                if fname.startswith('_'):
+                    check_name = fname[1:] if len(fname) > 1 else fname
+                    if check_name and not re.fullmatch(r'[a-z_][a-z0-9_]*', fname):
+                        _add_problem(problems, rel, i, "naming", fname, "function name must be snake_case", "naming")
                 else:
+                    if not re.fullmatch(r'[a-z][a-z0-9_]*', fname):
+                        _add_problem(problems, rel, i, "naming", fname, "function name must be snake_case", "naming")
+                # params: snake_case
+                for param in _split_params(mfunc.group(2)):
+                    param = param.strip()
+                    if not param:
+                        continue
+                    # skip typed defaults noise
+                    pm = re.match(r'^(?:\.\.\.)?\s*([A-Za-z_]\w*)', param)
+                    if not pm:
+                        continue
+                    pname = pm.group(1)
+                    if pname in {"self"}:
+                        continue
+                    if pname.startswith('_'):
+                        ok = re.fullmatch(r'_[a-z0-9_]*', pname) is not None
+                    else:
+                        ok = re.fullmatch(r'[a-z][a-z0-9_]*', pname) is not None
+                    if not ok:
+                        _add_problem(problems, rel, i, "naming", pname, "parameter name must be snake_case", "naming")
+                if indent == 0:
+                    func_indent = 0
+                elif func_indent is None:
+                    func_indent = indent
+                continue
+
+            # track leaving top-level func by indent
+            if func_indent is not None and indent <= func_indent and not stripped.startswith(('var ', 'const ', 'func ', 'signal ', '@', '#')):
+                # a top-level-ish line; rough heuristic
+                if indent == 0:
                     func_indent = None
+
             # top-level const/var
-            m = re.match(r'^(?:@(?:[A-Za-z_]\w*(?:\([^)]*\))?)\s+)*(?:static\s+)?(const|var)\s+([A-Za-z_]\w*)\b', stripped)
-            if m and (func_indent is None or indent == 0):
-                kind, name = m.group(1), m.group(2)
-                if kind == 'const':
+            m = re.match(r'^(?:@(?:export|onready|export_range|export_group|export_subgroup|export_color_no_alpha|export_multiline|export_node_path|export_flags|export_enum|export_file|export_dir|export_global_file|export_global_dir|export_placeholder|export_exp_easing)(?:\([^)]*\))?\s+)*(?:static\s+)?(const|var)\s+([A-Za-z_]\w*)\b', stripped)
+            if m and indent == 0:
+                decl, name = m.group(1), m.group(2)
+                if decl == 'const':
                     if not _is_const_name(name):
-                        _add_problem(problems, rel, i, "naming", name, "constant name must be ALL_CAPS", "naming")
+                        _add_problem(problems, rel, i, "naming", name, "constant name must be CONSTANT_CASE", "naming")
                 else:
-                    # global var at top-level: PascalCase, not all caps unless constant
-                    if _is_const_name(name):
-                        _add_problem(problems, rel, i, "naming", name, "global variable must not be ALL_CAPS unless it is a constant", "naming")
-                    elif not _is_pascal(name):
-                        _add_problem(problems, rel, i, "naming", name, "global variable must start with a capital letter (PascalCase)", "naming")
+                    if name.startswith('_'):
+                        if not re.fullmatch(r'_[a-z][a-z0-9_]*|_[a-z0-9_]*', name):
+                            _add_problem(problems, rel, i, "naming", name, "private member name must be _snake_case", "naming")
+                    else:
+                        if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+                            _add_problem(problems, rel, i, "naming", name, "variable name must be snake_case", "naming")
                 continue
-            # local var inside func
-            if func_indent is not None and indent > func_indent:
+
+            # local var/const inside func
+            if func_indent is not None and indent > 0:
                 m = re.match(r'^(?:var|const)\s+([A-Za-z_]\w*)\b', stripped)
                 if m:
                     name = m.group(1)
-                    # local/const inside func: prompt says local rule for locals; constants? treat const as constant naming
-                    # but "constant = GDScript const..." says const names ALL_CAPS
                     if stripped.startswith('const '):
                         if not _is_const_name(name):
-                            _add_problem(problems, rel, i, "naming", name, "constant name must be ALL_CAPS", "naming")
+                            _add_problem(problems, rel, i, "naming", name, "constant name must be CONSTANT_CASE", "naming")
                     else:
-                        if not _is_camel(name):
-                            _add_problem(problems, rel, i, "naming", name, "local variable must be camelCase starting with a lowercase letter", "naming")
-                # for loop var
+                        if name.startswith('_'):
+                            if not re.fullmatch(r'_[a-z][a-z0-9_]*|_[a-z0-9_]*', name):
+                                _add_problem(problems, rel, i, "naming", name, "variable name must be snake_case", "naming")
+                        else:
+                            if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+                                _add_problem(problems, rel, i, "naming", name, "variable name must be snake_case", "naming")
+                    continue
                 m = re.match(r'^for\s+([A-Za-z_]\w*)\b', stripped)
                 if m:
-                    name=m.group(1)
-                    if not _is_camel(name):
-                        _add_problem(problems, rel, i, "naming", name, "local variable must be camelCase starting with a lowercase letter", "naming")
+                    name = m.group(1)
+                    if not re.fullmatch(r'[a-z][a-z0-9_]*|_[a-z][a-z0-9_]*', name):
+                        _add_problem(problems, rel, i, "naming", name, "loop variable name must be snake_case", "naming")
+                    continue
+
+        # Node name PascalCase - where detectable in scene-like assignments? conservative: skip (hard to detect reliably in .gd)
+
     return problems
 
 def _c_like_naming(root, files, kind):
@@ -3503,6 +3903,149 @@ def baseline_snapshot(root):
         pass
     return snap
 
+def _tautological_assertions(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        if not _is_test_file(rel):
+            continue
+        src = _read_text(p)
+        suf = p.suffix.lower()
+        if suf == ".py":
+            try:
+                tree = ast.parse(src)
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    test = node.test
+                    # assert True / assert False (tautological pass)
+                    if isinstance(test, ast.Constant) and test.value is True:
+                        _add_problem(problems, rel, node.lineno, "tautological-assertion", "assert",
+                                     "assertion is always true and proves nothing", "tests")
+                    # assert X == X / assert X is X
+                    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+                        left = test.left
+                        right = test.comparators[0]
+                        op = test.ops[0]
+                        if isinstance(op, (ast.Eq, ast.Is)):
+                            if isinstance(left, ast.Constant) and isinstance(right, ast.Constant) and left.value == right.value:
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", "assert",
+                                             "assertion compares a constant to itself and proves nothing", "tests")
+                            elif isinstance(left, ast.Name) and isinstance(right, ast.Name) and left.id == right.id:
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", "assert",
+                                             "assertion compares a name to itself and proves nothing", "tests")
+                elif isinstance(node, ast.Call):
+                    f = node.func
+                    fname = None
+                    if isinstance(f, ast.Attribute):
+                        fname = f.attr
+                    elif isinstance(f, ast.Name):
+                        fname = f.id
+                    if fname in ("assertTrue", "assert_"):
+                        if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is True:
+                            _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                         "assertion is always true and proves nothing", "tests")
+                    if fname == "assertFalse":
+                        if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is False:
+                            _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                         "assertion is always false in a tautological way and proves nothing", "tests")
+                    if fname in ("assertEqual", "assertEquals", "assertIs"):
+                        if len(node.args) >= 2:
+                            a, b = node.args[0], node.args[1]
+                            if isinstance(a, ast.Constant) and isinstance(b, ast.Constant) and a.value == b.value:
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                             "assertion compares a constant to itself and proves nothing", "tests")
+                            elif isinstance(a, ast.Name) and isinstance(b, ast.Name) and a.id == b.id:
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                             "assertion compares a name to itself and proves nothing", "tests")
+        elif suf in (".js", ".mjs", ".ts", ".tsx"):
+            lines = src.splitlines()
+            for i, line in enumerate(lines, 1):
+                s = line.strip()
+                # expect(true).toBe(true) / expect(false).toBe(false) / expect(1).toBe(1)
+                m = re.search(r'\bexpect\s*\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:[^"\\])*"|\'(?:[^\'\\])*\')\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:[^"\\])*"|\'(?:[^\'\\])*\')\s*\)', s)
+                if m and m.group(1) == m.group(2):
+                    _add_problem(problems, rel, i, "tautological-assertion", "expect",
+                                 "assertion compares a constant to itself and proves nothing", "tests")
+                # expect(x).toBe(x)
+                m2 = re.search(r'\bexpect\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)', s)
+                if m2 and m2.group(1) == m2.group(2):
+                    _add_problem(problems, rel, i, "tautological-assertion", "expect",
+                                 "assertion compares a name to itself and proves nothing", "tests")
+                # assert(true) / assert.ok(true)
+                m3 = re.search(r'\bassert(?:\.ok)?\s*\(\s*true\s*[\),]', s)
+                if m3:
+                    _add_problem(problems, rel, i, "tautological-assertion", "assert",
+                                 "assertion is always true and proves nothing", "tests")
+        elif suf == ".rs":
+            for i, line in enumerate(src.splitlines(), 1):
+                s = line.strip()
+                if re.search(r'\bassert!\s*\(\s*true\s*\)', s):
+                    _add_problem(problems, rel, i, "tautological-assertion", "assert",
+                                 "assertion is always true and proves nothing", "tests")
+                m = re.search(r'\bassert_eq!\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)', s)
+                if m and m.group(1).strip() == m.group(2).strip():
+                    _add_problem(problems, rel, i, "tautological-assertion", "assert_eq",
+                                 "assertion compares a value to itself and proves nothing", "tests")
+    return problems
+
+def _count_assertions_text(path, text):
+    """Count test assertions in source text (heuristic, low false positive)."""
+    suf = pathlib.Path(path).suffix.lower()
+    if not text:
+        return 0
+    if suf == ".py":
+        try:
+            tree = ast.parse(text)
+        except Exception:
+            # fallback: count 'assert ' lines
+            return sum(1 for ln in text.splitlines() if ln.lstrip().startswith("assert ") or ln.lstrip().startswith("assert("))
+        n = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                n += 1
+            elif isinstance(node, ast.Call):
+                f = node.func
+                name = None
+                if isinstance(f, ast.Attribute) and f.attr.startswith("assert"):
+                    name = f.attr
+                elif isinstance(f, ast.Name) and f.id.startswith("assert"):
+                    name = f.id
+                if name:
+                    n += 1
+        return n
+    # JS/TS/Jest/Vitest/Mocha
+    if suf in (".js", ".mjs", ".ts", ".tsx"):
+        pats = [
+            r'\bexpect\s*\(',
+            r'\bassert\s*[\.\(]',
+            r'\bassert(?:Equal|NotEqual|StrictEqual|NotStrictEqual|DeepEqual|NotDeepEqual|True|False|Throws|Rejects|Match|Ok|Fail)\s*\(',
+        ]
+        return sum(len(re.findall(p, text)) for p in pats)
+    # Rust
+    if suf == ".rs":
+        return len(re.findall(r'\bassert(?:_eq|_ne|_matches)?!\s*\(', text))
+    # Go
+    if suf == ".go":
+        return len(re.findall(r'\b(?:t|b)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\bassert\.', text))
+    # generic fallback
+    return len(re.findall(r'\bassert\b', text))
+
+def assertion_delta(old_source, new_source, path):
+    """Return problems when test assertion count drops to 0 from >0."""
+    problems = []
+    try:
+        rel = str(path)
+    except Exception:
+        rel = "<unknown>"
+    old_n = _count_assertions_text(rel, old_source or "")
+    new_n = _count_assertions_text(rel, new_source or "")
+    if old_n > 0 and new_n == 0:
+        problems.append({"file": rel, "line": 1, "kind": "deleted-test-assertions", "name": "<assertions>",
+                         "what": f"test assertions dropped from {old_n} to 0; do not delete or gut tests", "tool": "ast-assertions"})
+    return problems
+
 def baseline_problems(root, baseline):
     problems=[]
     if not isinstance(baseline, dict):
@@ -3693,6 +4236,64 @@ def _py_in_lock(node, parents):
             return cur
     return None
 
+def _py_security(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        try:
+            tree = ast.parse(src)
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            # bare except
+            if isinstance(node, ast.Try):
+                for h in node.handlers:
+                    if h.type is None:
+                        _add_problem(problems, rel, h.lineno, "bare-except", "except",
+                                     "bare except catches everything; catch a specific exception", "error")
+            if isinstance(node, ast.Call):
+                f = node.func
+                # eval/exec
+                if isinstance(f, ast.Name) and f.id in {"eval", "exec"}:
+                    _add_problem(problems, rel, node.lineno, "unsafe-eval", f.id,
+                                 f"{f.id}() executes arbitrary code; avoid or use a safe alternative", "security")
+                # os.system
+                if isinstance(f, ast.Attribute) and f.attr == "system" and isinstance(f.value, ast.Name) and f.value.id == "os":
+                    _add_problem(problems, rel, node.lineno, "shell-injection", "os.system",
+                                 "os.system() invokes a shell; use subprocess with a list and shell=False", "security")
+                # subprocess with shell=True
+                if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess":
+                    if f.attr in {"run", "call", "check_call", "check_output", "Popen"}:
+                        for kw in node.keywords:
+                            if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                                _add_problem(problems, rel, node.lineno, "shell-injection", f.attr,
+                                             "shell=True enables shell injection; pass args as a list with shell=False", "security")
+                # unsafe deserialize
+                if isinstance(f, ast.Attribute) and f.attr in {"load", "loads"} and isinstance(f.value, ast.Name):
+                    if f.value.id in {"pickle", "marshal", "dill", "shelve"}:
+                        _add_problem(problems, rel, node.lineno, "unsafe-deserialize", f"{f.value.id}.{f.attr}",
+                                     f"{f.value.id}.{f.attr}() can execute arbitrary code on untrusted data", "security")
+                # yaml.load without SafeLoader
+                if isinstance(f, ast.Attribute) and f.attr == "load" and isinstance(f.value, ast.Name) and f.value.id == "yaml":
+                    safe = False
+                    for kw in node.keywords:
+                        if kw.arg == "Loader":
+                            if isinstance(kw.value, ast.Attribute) and kw.value.attr in {"SafeLoader", "CSafeLoader"}:
+                                safe = True
+                            if isinstance(kw.value, ast.Name) and kw.value.id in {"SafeLoader", "CSafeLoader"}:
+                                safe = True
+                    if len(node.args) >= 2:
+                        a2 = node.args[1]
+                        if isinstance(a2, ast.Attribute) and a2.attr in {"SafeLoader", "CSafeLoader"}:
+                            safe = True
+                        if isinstance(a2, ast.Name) and a2.id in {"SafeLoader", "CSafeLoader"}:
+                            safe = True
+                    if not safe:
+                        _add_problem(problems, rel, node.lineno, "unsafe-deserialize", "yaml.load",
+                                     "yaml.load() without SafeLoader can execute arbitrary objects; use safe_load()", "security")
+    return problems
+
 def _py_round4(root, files):
     problems = []
     for p in files:
@@ -3771,6 +4372,63 @@ def _py_round4(root, files):
                     if empty:
                         _add_problem(problems, rel, h.lineno, "empty-catch", "except",
                                      "handle the error: log it, re-raise, or return explicitly", "control")
+
+        # log-and-swallow / silent-fallback
+        def _py_is_log_call(expr):
+            if not isinstance(expr, ast.Call):
+                return False
+            f = expr.func
+            if isinstance(f, ast.Name) and f.id in {"print"}:
+                return True
+            if isinstance(f, ast.Attribute) and f.attr in {"debug", "info", "warning", "warn", "error", "exception", "critical", "log", "trace", "print_exc", "print_exception", "print_stack"}:
+                return True
+            return False
+        def _py_is_bare_fallback_return(stmt):
+            if not isinstance(stmt, ast.Return):
+                return False
+            v = stmt.value
+            if v is None:
+                return True
+            if isinstance(v, ast.Constant) and v.value in (None, False, True, 0, "", 0.0):
+                return True
+            if isinstance(v, (ast.List, ast.Dict, ast.Set)) and len(v.elts if hasattr(v, "elts") else v.keys) == 0:
+                return True
+            if isinstance(v, ast.Tuple) and len(v.elts) == 0:
+                return True
+            # negative zero / simple numeric literals
+            if isinstance(v, ast.UnaryOp) and isinstance(v.op, (ast.UAdd, ast.USub)) and isinstance(v.operand, ast.Constant) and isinstance(v.operand.value, (int, float)):
+                return True
+            return False
+        def _py_name_used_in(node, name):
+            if not name:
+                return False
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and n.id == name:
+                    return True
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == name:
+                    return True
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                for h in node.handlers:
+                    body = h.body
+                    if not body:
+                        continue
+                    # skip empty-catch (already reported)
+                    if len(body) == 1 and isinstance(body[0], ast.Pass):
+                        continue
+                    if len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+                        continue
+                    # log-and-swallow: body is only log/print expr calls
+                    if all(isinstance(s, ast.Expr) and _py_is_log_call(s.value) for s in body):
+                        _add_problem(problems, rel, h.lineno, "log-and-swallow", "except",
+                                     "catch only logs the error; re-raise or return an explicit failure", "control")
+                        continue
+                    # silent-fallback: single bare literal return, caught name unused
+                    if len(body) == 1 and _py_is_bare_fallback_return(body[0]):
+                        if not _py_name_used_in(body[0], h.name):
+                            _add_problem(problems, rel, h.lineno, "silent-fallback", "except",
+                                         "catch returns a bare fallback and hides the error; re-raise or handle explicitly", "control")
 
         # mutable-default
         for node in ast.walk(tree):
@@ -4493,23 +5151,50 @@ def _c_like_round4(root, files, kind):
         for idx, line in enumerate(mlines):
             s = line.strip()
             # catch (...) { } or catch { }
-            m = re.match(r'^(?:}?\s*)?(?:catch|except)\b[^{]*\{(.*)$', s)
+            m = re.search(r'\b(?:catch|except)\b[^{]*\{(.*)$', s)
             if m:
                 # find block end
                 bend = block_end.get(idx)
-                # if on same line
+                body_lines = None
                 if bend == idx:
                     # empty body on same line: catch (...) { }
                     inner = s[s.find('{')+1:s.rfind('}')].strip()
                     if inner == '':
                         _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                    else:
+                        body_lines = [inner]
                 elif bend is not None:
                     body_lines = [mlines[k].strip() for k in range(idx+1, bend) if mlines[k].strip()]
                     if len(body_lines) == 0:
                         _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                        body_lines = None
                     elif len(body_lines) == 1 and body_lines[0] in {"pass", "Pass", "PASS"}:
                         _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                        body_lines = None
                     # comments were masked out, so "only comment" becomes empty; handled
+                if body_lines:
+                    def _is_log_stmt(stmt):
+                        stmt = stmt.rstrip(';').strip()
+                        return bool(re.match(r'^(?:console\.(?:log|error|warn|info|debug|trace)|(?:\w+\.)*(?:log|logger|logging)\.(?:log|error|warn|warning|info|debug|trace|exception|critical|fatal)|(?:log|logger|logging)\.(?:log|error|warn|warning|info|debug|trace|exception|critical|fatal)|print(?:ln|f|_r)?|printf|eprintln!|println!|dbg!|System\.(?:out|err)\.print(?:ln)?|e\.printStackTrace\(\)|traceback\.print_exc\(\))\s*\(', stmt))
+                    def _is_bare_fallback_return_stmt(stmt):
+                        stmt = stmt.strip()
+                        return bool(re.match(r'^return\s+(?:null|None|nil|undefined|false|true|0|0\.0|""|\'\'|``|\[\]|\{\}|\(\)|void\s+0)\s*;?$', stmt))
+                    # extract catch param name if any
+                    mname = re.search(r'\((?:[^()]*(?:\s+|\*))?([A-Za-z_]\w*)\s*(?::[^()]*)?\)\s*\{', s)
+                    if not mname:
+                        mname = re.search(r'\bcatch\s+([A-Za-z_]\w*)\s*\{', s)
+                    catch_name = mname.group(1) if mname else None
+                    has_control = any(re.search(r'\b(?:throw|raise|return|rethrow)\b|console\.(?:log|error)\?\?$', b) for b in body_lines)
+                    # log-and-swallow
+                    if (not has_control) and all(_is_log_stmt(b) for b in body_lines):
+                        _add_problem(problems, rel, idx+1, "log-and-swallow", "catch",
+                                     "catch only logs the error; re-raise or return an explicit failure", "control")
+                    # silent-fallback: single return of bare literal, catch name unused
+                    elif len(body_lines) == 1 and _is_bare_fallback_return_stmt(body_lines[0]):
+                        b = body_lines[0]
+                        if not (catch_name and re.search(r'\b' + re.escape(catch_name) + r'\b', b)):
+                            _add_problem(problems, rel, idx+1, "silent-fallback", "catch",
+                                         "catch returns a bare fallback and hides the error; re-raise or handle explicitly", "control")
 
         # sleep-in-lock
         # detect lock scopes heuristically
@@ -4725,7 +5410,7 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     skipped = []
     py_files, js_files, sh_files, nix_files = [], [], [], []
     gd_files, ts_files, rs_files, go_files, cs_files, kt_files, sw_files = [], [], [], [], [], [], []
-    c_files, cpp_files, java_files, php_files, pl_files, lua_files, bat_files, f90_files = [], [], [], [], [], [], [], []
+    c_files, cpp_files, java_files, php_files, pl_files, lua_files, bat_files, f90_files, html_files = [], [], [], [], [], [], [], [], []
     for p in _iter_files(root, paths=paths):
         kind = _file_kind(p)
         if kind == "python":
@@ -4758,6 +5443,8 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
             pl_files.append(p)
         elif kind == "lua":
             lua_files.append(p)
+        elif kind == "html":
+            html_files.append(p)
         elif kind == "batch":
             bat_files.append(p)
         elif kind == "fortran":
@@ -4877,11 +5564,19 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     mll = max_line_length
     if not isinstance(mll, int) or isinstance(mll, bool) or mll < 40 or mll > 500:
         mll = 120
-    all_text_files = py_files + js_files + ts_files + gd_files + rs_files + go_files + cs_files + kt_files + sw_files + c_files + cpp_files + java_files + php_files + pl_files + lua_files + bat_files + f90_files + sh_files + nix_files
+    all_text_files = py_files + js_files + ts_files + gd_files + rs_files + go_files + cs_files + kt_files + sw_files + c_files + cpp_files + java_files + php_files + pl_files + lua_files + bat_files + f90_files + sh_files + nix_files + html_files
 
     # round 4
     problems.extend(_py_round4(root, py_ok))
+    problems.extend(_py_security(root, py_ok))
     problems.extend(_gd_round4(root, gd_files))
+    problems.extend(_gdscript_perf(root, gd_files))
+    if lua_files:
+        problems.extend(_lua_check(root, lua_files))
+    if html_files:
+        problems.extend(_html_check(root, html_files))
+    if js_files or ts_files:
+        problems.extend(_js_ts_check(root, js_files + ts_files))
     for kind_name, flist in (("js", js_files), ("ts", ts_files), ("rust", rs_files), ("go", go_files), ("csharp", cs_files), ("kotlin", kt_files), ("swift", sw_files), ("c", c_files), ("cpp", cpp_files), ("java", java_files), ("php", php_files)):
         if flist:
             problems.extend(_c_like_round4(root, flist, kind_name))
@@ -4901,6 +5596,9 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
 
     # round 3: complexity
     problems.extend(_complexity_rules(root, files_by_kind, max_complexity, max_nesting, max_tiny_classes))
+
+    # tautological assertions (test files)
+    problems.extend(_tautological_assertions(root, py_files + js_files + ts_files + rs_files))
 
     # round 3: allow-list problems + global-state allow filtering
     problems.extend(allow_problems)
