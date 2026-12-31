@@ -411,12 +411,17 @@ def t_write(ctx, a):
         p = ctx.path(a.get("path"), write=True)
         if p.name == ".glance-keep":
             raise ToolError(deadcode.keep_write_refusal())
+        if p.name == ".glance-allow":
+            raise ToolError(deadcode.allow_write_refusal())
         ctx.permit(p, a.get("reason"))
         content = a.get("content")
         if not isinstance(content, str):
             raise ToolError("content must be a string")
         new = not p.exists()
         old = "" if new else p.read_text(errors="replace")
+        refusal = deadcode.suppression_or_test_delete_refusal(ctx.rel(p), old, content, new_file=new)
+        if refusal:
+            raise ToolError(refusal)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
         ctx.claim(p)
@@ -431,6 +436,8 @@ def t_edit(ctx, a):
         p = ctx.path(a.get("path"), write=True)
         if p.name == ".glance-keep":
             raise ToolError(deadcode.keep_write_refusal())
+        if p.name == ".glance-allow":
+            raise ToolError(deadcode.allow_write_refusal())
         ctx.permit(p, a.get("reason"))
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
@@ -444,6 +451,9 @@ def t_edit(ctx, a):
         if n > 1 and not a.get("replace_all"):
             raise ToolError("old text occurs %d times in %s; add more context or set replace_all" % (n, a["path"]))
         result = text.replace(old_text, new_text) if a.get("replace_all") else text.replace(old_text, new_text, 1)
+        refusal = deadcode.suppression_or_test_delete_refusal(ctx.rel(p), text, result, new_file=False)
+        if refusal:
+            raise ToolError(refusal)
         p.write_text(result)
         ctx.claim(p)
         diff, adds, dels = _diff(text, result, ctx.rel(p))
@@ -1031,31 +1041,46 @@ def _project_root(ctx):
     return pathlib.Path(root) if root else ctx.root
 
 
-def _max_function_lines(ctx):
+def _limit_setting(ctx, name):
     try:
         proj = org.project_of(ctx.agent)
     except Exception:
         proj = None
-    if isinstance(proj, dict) and proj.get("max_function_lines") is not None:
-        return proj.get("max_function_lines")
+    if isinstance(proj, dict) and proj.get(name) is not None:
+        return proj.get(name)
     meta = getattr(getattr(ctx, "session", None), "meta", None) or {}
-    return meta.get("max_function_lines")
+    return meta.get(name)
+
+def _max_function_lines(ctx):
+    return _limit_setting(ctx, "max_function_lines")
+
+
+def _deadcode_limits(ctx):
+    return dict(
+        max_function_lines=_limit_setting(ctx, "max_function_lines"),
+        max_complexity=_limit_setting(ctx, "max_complexity"),
+        max_nesting=_limit_setting(ctx, "max_nesting"),
+        max_tiny_classes=_limit_setting(ctx, "max_tiny_classes"),
+        max_line_length=_limit_setting(ctx, "max_line_length"),
+    )
 
 
 def _deadcode_check_for_tool(ctx, a):
     target = a.get("path")
     root = _project_root(ctx)
-    mfl = _max_function_lines(ctx)
+    kwargs = _deadcode_limits(ctx)
     if isinstance(target, str) and target.strip():
         p = ctx.path(target)
         if p.is_dir():
-            return deadcode.check(p, max_function_lines=mfl)
-        return deadcode.check(root, paths=[p], max_function_lines=mfl)
-    return deadcode.check(root, max_function_lines=mfl)
+            return deadcode.check(p, **kwargs)
+        return deadcode.check(root, paths=[p], **kwargs)
+    return deadcode.check(root, **kwargs)
 
 
 def _gate_deadcode(ctx, cmd):
     if deadcode.touches_keep(cmd):
+        if ".glance-allow" in (cmd or "") and deadcode._touches_named_file(cmd, ".glance-allow"):
+            return deadcode.allow_write_refusal()
         return deadcode.keep_write_refusal()
     kind = classify_tool("bash", {"command": cmd})[0]
     if kind not in deadcode.GATE_KINDS:
@@ -1072,7 +1097,12 @@ def _gate_deadcode(ctx, cmd):
     root = deadcode.project_root(proj, ctx.root)
     if not root:
         return None
-    res = deadcode.check(root, max_function_lines=_max_function_lines(ctx))
+    baseline = None
+    try:
+        baseline = (ctx.session.meta or {}).get("deadcode_baseline")
+    except Exception:
+        baseline = None
+    res = deadcode.check(root, baseline=baseline, **_deadcode_limits(ctx))
     if res.get("problems"):
         return deadcode.gate_message(res, limit=60)
     return None
@@ -1109,12 +1139,18 @@ def t_bash(ctx, a):
             timeout = min(max(int(a.get("timeout") or 120), 1), 600)
         except (TypeError, ValueError):
             timeout = 120
+        cmd2 = deadcode.with_warning_flags(cmd)
         # an approved one-way command runs as the user (git push needs ~/.ssh); everything else in the sandbox
         locked = ctx.locked()
-        argv = ["bash", "-c", cmd] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd]
+        argv = ["bash", "-c", cmd2] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd2]
+        env = dict(os.environ)
+        env["CFLAGS"] = (env.get("CFLAGS", "") + " -Werror=parentheses").strip()
+        env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " -Werror=parentheses").strip()
+        if repo_ok:
+            env.update(NO_HOOKS_ENV)
         proc = subprocess.Popen(argv, cwd=ctx.root if ctx.root.is_dir() else "/tmp", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True,
-                                env=dict(os.environ, **NO_HOOKS_ENV) if repo_ok else None)   # (no hooks outside the sandbox)
+                                env=env)
         deadline = time.time() + timeout
         out = b""
         try:
@@ -1469,6 +1505,12 @@ def t_accept_task(ctx, a):
         raise ToolError("task is required")
     sid = ctx.session.id
     t = _org(lambda: org.accept_task(sid, task))
+    try:
+        root = _project_root(ctx)
+        ctx.session.meta["deadcode_baseline"] = deadcode.baseline_snapshot(root)
+        ctx.session.save()
+    except Exception:
+        pass
     return "accepted task %s (%s): %s" % (
         t["id"],
         t.get("role"),
@@ -1502,6 +1544,19 @@ def t_finish_task(ctx, a):
         for test in project.get("tests", []):
             text, err = t_bash(ctx, {"command": test["command"], "timeout": 600})
             results.append({"name": test["name"], "ok": not err, "output": text})
+        # coverage + baseline gate (after tests pass)
+        if results and all(r["ok"] for r in results):
+            root = pathlib.Path(project.get("root") or ctx.root)
+            baseline = (ctx.session.meta or {}).get("deadcode_baseline")
+            dc = deadcode.check(root, baseline=baseline, **_deadcode_limits(ctx))
+            if dc.get("problems"):
+                results.append({"name": "deadcode", "ok": False, "output": deadcode.gate_message(dc, limit=40)})
+            cov = deadcode.coverage_gate(root, project.get("tests") or [])
+            if cov.get("problems"):
+                msg = "untested functions: " + ", ".join(f"{p['file']}:{p['line']} {p['name']}" for p in cov["problems"][:40])
+                results.append({"name": "coverage", "ok": False, "output": msg + "\nwrite unit tests for them"})
+            for note in cov.get("skipped") or []:
+                results.append({"name": "coverage", "ok": True, "output": "skipped: " + note})
         return results
 
     sid = ctx.session.id

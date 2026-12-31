@@ -461,12 +461,16 @@ class ClaudeCodeRunner(agent.Runner):
                 full = ctx.path(args.get(FILE_WRITE[name]) or "", write=True)
                 if full.name == ".glance-keep":
                     return deadcode.keep_write_refusal()
+                if full.name == ".glance-allow":
+                    return deadcode.allow_write_refusal()
                 ctx.permit(full, self.last_say())
                 ctx.claim(full)
             elif name == "Bash":
                 cmd = args.get("command") or ""
                 bare = cmd[len(tools.NO_HOOKS_PREFIX):] if cmd.startswith(tools.NO_HOOKS_PREFIX) else cmd
                 if deadcode.touches_keep(cmd):
+                    if ".glance-allow" in cmd and deadcode._touches_named_file(cmd, ".glance-allow"):
+                        return deadcode.allow_write_refusal()
                     return deadcode.keep_write_refusal()
                 if tid and bare in (self.unboxed.get(tid), self.approved.get(tid)) and (bare == cmd or tid in self.repo_ok):
                     return None   # approved a moment ago (Claude Code asks a second time for the same call)
@@ -488,7 +492,9 @@ class ClaudeCodeRunner(agent.Runner):
                     if deadcode.gate_enabled(self.session.meta, proj):
                         root = deadcode.project_root(proj, self.root)
                         if root:
-                            res = deadcode.check(root)
+                            meta = self.session.meta if isinstance(self.session.meta, dict) else {}
+                            kwargs = {k: (proj or {}).get(k, meta.get(k)) for k in ("max_function_lines","max_complexity","max_nesting","max_tiny_classes","max_line_length")}
+                            res = deadcode.check(root, baseline=meta.get("deadcode_baseline"), **kwargs)
                             if res.get("problems"):
                                 return deadcode.gate_message(res, limit=60)
                 why = one_way(cmd)

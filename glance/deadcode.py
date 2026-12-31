@@ -12,8 +12,10 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
+import tempfile
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "result", "dist", "build", "vendor"}
 TIMEOUT = 120
@@ -66,7 +68,7 @@ def _is_test_file(rel):
     return "tests" in parts or name.startswith("test_") or name.endswith("_test.py")
 
 def _load_keep(root):
-    keep = set()  # entries as ('name', name) or ('path', rel, name)
+    keep = set()  # ('name', name) | ('path', rel, name) | ('line', rel, line)
     p = pathlib.Path(root) / ".glance-keep"
     try:
         text = p.read_text(errors="replace")
@@ -77,25 +79,97 @@ def _load_keep(root):
         if not line or line.startswith("#"):
             continue
         if ":" in line:
-            path, name = line.rsplit(":", 1)
-            keep.add(("path", path.strip().replace("\\", "/"), name.strip()))
+            path, tail = line.rsplit(":", 1)
+            path = path.strip().replace("\\", "/")
+            tail = tail.strip()
+            if tail.isdigit():
+                keep.add(("line", path, int(tail)))
+            else:
+                keep.add(("path", path, tail))
         else:
             keep.add(("name", line))
     return keep
 
-def _kept(keep, rel, name):
+def _kept(keep, rel, name, line=None):
     rel = rel.replace(os.sep, "/")
     if ("name", name) in keep:
         return True
     if ("path", rel, name) in keep:
         return True
-    # also allow basename match for path:name
+    if line is not None and ("line", rel, int(line)) in keep:
+        return True
+    # also allow basename match for path:name / path:line
     for k in keep:
         if k[0] == "path" and k[2] == name:
-            # match if endswith
+            if rel == k[1] or rel.endswith("/" + k[1]) or k[1].endswith("/" + rel):
+                return True
+        if line is not None and k[0] == "line" and int(k[2]) == int(line):
             if rel == k[1] or rel.endswith("/" + k[1]) or k[1].endswith("/" + rel):
                 return True
     return False
+
+ALLOW_FILE = ".glance-allow"
+
+def _load_allow(root):
+    # returns (allowed_set, problems) where allowed_set has ('path', rel, name)
+    allowed = set()
+    problems = []
+    p = pathlib.Path(root) / ALLOW_FILE
+    try:
+        text = p.read_text(errors="replace")
+    except OSError:
+        return allowed, problems
+    for i, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        # format: path:name  # reason
+        if "#" not in raw:
+            problems.append({"file": ALLOW_FILE, "line": i, "kind": "global-state", "name": line,
+                             "what": "allow entry needs a reason (add ' # reason')", "tool": "allow"})
+            continue
+        left, reason = raw.split("#", 1)
+        if not reason.strip():
+            problems.append({"file": ALLOW_FILE, "line": i, "kind": "global-state", "name": left.strip(),
+                             "what": "allow entry needs a reason (add ' # reason')", "tool": "allow"})
+            continue
+        left = left.strip()
+        if ":" in left:
+            path, name = left.rsplit(":", 1)
+            allowed.add(("path", path.strip().replace("\\", "/"), name.strip()))
+        else:
+            # allow bare name? treat as name
+            allowed.add(("name", left))
+    return allowed, problems
+
+def _allowed(allow_set, rel, name):
+    rel = rel.replace(os.sep, "/")
+    if ("name", name) in allow_set:
+        return True
+    if ("path", rel, name) in allow_set:
+        return True
+    for k in allow_set:
+        if k[0] == "path" and k[2] == name:
+            if rel == k[1] or rel.endswith("/" + k[1]) or k[1].endswith("/" + rel):
+                return True
+    return False
+
+SUPPRESSION_PATTERNS = [
+    r"#\s*noqa\b", r"#\s*type:\s*ignore\b", r"#\s*pyright:\s*ignore\b", r"#\s*pylint:\s*disable\b",
+    r"#\s*fmt:\s*off\b", r"@ts-ignore\b", r"@ts-nocheck\b", r"@ts-expect-error\b", r"eslint-disable\b",
+    r"//\s*nolint\b", r"//nolint\b", r"#\[\s*allow\(", r"#\!\[\s*allow\(", r"@SuppressWarnings\b",
+    r"#\s*pragma\s+warning\s+disable\b", r"#\s*shellcheck\s+disable\b", r"#\s*gdlint:\s*ignore\b",
+    r"@warning_ignore\b",
+]
+_SUPPRESSION_RE = re.compile("|".join(SUPPRESSION_PATTERNS))
+
+def count_suppressions(text):
+    if not text:
+        return 0
+    return len(_SUPPRESSION_RE.findall(text))
+
+def suppression_delta(old, new):
+    return count_suppressions(new) - count_suppressions(old)
 
 def _collect_all_names(py_path):
     names = set()
@@ -2233,9 +2307,1164 @@ def _layout_all(root, files_by_kind):
             pass
         problems.extend(_layout_check(root, files, kind))
     return problems
-def check(root, paths=None, max_function_lines=None):
+
+# ---------------- round 3 rules ----------------
+
+C_LIKE_KINDS = {"js","ts","tsx","c","cpp","java","csharp","go","rust","kotlin","swift","php"}
+YODA_KINDS = {"c","cpp","js","ts","tsx","php","java","csharp"}
+ASSIGN_TOKENS = {"=","+=","-=","*=","/=","%=","&=","|=","^=","<<=",">>=",">>>=","**=","//="}
+CMP_TOKENS = {"==","!=","===","!==","is","is not"}
+BOOL_COMPARE_NAMES = {"true","false","True","False"}
+SIDE_EFFECT_NAMES = ("next","pop","push","append","add","remove","delete","insert","set","update","clear","write","send","go","move","increment","decrement","reset","put","shift","unshift","splice")
+
+def _is_ident_char(ch):
+    return ch == '_' or ch.isalnum()
+
+def _tokenize_expr(src, i=0, end=None):
+    # simple tokenizer for C-like / GDScript expressions
+    out = []
+    n = len(src) if end is None else min(end, len(src))
+    while i < n:
+        ch = src[i]
+        if ch.isspace():
+            i += 1; continue
+        if ch in ('"', "'"):
+            q = ch; i += 1
+            while i < n and src[i] != q:
+                if src[i] == '\\': i += 2
+                else: i += 1
+            if i < n: i += 1
+            out.append(("str", q)); continue
+        if ch.isdigit():
+            j = i
+            while j < n and (src[j].isalnum() or src[j] in '._xXbBoO'): j += 1
+            out.append(("num", src[i:j])); i = j; continue
+        if ch == '_' or ch.isalpha():
+            j = i
+            while j < n and _is_ident_char(src[j]): j += 1
+            out.append(("name", src[i:j])); i = j; continue
+        # multi-char ops
+        for op in ("===","!==",">>>=","<<=",">>=","==","!=","<=",">=","&&","||","++","--","+=","-=","*=","/=","%=","&=","|=","^=","->","::","**","//"):
+            if src.startswith(op, i):
+                out.append(("op", op)); i += len(op); break
+        else:
+            out.append(("pun", ch)); i += 1
+    return out
+
+def _token_texts(tokens):
+    return [t[1] for t in tokens]
+
+def _is_literal_or_const(tok, prev=None):
+    if tok[0] in ("num", "str"):
+        return True
+    if tok[0] == "name":
+        v = tok[1]
+        if v in ("true","false","True","False","null","None","nil","NULL"):
+            return True
+        if v.isupper() and len(v) > 1:
+            return True
+        if prev and prev[1] == "const":
+            return True
+    return False
+
+def _is_assignable_expr(tokens):
+    # conservative: plain name, member access, index expression
+    if not tokens:
+        return False
+    # strip outer parens
+    ts = list(tokens)
+    while len(ts) >= 2 and ts[0][1] == '(' and ts[-1][1] == ')':
+        depth = 0; ok=True
+        for k,(tt,tv) in enumerate(ts):
+            if tv=='(': depth+=1
+            elif tv==')': depth-=1
+            if depth==0 and k != len(ts)-1: ok=False; break
+        if ok: ts = ts[1:-1]
+        else: break
+    if len(ts) == 1 and ts[0][0] == "name":
+        return True
+    # member/index chain ending with name or ]
+    # allow name(.name|->name|[...])+
+    i=0
+    if not (ts[i][0] == "name"): return False
+    i=1
+    ok=False
+    while i < len(ts):
+        tv=ts[i][1]
+        if tv in ('.','->','::'):
+            if i+1 < len(ts) and ts[i+1][0] == "name":
+                i += 2; ok=True; continue
+            return False
+        if tv == '[':
+            depth=0; j=i
+            while j < len(ts):
+                if ts[j][1]=='[': depth+=1
+                elif ts[j][1]==']':
+                    depth-=1
+                    if depth==0: break
+                j+=1
+            if j>=len(ts): return False
+            i=j+1; ok=True; continue
+        return False
+    return ok
+
+def _split_top(tokens, ops):
+    # split by operators at top paren/bracket depth
+    parts=[]; cur=[]; depth=0; br=0; bc=0
+    for t in tokens:
+        v=t[1]
+        if v=='(': depth+=1
+        elif v==')': depth=max(0,depth-1)
+        elif v=='[': br+=1
+        elif v==']': br=max(0,br-1)
+        elif v=='{': bc+=1
+        elif v=='}': bc=max(0,bc-1)
+        if depth==0 and br==0 and bc==0 and v in ops:
+            parts.append(cur); cur=[]; parts.append([t])
+        else:
+            cur.append(t)
+    parts.append(cur)
+    return parts
+
+def _has_assignment(tokens, lang_kind):
+    # = but not == === != !== <= >= =>, += etc, ++ --, python :=
+    texts = _token_texts(tokens)
+    for i,t in enumerate(tokens):
+        v=t[1]
+        if v in ('+=','-=','*=','/=','%=','&=','|=','^=','<<=','>>=','>>>=','**=','//='):
+            return True
+        if v in ('++','--'):
+            return True
+        if v == ':=':
+            return True
+        if v == '=':
+            # exclude == === <= >= != =>
+            if i+1 < len(tokens) and tokens[i+1][1] == '=': continue
+            if i>0 and tokens[i-1][1] in ('!','<','>','='): continue
+            # arrow => 
+            if i+1 < len(tokens) and tokens[i+1][1] == '>': continue
+            return True
+    return False
+
+def _normalize_call_args(text):
+    return re.sub(r'\s+', ' ', text.strip())
+
+def _collect_calls_from_tokens(tokens):
+    calls=[]
+    i=0
+    while i < len(tokens):
+        if tokens[i][0] == 'name' and i+1 < len(tokens) and tokens[i+1][1] == '(':
+            # capture name (including member chain before)
+            j=i-1
+            name_parts=[tokens[i][1]]
+            k=i-1
+            # walk back over .name
+            while k-1 >= 0 and tokens[k][1] == '.' and tokens[k-1][0] == 'name':
+                name_parts.insert(0,'.'); name_parts.insert(0,tokens[k-1][1]); k-=2
+            fname=''.join(name_parts)
+            # find matching )
+            depth=0; j=i+1; args=[]
+            while j < len(tokens):
+                if tokens[j][1]=='(': depth+=1
+                elif tokens[j][1]==')':
+                    depth-=1
+                    if depth==0:
+                        args=tokens[i+2:j]; j+=1; break
+                j+=1
+            calls.append((fname, _normalize_call_args(''.join(t[1] for t in args))))
+            i=j; continue
+        i+=1
+    return calls
+
+def _expr_complexity(tokens):
+    # count operands/operators roughly by tokens excluding parens
+    return len([t for t in tokens if t[1] not in ('(',')')])
+
+def _count_bool_ops(tokens):
+    n=0
+    for i,t in enumerate(tokens):
+        v=t[1]
+        if v in ('&&','||','and','or'):
+            n+=1
+        # python 'and'/'or' tokenized as names
+    return n
+
+def _is_plain_comparison(tokens):
+    # cheap comparison of names/literals only
+    if not tokens: return False
+    cmps={'==','!=','===','!==','<','>','<=','>='}
+    has_cmp=False
+    for t in tokens:
+        v=t[1]
+        if v in cmps: has_cmp=True; continue
+        if t[0] in ('name','num','str'): continue
+        if v in ('.','(',')','[',']',','): continue
+        return False
+    return has_cmp
+
+def _has_expensive(tokens):
+    for t in tokens:
+        if t[1] in ('/','**'): return True
+    # call?
+    for i,t in enumerate(tokens):
+        if t[0]=='name' and i+1 < len(tokens) and tokens[i+1][1]=='(': return True
+    return False
+
+def _side_effect_name(fname):
+    # take last segment
+    base=fname.split('.')[-1].lower()
+    return any(base.startswith(p) for p in SIDE_EFFECT_NAMES)
+
+def _has_side_effect(tokens):
+    if _has_assignment(tokens, None): return True
+    for fname,_ in _collect_calls_from_tokens(tokens):
+        if _side_effect_name(fname): return True
+    return False
+
+def _walk_python_condition_problems(tree, rel, problems):
+    def note(node, kind, name, what):
+        _add_problem(problems, rel, getattr(node, 'lineno', 1), kind, name, what, 'ast-rule')
+    def expr_nodes(node):
+        # nodes appearing in boolean condition context
+        if isinstance(node, ast.BoolOp):
+            return node.values
+        return [node]
+    def check_condition(test, ctx_name):
+        # assign-in-condition (NamedExpr is assignment expr) and walrus
+        for n in ast.walk(test):
+            if isinstance(n, ast.NamedExpr):
+                note(n, 'assign-in-condition', ':=', 'assignment inside a condition; move it to its own statement', )
+        # bool-compare
+        for n in ast.walk(test):
+            if isinstance(n, ast.Compare):
+                for op, comp in zip(n.ops, n.comparators):
+                    if isinstance(comp, ast.Constant) and isinstance(comp.value, bool):
+                        note(n, 'bool-compare', 'bool', 'do not compare to True/False; use the value (or `not`) directly')
+        # complexity
+        bool_ops = 0
+        for n in ast.walk(test):
+            if isinstance(n, ast.BoolOp):
+                bool_ops += len(n.values) - 1
+        nodes = sum(1 for _ in ast.walk(test))
+        if bool_ops > 2 or nodes > 15:
+            note(test, 'complex-condition', ctx_name, 'condition is too complex (max 2 boolean operators and 15 AST nodes); extract parts into named Boolean variables')
+        # short-circuit order / effect
+        def collect_chain(n, op_type=None):
+            if isinstance(n, ast.BoolOp):
+                cur = op_type or type(n.op)
+                if type(n.op) == cur:
+                    out=[]
+                    for v in n.values: out.extend(collect_chain(v, cur))
+                    return out
+            return [n]
+        if isinstance(test, ast.BoolOp):
+            parts = collect_chain(test)
+            # effect: operands other than first
+            for p in parts[1:]:
+                for n in ast.walk(p):
+                    if isinstance(n, ast.NamedExpr):
+                        note(p, 'short-circuit-effect', 'side-effect', 'do not rely on short-circuit side effects: call it in its own statement')
+                        break
+                    if isinstance(n, ast.Call):
+                        fname = ''
+                        if isinstance(n.func, ast.Name): fname=n.func.id
+                        elif isinstance(n.func, ast.Attribute): fname=n.func.attr
+                        if fname and _side_effect_name(fname):
+                            note(p, 'short-circuit-effect', fname, 'do not rely on short-circuit side effects: call it in its own statement')
+                            break
+            # order: expensive before cheap
+            saw_expensive=False
+            for p in parts:
+                cheap = isinstance(p, ast.Compare) and all(isinstance(x,(ast.Name,ast.Constant,ast.Attribute,ast.Subscript)) or (isinstance(x, ast.Constant)) for x in ast.walk(p)) and not any(isinstance(x, ast.Call) for x in ast.walk(p)) and not any(isinstance(x, ast.BinOp) and isinstance(x.op,(ast.Div,ast.Pow,ast.FloorDiv)) for x in ast.walk(p))
+                # cheap = plain compare of names/literals
+                plain = isinstance(p, ast.Compare) and not any(isinstance(x,(ast.Call,ast.NamedExpr)) for x in ast.walk(p)) and not any(isinstance(x, ast.BinOp) and isinstance(x.op,(ast.Div,ast.Pow,ast.FloorDiv)) for x in ast.walk(p))
+                expensive = any(isinstance(x, ast.Call) for x in ast.walk(p)) or any(isinstance(x, ast.BinOp) and isinstance(x.op,(ast.Div,ast.Pow,ast.FloorDiv)) for x in ast.walk(p))
+                if expensive: saw_expensive=True
+                if saw_expensive and plain:
+                    note(p, 'short-circuit-order', ctx_name, 'put the cheap comparison first')
+                    break
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If):
+            check_condition(node.test, 'if')
+        elif isinstance(node, ast.While):
+            check_condition(node.test, 'while')
+        elif isinstance(node, ast.IfExp):
+            check_condition(node.test, 'ternary')
+        elif isinstance(node, ast.Assert) and node.test:
+            check_condition(node.test, 'assert')
+        # repeated-call in if/elif chain
+        if isinstance(node, ast.If):
+            chain=[]
+            cur=node
+            while True:
+                tests=[cur.test]
+                chain.append(cur.test)
+                if len(cur.orelse)==1 and isinstance(cur.orelse[0], ast.If):
+                    cur=cur.orelse[0]; continue
+                break
+            if len(chain) >= 2:
+                seen={}
+                for t in chain:
+                    for c in ast.walk(t):
+                        if isinstance(c, ast.Call):
+                            try:
+                                fname = ast.unparse(c.func)
+                                args = ','.join(ast.unparse(a) for a in c.args)
+                                key=(fname, _normalize_call_args(args))
+                            except Exception:
+                                continue
+                            seen.setdefault(key,0); seen[key]+=1
+                for (fname,args),count in seen.items():
+                    if count >= 2 and fname not in ('len','print'):
+                        note(node,'repeated-call',fname,'call it once before the chain and use a variable')
+                        break
+        # loop-var-write
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            targets=set()
+            def tnames(t):
+                if isinstance(t, ast.Name): targets.add(t.id)
+                elif isinstance(t,(ast.Tuple,ast.List)):
+                    for e in t.elts: tnames(e)
+            tnames(node.target)
+            for n in ast.walk(node):
+                if n is node: continue
+                if isinstance(n,(ast.Assign,ast.AugAssign,ast.AnnAssign)):
+                    tgs = n.targets if isinstance(n,ast.Assign) else [n.target]
+                    for tg in tgs:
+                        if isinstance(tg, ast.Name) and tg.id in targets:
+                            note(n,'loop-var-write',tg.id,'do not assign to the loop variable inside the loop body')
+                if isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id in targets:
+                    note(n,'loop-var-write',n.target.id,'do not assign to the loop variable inside the loop body')
+        # short-name and digit-suffix (python)
+        if isinstance(node, ast.FunctionDef) or isinstance(node, ast.AsyncFunctionDef):
+            for arg in list(node.args.args)+list(node.args.posonlyargs)+list(node.args.kwonlyargs)+([node.args.vararg] if node.args.vararg else [])+([node.args.kwarg] if node.args.kwarg else []):
+                nm=arg.arg
+                if nm=='_': continue
+                # short-name: allowed if induction var in counted loop - hard to know here; handled generally except i/j/k in for-range
+                if len(nm)==1 and nm not in ('i','j','k'):
+                    note(arg,'short-name',nm,'do not use single-character names (except i, j, k as loop counters)')
+                if len(nm)>1 and nm[-1].isdigit():
+                    note(arg,'short-name',nm,'do not use variable names ending in a digit')
+            # local names
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    nm=n.id
+                    if nm=='_': continue
+                    if len(nm)>1 and nm[-1].isdigit():
+                        note(n,'short-name',nm,'do not use variable names ending in a digit')
+                    if len(nm)==1 and nm not in ('i','j','k'):
+                        # allow i/j/k only if it's a for target over range
+                        allowed=False
+                        for fr in ast.walk(node):
+                            if isinstance(fr,(ast.For,ast.AsyncFor)) and isinstance(fr.target, ast.Name) and fr.target.id==nm:
+                                if isinstance(fr.iter, ast.Call) and isinstance(fr.iter.func, ast.Name) and fr.iter.func.id=='range':
+                                    allowed=True
+                        if not allowed:
+                            note(n,'short-name',nm,'do not use single-character names (except i, j, k as loop counters)')
+        # global-state
+    # module-level mutable vars
+    for node in tree.body if isinstance(tree, ast.Module) else []:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    nm=t.id
+                    if nm == '__all__' or (nm.startswith('__') and nm.endswith('__')): continue
+                    if nm.isupper(): continue
+                    # allow type alias-ish / Final? AnnAssign with Final handled? skip simple
+                    if isinstance(node, ast.AnnAssign):
+                        ann = getattr(node,'annotation',None)
+                        if isinstance(ann, ast.Name) and ann.id in ('Final','TypeAlias'): continue
+                        if isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ('Final',): continue
+                    note(node,'global-state',nm,'module-level mutable variable is global state; move it into a function or add to .glance-allow with a reason')
+        if isinstance(node, ast.Global):
+            for nm in node.names:
+                note(node,'global-state',nm,'`global` makes mutable global state; move it into a function or add to .glance-allow with a reason')
+        # singleton: module-level x = SomeClass()
+        if isinstance(node, ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0], ast.Name):
+            if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+                nm=node.targets[0].id
+                if not nm.isupper():
+                    note(node,'global-state',nm,'module-level instance looks like shared global state; move it into a function or add to .glance-allow with a reason')
+    # singleton pattern in classes
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            has_instance_attr=False; has_accessor=False
+            for item in node.body:
+                if isinstance(item, (ast.Assign, ast.AnnAssign)):
+                    targets=item.targets if isinstance(item, ast.Assign) else [item.target]
+                    for t in targets:
+                        if isinstance(t, ast.Name) and t.id.lower() in ('instance','_instance','__instance','singleton'):
+                            has_instance_attr=True
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name.lower() in ('getinstance','instance','shared','get_instance','get_shared'):
+                        has_accessor=True
+            if has_instance_attr and has_accessor:
+                note(node,'global-state',node.name,'singleton pattern is global state; avoid it or add to .glance-allow with a reason')
+
+def _python_round3(root, files):
+    problems=[]
+    for p in files:
+        rel=_rel(root,p)
+        src=_read_text(p)
+        try:
+            tree=ast.parse(src)
+        except Exception:
+            continue
+        _walk_python_condition_problems(tree, rel, problems)
+    return problems
+
+def _line_rules(root, files, max_line_length):
+    problems=[]
+    lim = max_line_length if isinstance(max_line_length, int) and 40 <= max_line_length <= 500 else 120
+    for p in files:
+        rel=_rel(root,p)
+        try:
+            text=p.read_text(errors='replace')
+        except OSError:
+            continue
+        lines=text.split('\n')
+        # trailing space / long line
+        for i,line in enumerate(lines,1):
+            # don't flag the final empty split artifact beyond real last line
+            if i == len(lines) and line == '' and text.endswith('\n'):
+                continue
+            if len(line) > lim:
+                _add_problem(problems, rel, i, 'long-line', str(len(line)), f'line is longer than {lim} characters; break it up', 'style')
+            if re.search(r'[ \t]+$', line):
+                _add_problem(problems, rel, i, 'trailing-space', 'space', 'trailing whitespace; remove it', 'style')
+        if text == '':
+            continue
+        if not text.endswith('\n'):
+            _add_problem(problems, rel, max(1,len(lines)), 'eof-newline', 'eof', 'file must end with exactly one newline', 'style')
+        elif text.endswith('\n\n'):
+            # two or more final newlines means blank last line
+            # count trailing newlines
+            j=len(text)
+            while j>0 and text[j-1]=='\n': j-=1
+            if len(text)-j != 1:
+                _add_problem(problems, rel, len(lines), 'eof-newline', 'eof', 'file must end with exactly one newline', 'style')
+    return problems
+
+def _find_conditions_gd(src):
+    # yields (line_no, condition_text, kind)
+    masked=_mask_python_like(src)
+    lines=masked.splitlines()
+    for i,line in enumerate(lines,1):
+        s=line.strip()
+        m=re.match(r'^(?:el)?if\s+(.*?):\s*(?:#.*)?$', s)
+        if m: yield i, m.group(1), 'if'; continue
+        m=re.match(r'^while\s+(.*?):\s*(?:#.*)?$', s)
+        if m: yield i, m.group(1), 'while'; continue
+        m=re.match(r'^elif\s+(.*?):\s*(?:#.*)?$', s)
+        if m: yield i, m.group(1), 'elif'; continue
+    # ternary: a if cond else b  (approx)
+    for i,line in enumerate(lines,1):
+        for m in re.finditer(r'\bif\s+(.+?)\s+else\b', line):
+            yield i, m.group(1), 'ternary'
+
+def _find_conditions_c_like(src):
+    masked=_mask_c_like(src)
+    lines=masked.splitlines()
+    # join? simple line-based for if/while/for (...)
+    i=0
+    # also scan whole masked for keywords
+    for m in re.finditer(r'\b(if|while|for|switch)\s*\(', masked):
+        kind=m.group(1)
+        start=m.end()-1
+        depth=0; j=start
+        while j < len(masked):
+            ch=masked[j]
+            if ch=='(': depth+=1
+            elif ch==')':
+                depth-=1
+                if depth==0:
+                    cond=masked[start+1:j]
+                    line_no=masked[:start].count('\n')+1
+                    if kind=='for':
+                        # condition is middle part
+                        parts=cond.split(';')
+                        if len(parts)>=2: cond=parts[1]
+                        else: cond=''
+                    yield line_no, cond, kind
+                    break
+            j+=1
+    # do-while? while (...) after do - caught as while
+    # ternary ? :
+    # rough: find ? ... : at top level not in ()? skip for now
+
+def _gd_round3(root, files):
+    problems=[]
+    for p in files:
+        rel=_rel(root,p)
+        src=_read_text(p)
+        masked=_mask_python_like(src)
+        # short-name / digit suffix
+        for i,line in enumerate(masked.splitlines(),1):
+            s=line.strip()
+            m=re.match(r'^(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', s)
+            if m:
+                for param in _split_params(m.group(2)):
+                    param=param.strip();
+                    if not param: continue
+                    pm=re.match(r'^(?:\.\.\.)?([A-Za-z_]\w*)', param)
+                    if not pm: continue
+                    nm=pm.group(1)
+                    if nm=='_': continue
+                    if len(nm)>1 and nm[-1].isdigit():
+                        _add_problem(problems, rel, i, 'short-name', nm, 'do not use variable names ending in a digit', 'naming')
+                    if len(nm)==1 and nm not in ('i','j','k'):
+                        _add_problem(problems, rel, i, 'short-name', nm, 'do not use single-character names (except i, j, k as loop counters)', 'naming')
+            # var decls
+            m=re.match(r'^(?:@(?:[A-Za-z_]\w*(?:\([^)]*\))?)\s+)*(?:static\s+)?(?:var|const)\s+([A-Za-z_]\w*)\b', s)
+            if m:
+                nm=m.group(1)
+                if nm!='_' and len(nm)>1 and nm[-1].isdigit():
+                    _add_problem(problems, rel, i, 'short-name', nm, 'do not use variable names ending in a digit', 'naming')
+                if len(nm)==1 and nm not in ('i','j','k'):
+                    _add_problem(problems, rel, i, 'short-name', nm, 'do not use single-character names (except i, j, k as loop counters)', 'naming')
+            # for var
+            m=re.match(r'^for\s+([A-Za-z_]\w*)\s*(?::[^=]+)?\s+in\b', s)
+            if m:
+                nm=m.group(1)
+                if len(nm)>1 and nm[-1].isdigit():
+                    _add_problem(problems, rel, i, 'short-name', nm, 'do not use variable names ending in a digit', 'naming')
+                if len(nm)==1 and nm not in ('i','j','k'):
+                    # allow only i/j/k in counted range loop
+                    pass
+        # conditions
+        for line_no, cond, kind in _find_conditions_gd(src):
+            toks=_tokenize_expr(cond)
+            _check_condition_tokens(problems, rel, line_no, cond, toks, 'gdscript', kind)
+        # repeated-call in if/elif chain (gdscript)
+        _gd_repeated_calls(problems, rel, src)
+        # loop-var-write
+        _gd_loop_var_write(problems, rel, src)
+        # global-state: top-level var in autoload? we detect top-level var in any gd file as mutable global unless const
+        # prompt says "GDScript top-level `var` in an autoload script" - but detecting autoload requires project.godot. We'll flag top-level vars and let allow-list cover.
+        # Better be conservative: only flag if looks like autoload? For now flag top-level var as global-state (can be allowed).
+        _gd_global_state(root, rel, src, problems)
+    return problems
+
+def _check_condition_tokens(problems, rel, line_no, cond, tokens, lang_kind, ctx_kind):
+    # assign-in-condition
+    if _has_assignment(tokens, lang_kind):
+        # allow '==' detected inside _has_assignment; good enough
+        _add_problem(problems, rel, line_no, 'assign-in-condition', ctx_kind, 'assignment inside a condition; move it to its own statement', 'ast-rule')
+    # bool-compare
+    texts=_token_texts(tokens)
+    for i,t in enumerate(tokens):
+        if t[1] in ('==','!=','===','!=='):
+            # check neighbors
+            left=tokens[i-1] if i-1>=0 else None
+            right=tokens[i+1] if i+1<len(tokens) else None
+            if right and right[0]=='name' and right[1] in ('true','false','True','False'):
+                _add_problem(problems, rel, line_no, 'bool-compare', right[1], 'do not compare to True/False; use the value (or `not`) directly', 'ast-rule')
+            if left and left[0]=='name' and left[1] in ('true','false','True','False'):
+                _add_problem(problems, rel, line_no, 'bool-compare', left[1], 'do not compare to True/False; use the value (or `not`) directly', 'ast-rule')
+        if t[0]=='name' and t[1] in ('is','not'):
+            # python is True / is not False
+            if t[1]=='is':
+                j=i+1
+                if j < len(tokens) and tokens[j][0]=='name' and tokens[j][1]=='not': j+=1
+                if j < len(tokens) and tokens[j][0]=='name' and tokens[j][1] in ('True','False','None'):
+                    if tokens[j][1] in ('True','False'):
+                        _add_problem(problems, rel, line_no, 'bool-compare', tokens[j][1], 'do not compare to True/False; use the value (or `not`) directly', 'ast-rule')
+    # yoda
+    if lang_kind in YODA_KINDS:
+        for i,t in enumerate(tokens):
+            if t[1] in ('==','!=','===','!=='):
+                # find left/right operand expressions (simple)
+                left = tokens[:i]
+                right = tokens[i+1:]
+                # trim to nearest top-level &&/|| boundary
+                # take last segment of left and first of right
+                def last_seg(ts):
+                    depth=0;br=0;bc=0; start=0
+                    for k,tt in enumerate(ts):
+                        v=tt[1]
+                        if v=='(': depth+=1
+                        elif v==')': depth=max(0,depth-1)
+                        elif v=='[': br+=1
+                        elif v==']': br=max(0,br-1)
+                        if depth==0 and br==0 and v in ('&&','||','and','or'): start=k+1
+                    return ts[start:]
+                def first_seg(ts):
+                    depth=0;br=0; out=[]
+                    for tt in ts:
+                        v=tt[1]
+                        if v=='(': depth+=1
+                        elif v==')': depth=max(0,depth-1)
+                        elif v=='[': br+=1
+                        elif v==']': br=max(0,br-1)
+                        if depth==0 and br==0 and v in ('&&','||','and','or'): break
+                        out.append(tt)
+                    return out
+                lseg=last_seg(left); rseg=first_seg(right)
+                if rseg and lseg:
+                    # left is assignable and right is literal/const
+                    if _is_assignable_expr(lseg) and any(_is_literal_or_const(x) for x in rseg):
+                        # make sure left not literal/const
+                        if not any(_is_literal_or_const(x) for x in lseg):
+                            name = ''.join(x[1] for x in lseg)
+                            _add_problem(problems, rel, line_no, 'yoda', name, 'write the constant first: `if (1 == a)`', 'ast-rule')
+    # complex-condition
+    bool_ops = _count_bool_ops(tokens)
+    complexity = _expr_complexity(tokens)
+    if bool_ops > 2 or complexity > 30:
+        _add_problem(problems, rel, line_no, 'complex-condition', ctx_kind, 'condition is too complex (max 2 boolean operators and 30 tokens); extract parts into named Boolean variables', 'ast-rule')
+    # short-circuit order/effect
+    parts=_split_top(tokens, {'&&','||','and','or'})
+    # flatten: parts alternates expr, op, expr
+    exprs=[parts[i] for i in range(0,len(parts),2)]
+    if len(exprs) > 1:
+        saw_expensive=False
+        for e in exprs:
+            plain=_is_plain_comparison(e)
+            expensive=_has_expensive(e)
+            if expensive: saw_expensive=True
+            if saw_expensive and plain:
+                _add_problem(problems, rel, line_no, 'short-circuit-order', ctx_kind, 'put the cheap comparison first', 'ast-rule')
+                break
+        for e in exprs[1:]:
+            if _has_side_effect(e):
+                _add_problem(problems, rel, line_no, 'short-circuit-effect', ctx_kind, 'do not rely on short-circuit side effects: call it in its own statement', 'ast-rule')
+                break
+
+def _gd_repeated_calls(problems, rel, src):
+    masked=_mask_python_like(src)
+    lines=masked.splitlines()
+    # find if/elif chains by indentation
+    i=0
+    while i < len(lines):
+        s=lines[i].strip()
+        m=re.match(r'^(?:el)?if\s+(.*?):\s*(?:#.*)?$', s)
+        if not m:
+            i+=1; continue
+        indent=len(lines[i]) - len(lines[i].lstrip(' \t'))
+        conds=[(i+1,m.group(1))]
+        j=i+1
+        while j < len(lines):
+            s2=lines[j].strip(); ind2=len(lines[j])-len(lines[j].lstrip(' \t'))
+            if not s2: j+=1; continue
+            if ind2==indent and s2.startswith('elif '):
+                m2=re.match(r'^elif\s+(.*?):\s*(?:#.*)?$', s2)
+                if m2: conds.append((j+1,m2.group(1)))
+                j+=1; continue
+            if ind2==indent and s2.startswith('else'):
+                j+=1; continue
+            if ind2 < indent: break
+            j+=1
+        if len(conds)>=2:
+            seen={}
+            for ln,cond in conds:
+                for fname,args in _collect_calls_from_tokens(_tokenize_expr(cond)):
+                    if fname in ('len','print','range'): continue
+                    seen.setdefault((fname,args),0); seen[(fname,args)]+=1
+            for (fname,args),count in seen.items():
+                if count>=2:
+                    _add_problem(problems, rel, conds[0][0], 'repeated-call', fname, 'call it once before the chain and use a variable', 'ast-rule')
+                    break
+        i=j
+
+def _gd_loop_var_write(problems, rel, src):
+    masked=_mask_python_like(src)
+    lines=masked.splitlines()
+    i=0
+    while i < len(lines):
+        line=lines[i]; s=line.strip(); indent=len(line)-len(line.lstrip(' \t'))
+        m=re.match(r'^for\s+([A-Za-z_]\w*)\s*(?::[^=]+)?\s+in\b', s)
+        if not m:
+            i+=1; continue
+        var=m.group(1)
+        j=i+1
+        while j < len(lines):
+            s2=lines[j].strip(); ind2=len(lines[j])-len(lines[j].lstrip(' \t'))
+            if s2 and ind2 <= indent:
+                break
+            # assignment to var
+            if re.match(r'^' + re.escape(var) + r'\s*(?:=|\+=|-=|\*=|/=|%=)', s2) or re.match(r'^' + re.escape(var) + r'\s*(?:\+\+|--)', s2):
+                _add_problem(problems, rel, j+1, 'loop-var-write', var, 'do not assign to the loop variable inside the loop body', 'ast-rule')
+            j+=1
+        i=j if j>i+1 else i+1
+
+def _gd_global_state(root, rel, src, problems):
+    masked=_mask_python_like(src)
+    # detect autoloads
+    autoloads=set()
+    proj = pathlib.Path(root) / 'project.godot'
+    try:
+        ptxt=proj.read_text(errors='replace')
+        if '[autoload]' in ptxt:
+            # names after autoload section
+            sec=False
+            for line in ptxt.splitlines():
+                if line.strip().startswith('['):
+                    sec=line.strip().lower()=='[autoload]'
+                    continue
+                if sec:
+                    m=re.match(r'([A-Za-z_]\w*)\s*=', line.strip())
+                    if m: autoloads.add(m.group(1))
+    except OSError:
+        pass
+    is_autoload = pathlib.Path(rel).stem in autoloads or pathlib.Path(rel).name in autoloads
+    for i,line in enumerate(masked.splitlines(),1):
+        if len(line) - len(line.lstrip(' \t')) != 0: continue
+        s=line.strip()
+        m=re.match(r'^(?:@(?:[A-Za-z_]\w*(?:\([^)]*\))?)\s+)*(?:static\s+)?var\s+([A-Za-z_]\w*)\b', s)
+        if m and is_autoload:
+            _add_problem(problems, rel, i, 'global-state', m.group(1), 'module-level mutable variable in an autoload is global state; move it into a function or add to .glance-allow with a reason', 'gdscript-state')
+
+def _c_like_round3(root, files, kind):
+    problems=[]
+    for p in files:
+        rel=_rel(root,p)
+        src=_read_text(p)
+        masked=_mask_c_like(src)
+        # short-name and digit suffix in params and local decls (approx)
+        for i,line in enumerate(masked.splitlines(),1):
+            s=line.strip()
+            # function/method params
+            for fm in re.finditer(r'\b([A-Za-z_]\w*)\s*\(([^;{}]*)\)\s*(?:\{|=>|where\b|:|$)', s):
+                params=fm.group(2)
+                for param in _split_params(params):
+                    param=param.strip()
+                    if not param: continue
+                    # take last identifier as name
+                    names=re.findall(r'\b([A-Za-z_]\w*)\b', param)
+                    if not names: continue
+                    nm=names[-1]
+                    if nm in ('void','int','float','double','bool','char','string','str','self','this','const','mut','ref','out','in'): continue
+                    # skip type-only params
+                    if len(names)==1 and kind in ('c','cpp','java','csharp','go','rust','kotlin','swift','php','ts','tsx'): 
+                        # could be type-only
+                        continue
+                    if nm=='_' : continue
+                    if len(nm)>1 and nm[-1].isdigit():
+                        _add_problem(problems, rel, i, 'short-name', nm, 'do not use variable names ending in a digit', 'naming')
+                    # single-char param: allow i/j/k only for for-loops (handled later)
+                    if len(nm)==1 and nm not in ('i','j','k'):
+                        _add_problem(problems, rel, i, 'short-name', nm, 'do not use single-character names (except i, j, k as loop counters)', 'naming')
+            # local declarations
+            m=re.match(r'^(?:let|var|const|mut|auto|int|float|double|bool|char|string|long|short|unsigned|signed|size_t|usize|isize|u32|u64|i32|i64|f32|f64)\b.*\b([A-Za-z_]\w*)\s*(?:=|;|,|\))', s)
+            if m and '(' not in s.split('=')[0]:
+                nm=m.group(1)
+                if nm!='_' and len(nm)>1 and nm[-1].isdigit():
+                    _add_problem(problems, rel, i, 'short-name', nm, 'do not use variable names ending in a digit', 'naming')
+        # conditions
+        for line_no, cond, kindctx in _find_conditions_c_like(src):
+            toks=_tokenize_expr(cond)
+            _check_condition_tokens(problems, rel, line_no, cond, toks, kind, kindctx)
+        # repeated-call in if/else-if chain (C-like)
+        _c_like_repeated_calls(problems, rel, masked)
+        # loop-var-write and C-like for var declared outside header
+        _c_like_loop_checks(problems, rel, masked, kind)
+        # global-state
+        _c_like_global_state(problems, rel, masked, kind)
+    return problems
+
+def _c_like_repeated_calls(problems, rel, masked):
+    # find if (...) { } else if (...) { } chains
+    # simple scan
+    pattern = re.compile(r'\bif\s*\(', re.MULTILINE)
+    for m in pattern.finditer(masked):
+        # extract condition
+        start=m.end()-1; depth=0; j=start
+        while j < len(masked):
+            if masked[j]=='(': depth+=1
+            elif masked[j]==')':
+                depth-=1
+                if depth==0: break
+            j+=1
+        if j>=len(masked): continue
+        cond=masked[start+1:j]
+        conds=[(masked[:m.start()].count('\n')+1, cond)]
+        k=j+1
+        while k < len(masked):
+            rest=masked[k:].lstrip()
+            pos=k + (len(masked[k:]) - len(rest))
+            if rest.startswith('else if') or rest.startswith('else if'.replace(' ','\t')):
+                mm=re.match(r'else\s+if\s*\(', rest)
+                if not mm: break
+                st=pos+mm.end()-1; depth=0; jj=st
+                while jj < len(masked):
+                    if masked[jj]=='(': depth+=1
+                    elif masked[jj]==')':
+                        depth-=1
+                        if depth==0: break
+                    jj+=1
+                if jj>=len(masked): break
+                conds.append((masked[:pos].count('\n')+1, masked[st+1:jj]))
+                k=jj+1
+                continue
+            # also 'else { if' not same; break
+            if rest.startswith('else'):
+                # skip else block
+                break
+            break
+        if len(conds)>=2:
+            seen={}
+            for ln,condx in conds:
+                for fname,args in _collect_calls_from_tokens(_tokenize_expr(condx)):
+                    if fname in ('len','print','printf'): continue
+                    seen.setdefault((fname,args),0); seen[(fname,args)]+=1
+            for (fname,args),count in seen.items():
+                if count>=2:
+                    _add_problem(problems, rel, conds[0][0], 'repeated-call', fname, 'call it once before the chain and use a variable', 'ast-rule')
+                    break
+
+def _c_like_loop_checks(problems, rel, masked, kind):
+    # for (init; cond; inc) where init assigns existing declared var e.g. for (i = 0; ...)
+    for m in re.finditer(r'\bfor\s*\(([^;]*);([^;]*);([^)]*)\)', masked):
+        init=m.group(1).strip()
+        line_no=masked[:m.start()].count('\n')+1
+        # declared outside? if init starts with a type it's declared inside. If it's `i = 0` or `i=0` then outside.
+        if re.match(r'^[A-Za-z_]\w*\s*=(?!=)', init):
+            nm=init.split('=')[0].strip()
+            _add_problem(problems, rel, line_no, 'loop-var-write', nm, 'declare the loop variable in the loop header', 'ast-rule')
+        # find loop var name
+        var=None
+        m2=re.match(r'^(?:[A-Za-z_][\w:<>\[\]\*&\s]*\s+)?([A-Za-z_]\w*)\s*=', init)
+        if m2: var=m2.group(1)
+        if not var:
+            m2=re.match(r'^([A-Za-z_]\w*)\s*=', init)
+            if m2: var=m2.group(1)
+        # body is after )
+        if var:
+            # find body block
+            body_start = masked.find('{', m.end()-1)
+            if body_start != -1 and body_start < m.end()+5:
+                depth=0; j=body_start
+                while j < len(masked):
+                    if masked[j]=='{': depth+=1
+                    elif masked[j]=='}':
+                        depth-=1
+                        if depth==0:
+                            body=masked[body_start+1:j]
+                            base_line=masked[:body_start+1].count('\n')+1
+                            for ln, line in enumerate(body.split('\n'), base_line):
+                                s=line.strip()
+                                if re.match(r'^' + re.escape(var) + r'\s*(?:=|\+=|-=|\*=|/=|%=)(?!=)', s) or re.match(r'^(?:\+\+|--)\s*' + re.escape(var) + r'\b', s) or re.match(r'^' + re.escape(var) + r'(?:\+\+|--)\b', s):
+                                    _add_problem(problems, rel, ln, 'loop-var-write', var, 'do not assign to the loop variable inside the loop body', 'ast-rule')
+                            break
+                    j+=1
+
+def _c_like_global_state(problems, rel, masked, kind):
+    # very rough: top-level declarations that are mutable
+    depth=0
+    lines=masked.splitlines()
+    for i,line in enumerate(lines,1):
+        s=line.strip()
+        opens=line.count('{'); closes=line.count('}')
+        at_top = depth == 0
+        # update depth after determining top-level? use before
+        if at_top and s and not s.startswith('#') and not s.startswith('//') and not s.startswith('/*') and not s.startswith('*'):
+            # JS/TS module-level let/var
+            if kind in ('js','ts','tsx'):
+                m=re.match(r'^(?:export\s+)?(?:let|var)\s+([A-Za-z_]\w*)', s)
+                if m:
+                    _add_problem(problems, rel, i, 'global-state', m.group(1), 'module-level mutable variable is global state; move it into a function or add to .glance-allow with a reason', 'state')
+            # Go package-level var
+            if kind == 'go':
+                m=re.match(r'^var\s+([A-Za-z_]\w*)', s)
+                if m:
+                    _add_problem(problems, rel, i, 'global-state', m.group(1), 'package-level mutable variable is global state; move it into a function or add to .glance-allow with a reason', 'state')
+            # Rust static mut
+            if kind == 'rust':
+                m=re.match(r'^(?:pub\s+)?static\s+mut\s+([A-Za-z_]\w*)', s)
+                if m:
+                    _add_problem(problems, rel, i, 'global-state', m.group(1), '`static mut` is global state; avoid it or add to .glance-allow with a reason', 'state')
+            # C/C++ non-const globals (very rough)
+            if kind in ('c','cpp'):
+                if not s.startswith('typedef') and not s.startswith('using') and not s.startswith('struct') and not s.startswith('enum') and not s.startswith('class') and not s.startswith('namespace'):
+                    m=re.match(r'^(?!const\b)(?!static\s+const\b)(?:extern\s+|static\s+)?[A-Za-z_][\w:<>\*\s]+\b([A-Za-z_]\w*)\s*(?:=|;)', s)
+                    if m and '(' not in s and s.endswith(';'):
+                        nm=m.group(1)
+                        if nm not in ('main',):
+                            _add_problem(problems, rel, i, 'global-state', nm, 'non-const global variable is global state; move it into a function or add to .glance-allow with a reason', 'state')
+            # C#/Java static non-final/non-readonly fields
+            if kind in ('csharp','java'):
+                m=re.match(r'^(?:public|private|protected|internal)?\s*static\s+(?!readonly\b)(?!const\b)(?!final\b)[A-Za-z_][\w<>\[\]\s]+\b([A-Za-z_]\w*)\s*(?:=|;)', s)
+                if m and '(' not in s:
+                    nm=m.group(1)
+                    if not nm.isupper():
+                        _add_problem(problems, rel, i, 'global-state', nm, 'static mutable field is global state; make it const/final or add to .glance-allow with a reason', 'state')
+            # PHP? skip
+        depth += opens - closes
+        if depth < 0: depth = 0
+
+def _complexity_rules(root, files_by_kind, max_complexity, max_nesting, max_tiny_classes):
+    problems=[]
+    max_c = max_complexity if isinstance(max_complexity,int) and 1 <= max_complexity <= 100 else 10
+    max_n = max_nesting if isinstance(max_nesting,int) and 1 <= max_nesting <= 20 else 4
+    max_t = max_tiny_classes if isinstance(max_tiny_classes,int) and 1 <= max_tiny_classes <= 500 else 8
+    for kind, files in files_by_kind.items():
+        for p in files:
+            rel=_rel(root,p)
+            try: src=_read_text(p)
+            except OSError: continue
+            if kind == 'python':
+                try: tree=ast.parse(src)
+                except Exception: continue
+                for node in ast.walk(tree):
+                    if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                        cc=1
+                        for n in ast.walk(node):
+                            if isinstance(n,(ast.If,ast.For,ast.While,ast.AsyncFor,ast.Try,ast.IfExp,ast.ExceptHandler)):
+                                if isinstance(n, ast.Try):
+                                    cc += max(0, len(n.handlers)-0) + (1 if n.orelse else 0)
+                                elif isinstance(n, ast.ExceptHandler):
+                                    cc += 1
+                                else:
+                                    cc += 1
+                            if isinstance(n, ast.BoolOp):
+                                cc += len(n.values)-1
+                            if isinstance(n, ast.comprehension):
+                                cc += 1 + len(n.ifs)
+                        if cc > max_c:
+                            _add_problem(problems, rel, node.lineno, 'complexity', node.name, f'cyclomatic complexity {cc} exceeds {max_c}; simplify the function', 'complexity')
+                        # nesting
+                        def nest(n, d=0):
+                            best=d
+                            for ch in ast.iter_child_nodes(n):
+                                nd=d
+                                if isinstance(ch,(ast.If,ast.For,ast.While,ast.AsyncFor,ast.With,ast.AsyncWith,ast.Try)):
+                                    nd=d+1
+                                best=max(best, nest(ch, nd))
+                            return best
+                        nd=nest(node,0)
+                        if nd > max_n:
+                            _add_problem(problems, rel, node.lineno, 'complexity', node.name, f'nesting depth {nd} exceeds {max_n}; flatten the function', 'complexity')
+                # tiny classes
+                tiny=0
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef):
+                        methods=[n for n in node.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))]
+                        lines=(getattr(node,'end_lineno',node.lineno)-node.lineno+1)
+                        if len(methods) <= 2 and lines <= 10:
+                            tiny+=1
+                if tiny > max_t:
+                    _add_problem(problems, rel, 1, 'complexity', pathlib.Path(rel).name, f'file has {tiny} tiny classes (max {max_t}); merge or remove them', 'complexity')
+            elif kind in ('gdscript',)+tuple(C_LIKE_KINDS):
+                # rough brace/indent based complexity for C-like and gdscript
+                pass
+    return problems
+
+def _count_test_functions_text(rel, text):
+    # count test functions by language heuristics
+    suf = pathlib.Path(rel).suffix.lower()
+    name = pathlib.Path(rel).name
+    if suf == '.py':
+        try:
+            tree=ast.parse(text)
+        except Exception:
+            return len(re.findall(r'^\s*def\s+test_', text, re.MULTILINE))
+        n=0
+        for node in ast.walk(tree):
+            if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name.startswith('test_'):
+                n+=1
+        return n
+    if suf in ('.js','.ts','.tsx','.mjs'):
+        return len(re.findall(r'\b(?:it|test)\s*\(', text))
+    if suf == '.go':
+        return len(re.findall(r'^func\s+Test', text, re.MULTILINE))
+    if suf == '.rs':
+        return len(re.findall(r'#\s*\[\s*test\s*\]', text))
+    if suf in ('.cs',):
+        return len(re.findall(r'\[(?:Test|Fact|Theory|TestMethod)\]', text))
+    if suf == '.gd':
+        return len(re.findall(r'^\s*func\s+test_', text, re.MULTILINE))
+    if suf == '.java':
+        return len(re.findall(r'@Test\b', text))
+    return 0
+
+def suppression_or_test_delete_refusal(rel, old, new, new_file=False):
+    # immediate check for t_write/t_edit
+    if new_file:
+        old = ''
+    old_count = count_suppressions(old or '')
+    new_count = count_suppressions(new or '')
+    if new_count > old_count:
+        return "Refused: this change adds a suppression comment (noqa/type: ignore/ts-ignore/eslint-disable/nolint/allow/etc.). Fix the cause instead."
+    # deleted tests
+    old_tests = _count_test_functions_text(rel, old or '')
+    new_tests = _count_test_functions_text(rel, new or '')
+    if old_tests > 0 and new_tests < old_tests:
+        return f"Refused: this change deletes test functions ({old_tests} -> {new_tests}). Do not delete tests."
+    return None
+
+
+def _python_functions(path):
+    try:
+        src = pathlib.Path(path).read_text(errors='replace')
+        tree = ast.parse(src)
+    except Exception:
+        return []
+    out=[]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start=getattr(node,'lineno',1)
+            end=getattr(node,'end_lineno',start)
+            # count code lines roughly
+            lines=[l for l in src.splitlines()[start-1:end] if l.strip() and not l.strip().startswith('#')]
+            has_branch=any(isinstance(n,(ast.If,ast.For,ast.While,ast.Try,ast.With,ast.BoolOp,ast.IfExp,ast.Match)) for n in ast.walk(node))
+            if len(lines) >= 3 or has_branch:
+                out.append({"name":node.name,"line":start,"end":end})
+    return out
+
+def _coverage_untested_python(root, test_cmds):
+    root=pathlib.Path(root)
+    py_files=[p for p in _iter_files(root) if _file_kind(p)=='python' and not _is_test_file(_rel(root,p))]
+    if not py_files:
+        return [], []
+    exe=_which('coverage') or (_which('python3') and None)
+    # prefer `python3 -m coverage`
+    py=_which('python3') or _which('python')
+    if not py:
+        return [], ['python3 not installed: coverage gate skipped']
+    # check coverage module
+    probe=_run([py,'-m','coverage','--version'], cwd=str(root), timeout=30)
+    if probe[0] is None:
+        return [], ['coverage not installed: coverage gate skipped']
+    # run tests under coverage
+    env=os.environ.copy()
+    cov_dir = pathlib.Path(tempfile.mkdtemp(prefix='glance-cov-'))
+    try:
+        for cmd in test_cmds:
+            c = cmd.get('command') if isinstance(cmd, dict) else None
+            if not isinstance(c, str) or not c.strip(): continue
+            # wrap python -m ... as coverage run -m ...; else try `coverage run -p --branch -- <cmd>`
+            run_cmd = None
+            m = re.match(r'^\s*python3?\s+-m\s+(.*)$', c)
+            if m:
+                run_cmd = f"cd {shlex_quote(str(root))} && {shlex_quote(py)} -m coverage run -p --branch -m {m.group(1)}"
+            else:
+                run_cmd = f"cd {shlex_quote(str(root))} && {shlex_quote(py)} -m coverage run -p --branch {c}"
+            _run(['bash','-lc', run_cmd], cwd=str(root), timeout=TIMEOUT)
+        # combine
+        _run([py,'-m','coverage','combine'], cwd=str(root), timeout=60)
+        json_path = cov_dir / 'cov.json'
+        code,out,err=_run([py,'-m','coverage','json','-o',str(json_path)], cwd=str(root), timeout=60)
+        if code != 0 or not json_path.exists():
+            # maybe no data
+            return [], ['coverage produced no data: coverage gate skipped']
+        data=json.loads(json_path.read_text(errors='replace'))
+        files=data.get('files') or {}
+        problems=[]
+        for fpath, info in files.items():
+            rel=_rel(root, fpath)
+            if _is_test_file(rel):
+                continue
+            executed=set(info.get('executed_lines') or [])
+            for fn in _python_functions(fpath):
+                # function considered exercised if any executed line inside its range (excluding def line)
+                covered=any((fn['line']+1) <= ln <= fn['end'] for ln in executed)
+                # also accept def line executed (e.g. decorators) not enough; need body
+                if not covered:
+                    problems.append({'file':rel,'line':fn['line'],'kind':'untested','name':fn['name'],'what':'function not exercised by tests; write a unit test for it','tool':'coverage'})
+        return problems, []
+    finally:
+        shutil.rmtree(cov_dir, ignore_errors=True)
+        # cleanup .coverage* best-effort
+        try:
+            for p in root.glob('.coverage*'):
+                if p.is_file(): p.unlink()
+        except Exception:
+            pass
+
+def shlex_quote(s):
+    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+
+def coverage_gate(root, test_cmds):
+    root=pathlib.Path(root)
+    has_py=any(_file_kind(p)=='python' for p in _iter_files(root))
+    problems=[]; skipped=[]
+    if has_py:
+        p,sk=_coverage_untested_python(root, test_cmds)
+        problems.extend(p); skipped.extend(sk)
+    # JS
+    pkg = root/'package.json'
+    if pkg.exists() and (_which('c8') or _which('npx')):
+        # run c8 around test commands
+        exe=_which('c8')
+        if exe:
+            cov_dir=pathlib.Path(tempfile.mkdtemp(prefix='glance-c8-'))
+            try:
+                for cmd in test_cmds:
+                    c=cmd.get('command') if isinstance(cmd,dict) else None
+                    if not isinstance(c,str) or not c.strip(): continue
+                    _run(['bash','-lc', f"cd {shlex_quote(str(root))} && {shlex_quote(exe)} --reporter=json --report-dir {shlex_quote(str(cov_dir))} {c}"], cwd=str(root), timeout=TIMEOUT)
+                # parse coverage-summary not trivial; skip detailed JS mapping, give note
+                skipped.append('JS coverage collected (c8) but per-function mapping not implemented')
+            finally:
+                shutil.rmtree(cov_dir, ignore_errors=True)
+        else:
+            skipped.append('c8 not installed: JS coverage gate skipped')
+    else:
+        # no js project
+        pass
+    # other languages
+    other = {k for p in _iter_files(root) for k in [_file_kind(p)]} - {'python','js','ts','tsx',None}
+    if other and not has_py:
+        skipped.append('coverage gate not implemented for: ' + ','.join(sorted(x for x in other if x)))
+    return {'problems':problems,'skipped':skipped}
+def baseline_snapshot(root):
+    root=pathlib.Path(root)
+    snap={"files":{}}
+    # marker counts per file + test counts
+    for p in _iter_files(root):
+        rel=_rel(root,p)
+        try: text=p.read_text(errors='replace')
+        except OSError: continue
+        snap["files"][rel]={"suppressions":count_suppressions(text), "tests":_count_test_functions_text(rel,text)}
+    # git head
+    try:
+        r=subprocess.run(["git","rev-parse","HEAD"], cwd=str(root), capture_output=True, text=True, timeout=10)
+        if r.returncode==0: snap["git_head"]=r.stdout.strip()
+    except Exception:
+        pass
+    return snap
+
+def baseline_problems(root, baseline):
+    problems=[]
+    if not isinstance(baseline, dict):
+        return problems
+    root=pathlib.Path(root)
+    base_files = baseline.get("files") or {}
+    # current
+    current={}
+    for p in _iter_files(root):
+        rel=_rel(root,p)
+        try: text=p.read_text(errors='replace')
+        except OSError: continue
+        current[rel]=text
+    # compare
+    for rel, info in base_files.items():
+        text=current.get(rel)
+        if text is None:
+            # deleted file
+            if (info.get("tests") or 0) > 0:
+                problems.append({"file":rel,"line":1,"kind":"deleted-test","name":rel,"what":"test file was deleted","tool":"baseline"})
+            continue
+        old_sup=int(info.get("suppressions") or 0)
+        new_sup=count_suppressions(text)
+        if new_sup > old_sup:
+            problems.append({"file":rel,"line":1,"kind":"suppression","name":"suppression","what":f"suppression comments increased vs baseline ({old_sup} -> {new_sup}); do not add suppressions","tool":"baseline"})
+        old_t=int(info.get("tests") or 0)
+        new_t=_count_test_functions_text(rel,text)
+        if old_t > 0 and new_t < old_t:
+            problems.append({"file":rel,"line":1,"kind":"deleted-test","name":"test","what":f"test function count decreased vs baseline ({old_t} -> {new_t}); do not delete tests","tool":"baseline"})
+    # new files can also add suppressions? prompt says "adding '# noqa' via bash (echo >>) caught at the gate vs baseline" - so compare to baseline; new file wasn't in baseline => treat baseline as 0
+    for rel, text in current.items():
+        if rel in base_files: continue
+        new_sup=count_suppressions(text)
+        if new_sup > 0:
+            problems.append({"file":rel,"line":1,"kind":"suppression","name":"suppression","what":f"suppression comments added in new/changed file vs baseline (0 -> {new_sup}); do not add suppressions","tool":"baseline"})
+    return problems
+def check(root, paths=None, max_function_lines=None, max_complexity=None, max_nesting=None, max_tiny_classes=None, max_line_length=None, baseline=None):
     root = pathlib.Path(root)
     keep = _load_keep(root)
+    allow, allow_problems = _load_allow(root)
     problems = []
     skipped = []
     py_files, js_files, sh_files, nix_files = [], [], [], []
@@ -2387,6 +3616,33 @@ def check(root, paths=None, max_function_lines=None):
     # Layout
     files_by_kind = {"python": py_ok, "gdscript": gd_files, "js": js_files, "ts": ts_files, "rust": rs_files, "go": go_files, "csharp": cs_files, "kotlin": kt_files, "swift": sw_files, "c": c_files, "cpp": cpp_files, "java": java_files, "php": php_files, "nix": nix_files, "shell": sh_files}
     problems.extend(_layout_all(root, files_by_kind))
+
+    # round 3: line rules
+    mll = max_line_length
+    if not isinstance(mll, int) or isinstance(mll, bool) or mll < 40 or mll > 500:
+        mll = 120
+    all_text_files = py_files + js_files + ts_files + gd_files + rs_files + go_files + cs_files + kt_files + sw_files + c_files + cpp_files + java_files + php_files + pl_files + lua_files + bat_files + f90_files + sh_files + nix_files
+    problems.extend(_line_rules(root, all_text_files, mll))
+
+    # round 3: python rules
+    if py_ok:
+        problems.extend(_python_round3(root, py_ok))
+    # round 3: gdscript rules
+    if gd_files:
+        problems.extend(_gd_round3(root, gd_files))
+    # round 3: c-like rules
+    for kind_name, flist in (("js", js_files), ("ts", ts_files), ("rust", rs_files), ("go", go_files), ("csharp", cs_files), ("kotlin", kt_files), ("swift", sw_files), ("c", c_files), ("cpp", cpp_files), ("java", java_files), ("php", php_files)):
+        if flist:
+            problems.extend(_c_like_round3(root, flist, kind_name))
+
+    # round 3: complexity
+    problems.extend(_complexity_rules(root, files_by_kind, max_complexity, max_nesting, max_tiny_classes))
+
+    # round 3: allow-list problems + global-state allow filtering
+    problems.extend(allow_problems)
+    if baseline:
+        problems.extend(baseline_problems(root, baseline))
+
     # dedupe same file+line+name
     seen = set()
     deduped = []
@@ -2417,7 +3673,9 @@ def check(root, paths=None, max_function_lines=None):
                     all_cache[fpath] = _collect_all_names(fpath)
                 if name in all_cache[fpath]:
                     continue
-        if kind != "too long" and _kept(keep, rel, name):
+        if kind != "too long" and _kept(keep, rel, name, line=p.get("line")):
+            continue
+        if kind == "global-state" and _allowed(allow, rel, name):
             continue
         filtered.append(p)
     problems = filtered
@@ -2493,23 +3751,34 @@ def gate_message(result, limit=60):
 def keep_write_refusal():
     return "only the user edits the keep-list (.glance-keep)"
 
-def touches_keep(cmd):
-    # refuse commands that mention .glance-keep with a redirection or sed -i / tee / mv / cp onto it
-    if ".glance-keep" not in (cmd or ""):
+def allow_write_refusal():
+    return "only the user edits the allow-list (.glance-allow)"
+
+def _touches_named_file(cmd, name):
+    if name not in (cmd or ""):
         return False
     s = cmd
-    # redirection to the file
-    if re.search(r'[>&]+\s*\S*\.glance-keep\b', s):
+    pat = re.escape(name)
+    if re.search(r'[>&]+\s*\S*' + pat + r'\b', s):
         return True
-    if re.search(r'\btee\b[^\n|;]*\.glance-keep\b', s):
+    if re.search(r'\btee\b[^\n|;]*' + pat + r'\b', s):
         return True
-    if re.search(r'\bsed\b[^\n;|]*\s-i\b[^\n;|]*\.glance-keep\b', s):
+    if re.search(r'\bsed\b[^\n;|]*\s-i\b[^\n;|]*' + pat + r'\b', s):
         return True
-    # mv/cp ... .glance-keep
-    if re.search(r'\b(mv|cp|install)\b[^\n;|]*\.glance-keep\b', s):
+    if re.search(r'\b(mv|cp|install)\b[^\n;|]*' + pat + r'\b', s):
         return True
-    # cat/printf/echo > handled by redirection; also touch? not writing content but touches; better be safe
-    # dd of=
-    if re.search(r'\bdd\b[^\n;|]*\bof=\S*\.glance-keep\b', s):
+    if re.search(r'\bdd\b[^\n;|]*\bof=\S*' + pat + r'\b', s):
         return True
     return False
+
+def touches_keep(cmd):
+    # refuse commands that mention .glance-keep or .glance-allow with a redirection or edit onto it
+    return _touches_named_file(cmd, ".glance-keep") or _touches_named_file(cmd, ".glance-allow")
+
+def with_warning_flags(cmd):
+    # append -Werror=parentheses to CFLAGS/CXXFLAGS for agent commands
+    prefix = (
+        'export CFLAGS="${CFLAGS:+$CFLAGS }-Werror=parentheses"; '
+        'export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-Werror=parentheses"; '
+    )
+    return prefix + (cmd or "")

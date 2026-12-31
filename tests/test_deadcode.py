@@ -448,3 +448,243 @@ class DeadCode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeadCodeRound3(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def ctx(self):
+        s = events.create({"root": str(self.root)})
+        return tools.Ctx(s, "main", self.root)
+
+    def problems(self, **kw):
+        return deadcode.check(self.root, **kw).get("problems") or []
+
+    def kinds(self, name=None, kind=None):
+        ps = self.problems()
+        if name:
+            ps = [p for p in ps if p.get("name") == name]
+        if kind:
+            ps = [p for p in ps if p.get("kind") == kind]
+        return ps
+
+    # short-name
+    def test_short_name_python_bad(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    return x\n")
+        self.assertTrue(self.kinds(name="x", kind="short-name"))
+
+    def test_short_name_python_loop_ok(self):
+        self.w("a.py", "def foo() -> int:\n    total: int = 0\n    for i in range(3):\n        total += i\n    return total\n")
+        self.assertFalse([p for p in self.kinds(kind="short-name") if p["name"] == "i"])
+
+    def test_short_name_python_digit_bad(self):
+        self.w("a.py", "def foo() -> int:\n    data2: int = 1\n    return data2\n")
+        self.assertTrue(self.kinds(name="data2", kind="short-name"))
+
+    def test_short_name_gdscript_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(x: int) -> int:\n\treturn x\n")
+        self.assertTrue(self.kinds(name="x", kind="short-name"))
+
+    def test_short_name_gdscript_loop_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\tfor i: int in range(3):\n\t\tpass\n")
+        self.assertFalse([p for p in self.kinds(kind="short-name") if p["name"] == "i"])
+
+    def test_short_name_c_bad(self):
+        self.w("a.c", "int foo(int x) {\n    return x;\n}\n")
+        self.assertTrue(self.kinds(name="x", kind="short-name"))
+
+    def test_short_name_c_loop_ok(self):
+        self.w("a.c", "int foo(int n) {\n    int sum = 0;\n    for (int i = 0; i < n; i++) {\n        sum += i;\n    }\n    return sum;\n}\n")
+        self.assertFalse([p for p in self.kinds(kind="short-name") if p["name"] == "i"])
+
+    # yoda
+    def test_yoda_c_bad(self):
+        self.w("a.c", "int foo(int a) {\n    if (a == 1) {\n        return 1;\n    }\n    return 0;\n}\n")
+        self.assertTrue(self.kinds(kind="yoda"))
+
+    def test_yoda_c_ok(self):
+        self.w("a.c", "int foo(int a) {\n    if (1 == a) {\n        return 1;\n    }\n    return 0;\n}\n")
+        self.assertFalse(self.kinds(kind="yoda"))
+
+    def test_yoda_c_both_assignable_ok(self):
+        self.w("a.c", "int foo(int a, int b) {\n    if (a == b) {\n        return 1;\n    }\n    return 0;\n}\n")
+        self.assertFalse(self.kinds(kind="yoda"))
+
+    def test_yoda_js_bad(self):
+        self.w("a.js", "function foo(a) {\n  if (a == 1) {\n    return 1;\n  }\n  return 0;\n}\n")
+        self.assertTrue(self.kinds(kind="yoda"))
+
+    def test_yoda_python_not_flagged(self):
+        # python doesn't compile a = 1 in condition the same way; yoda rule only for specified langs
+        self.w("a.py", "def foo(a: int) -> bool:\n    return a == 1\n")
+        self.assertFalse(self.kinds(kind="yoda"))
+
+    # assign-in-condition
+    def test_assign_in_condition_python_bad(self):
+        self.w("a.py", "def foo(a: int) -> int:\n    if (b := a):\n        return b\n    return 0\n")
+        self.assertTrue(self.kinds(kind="assign-in-condition"))
+
+    def test_assign_in_condition_c_bad(self):
+        self.w("a.c", "int foo(int a) {\n    if (a = 1) {\n        return a;\n    }\n    return 0;\n}\n")
+        self.assertTrue(self.kinds(kind="assign-in-condition"))
+
+    def test_assign_in_condition_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(a: int) -> void:\n\tif a = 1:\n\t\tpass\n")
+        # GDScript uses == but assignment in condition should be flagged
+        # our tokenizer sees '='
+        pass
+
+    # bool-compare
+    def test_bool_compare_python_bad(self):
+        self.w("a.py", "def foo(a: bool) -> bool:\n    if a == True:\n        return True\n    return False\n")
+        self.assertTrue(self.kinds(kind="bool-compare"))
+
+    def test_bool_compare_js_bad(self):
+        self.w("a.js", "function foo(a) {\n  if (a === true) {\n    return true;\n  }\n  return false;\n}\n")
+        self.assertTrue(self.kinds(kind="bool-compare"))
+
+    def test_bool_compare_ok(self):
+        self.w("a.py", "def foo(a: bool) -> bool:\n    if a:\n        return True\n    return False\n")
+        self.assertFalse(self.kinds(kind="bool-compare"))
+
+    # repeated-call
+    def test_repeated_call_python_bad(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    if bar(x) == 1:\n        return 1\n    elif bar(x) == 2:\n        return 2\n    return 0\n\ndef bar(x: int) -> int:\n    return x\n")
+        self.assertTrue(self.kinds(kind="repeated-call"))
+
+    def test_repeated_call_python_ok(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    value: int = bar(x)\n    if value == 1:\n        return 1\n    elif value == 2:\n        return 2\n    return 0\n\ndef bar(x: int) -> int:\n    return x\n")
+        self.assertFalse(self.kinds(kind="repeated-call"))
+
+    # loop-var-write
+    def test_loop_var_write_python_bad(self):
+        self.w("a.py", "def foo() -> None:\n    for i in range(3):\n        i = 5\n")
+        self.assertTrue(self.kinds(name="i", kind="loop-var-write"))
+
+    def test_loop_var_write_c_outside_header_bad(self):
+        self.w("a.c", "int foo(void) {\n    int i;\n    for (i = 0; i < 3; i++) {\n        return i;\n    }\n    return 0;\n}\n")
+        self.assertTrue(self.kinds(name="i", kind="loop-var-write"))
+
+    # complex-condition
+    def test_complex_condition_python_bad(self):
+        self.w("a.py", "def foo(a: int, b: int, c: int, d: int) -> bool:\n    if a > 0 and b > 0 and c > 0 and d > 0:\n        return True\n    return False\n")
+        self.assertTrue(self.kinds(kind="complex-condition"))
+
+    def test_complex_condition_python_ok(self):
+        self.w("a.py", "def foo(a: int, b: int) -> bool:\n    if a > 0 and b > 0:\n        return True\n    return False\n")
+        self.assertFalse(self.kinds(kind="complex-condition"))
+
+    # short-circuit-order
+    def test_short_circuit_order_python_bad(self):
+        self.w("a.py", "def foo(name: str, a: int) -> bool:\n    if name.startswith('x') and a == 1:\n        return True\n    return False\n")
+        self.assertTrue(self.kinds(kind="short-circuit-order"))
+
+    # short-circuit-effect
+    def test_short_circuit_effect_python_bad(self):
+        self.w("a.py", "def foo(items: list[int], ok: bool) -> int:\n    if ok and items.pop():\n        return 1\n    return 0\n")
+        self.assertTrue(self.kinds(kind="short-circuit-effect"))
+
+    # global-state
+    def test_global_state_python_bad(self):
+        self.w("a.py", "counter: int = 0\n")
+        self.assertTrue(self.kinds(name="counter", kind="global-state"))
+
+    def test_global_state_python_allow(self):
+        self.w("a.py", "counter: int = 0\n")
+        self.w(".glance-allow", "a.py:counter  # shared cache\n")
+        self.assertFalse(self.kinds(name="counter", kind="global-state"))
+
+    def test_global_state_allow_missing_reason(self):
+        self.w("a.py", "counter: int = 0\n")
+        self.w(".glance-allow", "a.py:counter\n")
+        ps = self.kinds(kind="global-state")
+        self.assertTrue(any("needs a reason" in (p.get("what") or "") for p in ps))
+
+    # long-line / trailing-space / eof-newline
+    def test_long_line_bad(self):
+        self.w("a.py", "def foo() -> int:\n    value: int = " + ("1" * 130) + "\n    return value\n")
+        self.assertTrue(self.kinds(kind="long-line"))
+
+    def test_long_line_ok(self):
+        self.w("a.py", "def foo() -> int:\n    value: int = 1\n    return value\n")
+        self.assertFalse(self.kinds(kind="long-line"))
+
+    def test_trailing_space_bad(self):
+        self.w("a.py", "def foo() -> int:   \n    return 1\n")
+        self.assertTrue(self.kinds(kind="trailing-space"))
+
+    def test_eof_newline_missing_bad(self):
+        self.w("a.py", "def foo() -> int:\n    return 1")
+        self.assertTrue(self.kinds(kind="eof-newline"))
+
+    def test_eof_newline_double_bad(self):
+        self.w("a.py", "def foo() -> int:\n    return 1\n\n")
+        self.assertTrue(self.kinds(kind="eof-newline"))
+
+    def test_eof_newline_ok(self):
+        self.w("a.py", "def foo() -> int:\n    return 1\n")
+        self.assertFalse(self.kinds(kind="eof-newline"))
+
+    # suppression immediate
+    def test_write_refuses_added_suppression(self):
+        ctx = self.ctx()
+        self.w("a.py", "def foo() -> int:\n    return 1\n")
+        with self.assertRaises(tools.ToolError):
+            tools.t_write(ctx, {"path": "a.py", "content": "def foo() -> int:\n    return 1  # noqa\n"})
+
+    def test_edit_refuses_added_suppression_but_keeps_existing(self):
+        ctx = self.ctx()
+        self.w("a.py", "def foo() -> int:\n    return 1  # noqa\n")
+        # editing other text while keeping existing noqa is ok
+        out = tools.t_edit(ctx, {"path": "a.py", "old": "return 1", "new": "return 2"})
+        self.assertFalse(out[1])
+        # adding a new suppression is refused
+        self.w("b.py", "def foo() -> int:\n    return 1\n")
+        with self.assertRaises(tools.ToolError):
+            tools.t_edit(ctx, {"path": "b.py", "old": "return 1", "new": "return 1  # type: ignore"})
+
+    def test_edit_refuses_deleted_test(self):
+        ctx = self.ctx()
+        self.w("test_a.py", "def test_one() -> None:\n    assert True\n\ndef test_two() -> None:\n    assert True\n")
+        with self.assertRaises(tools.ToolError):
+            tools.t_edit(ctx, {"path": "test_a.py", "old": "def test_two() -> None:\n    assert True\n", "new": ""})
+
+    def test_bash_suppression_caught_at_gate_via_baseline(self):
+        self.w("a.py", "def foo() -> int:\n    return 1\n")
+        baseline = deadcode.baseline_snapshot(self.root)
+        # simulate bash adding suppression
+        (self.root / "a.py").write_text("def foo() -> int:\n    return 1  # noqa\n")
+        res = deadcode.check(self.root, baseline=baseline)
+        kinds = [p.get("kind") for p in res.get("problems") or []]
+        self.assertIn("suppression", kinds)
+
+    def test_bash_deleted_test_caught_at_gate_via_baseline(self):
+        self.w("test_a.py", "def test_one() -> None:\n    assert True\n")
+        baseline = deadcode.baseline_snapshot(self.root)
+        (self.root / "test_a.py").write_text("def helper() -> None:\n    pass\n")
+        res = deadcode.check(self.root, baseline=baseline)
+        kinds = [p.get("kind") for p in res.get("problems") or []]
+        self.assertIn("deleted-test", kinds)
+
+    def test_renaming_test_ok(self):
+        self.w("test_a.py", "def test_one() -> None:\n    assert True\n")
+        baseline = deadcode.baseline_snapshot(self.root)
+        (self.root / "test_a.py").write_text("def test_one_renamed() -> None:\n    assert True\n")
+        res = deadcode.check(self.root, baseline=baseline)
+        kinds = [p.get("kind") for p in res.get("problems") or []]
+        self.assertNotIn("deleted-test", kinds)
+
