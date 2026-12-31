@@ -363,7 +363,7 @@ function renderAgentPanel(force) {
   const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea, select");
   if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task, s.gates, s.gate_results, s.record,
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task, s.gates, s.gate_results, s.record, s.models,
     OV.filter(x => !x.closed && x.id !== s.id).map(x => [x.id, x.title]),
     s.deadline, s.deadline && Math.round((s.deadline - Date.now() / 1000) / 60)]);   // (minutes left: redrawn each minute)
   if (!force && brief.id === s.id && brief.sig === sig) return;
@@ -412,7 +412,14 @@ function renderAgentPanel(force) {
         <option value="30">for 30 min</option><option value="60">for 1 hour</option><option value="120">for 2 hours</option><option value="240">for 4 hours</option></select>
       <button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>${settingsHtml(s)}`;
   const medit = box.querySelector(".medit");
-  if (medit) modelEditor(medit, s.models && s.models.length ? s.models : [{provider: s.provider, model: s.model}], PROVIDERS, async models => { if (models.some(m => !m.model)) return; const r = await post("/api/models", {session: s.id, models}); if (!r.ok) flash(r.data.error); await refreshOverview(); renderAgentPanel(true); });
+  if (medit) modelEditor(medit, s.models && s.models.length ? s.models : [{provider: s.provider, model: s.model}], PROVIDERS, models => {
+    if (models.some(m => !m.model)) return;   // an Other… row without an id yet: saved once it has one
+    modelSaves = modelSaves.then(async () => {   // one save at a time, in the order of the clicks
+      const r = await post("/api/models", {session: s.id, models});
+      if (!r.ok) flash(r.data.error);
+      await refreshOverview(); renderAgentPanel(true);
+    });
+  });
   const forSel = box.querySelector(".for");
   forSel.value = String(workFor.get(s.id) || 0);   // (the choice survives redraws)
   forSel.onchange = () => workFor.set(s.id, +forSel.value);
@@ -1111,12 +1118,14 @@ async function post(path, body, timeout = 60000) {
 
 // ---------- starting and steering sessions ----------
 let PROVIDERS = [];
+let modelSaves = Promise.resolve();   // the agent panel's model changes, saved one after another
 function modelEditor(box, models, providers, onChange) {
   const OTHER = "__other__";
   let rows = models.map(m => ({provider: m.provider, model: m.model || ""}));
   const provByName = new Map(providers.map(p => [p.name, p]));
   const optHtml = list => list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
-  const provHtml = sel => providers.map(p => `<option value="${esc(p.name)}"${p.name === sel ? " selected" : ""}>${esc(p.label)}${p.has_key ? "" : " (no key)"}</option>`).join("");
+  const provHtml = sel => (provByName.has(sel) ? "" : `<option value="${esc(sel)}" selected>${esc(sel)} (not available here)</option>`)
+    + providers.map(p => `<option value="${esc(p.name)}"${p.name === sel ? " selected" : ""}>${esc(p.label)}${p.has_key ? "" : " (no key)"}</option>`).join("");
   const commit = () => { onChange(rows.map(r => ({provider: r.provider, model: r.model}))); };
   const render = () => {
     const rowHtml = (r, i) => {

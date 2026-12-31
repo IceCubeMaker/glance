@@ -128,11 +128,16 @@ def sandbox_settings(grants):
             "permissions": {"defaultMode": "default"}}
 
 
+HANDOVER = ("[glance] Another model (%s) worked on this until now; you do not see its messages. Your tasks and the "
+            "files show where it got to: check them before you go on.\n\n")
+
+
 class ClaudeCodeRunner(agent.Runner):
     def __init__(self, session, provider, root=None, chain=None):
         super().__init__(session, provider, root, chain=chain)
         self.proc = None
         self.proc_model = None        # the model the running process was started with
+        self.ran_on = None            # (engine, label) of the model that worked last: a switch is told to the next one
         self.proc_grants = None       # the grants the running process was started with
         self.wlock = threading.Lock()
         self.tools = {}               # tool_use_id -> (event id, kind, agent)
@@ -234,14 +239,18 @@ class ClaudeCodeRunner(agent.Runner):
             if self.stopping:
                 return "stopped by the user", "stopped"
             more = i + 1 < len(groups)
+            said = text
+            if self.ran_on and self.ran_on[0] != kind:   # the other engine's conversation is not visible to this one
+                said = (HANDOVER % self.ran_on[1]) + text
+            self.ran_on = (kind, providers.label(ps[0]))
             if kind == "cc":
                 self.provider = ps[0]
-                final, status = self._cc_round(text)
+                final, status = self._cc_round(said)
             else:
                 self._kill()   # a Claude Code process waiting meanwhile would hold the conversation open
                 self.group, self.falls_on = ps, more
                 try:
-                    final, status = agent.Runner._round(self, text)
+                    final, status = agent.Runner._round(self, said)
                 finally:
                     self.group, self.falls_on = None, False
             failed = status == "error" or isinstance(status, tuple)

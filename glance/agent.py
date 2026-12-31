@@ -835,17 +835,18 @@ def set_models(sid, models):
         if r is None:
             raise ValueError("this agent was deleted or its provider is unknown")
         cls = runner_class(chain)
-        if type(r) is not cls and r.busy:
-            raise ValueError("adding or removing Claude Code changes how the agent runs: stop it first")
-        r.session.meta.update(provider=entries[0]["provider"], model=entries[0]["model"], models=entries)
-        r.session.save_meta()
-        if type(r) is cls:
-            r.chain, r.cool = chain, {}
-            if not r.busy:
-                r.provider = chain[0]
-        else:
-            r.rest()
-            runners[sid] = cls(r.session, chain[0], r.session.meta.get("root"), chain=chain)
+        with r.lock:   # a turn starts under this lock: busy cannot change while the engine is swapped
+            if type(r) is not cls and r.busy:
+                raise ValueError("adding or removing Claude Code changes how the agent runs: stop it first")
+            r.session.meta.update(provider=entries[0]["provider"], model=entries[0]["model"], models=entries)
+            r.session.save_meta()
+            if type(r) is cls:
+                r.chain, r.cool = chain, {}
+                if not r.busy:
+                    r.provider = chain[0]
+            else:
+                r.rest()
+                runners[sid] = cls(r.session, chain[0], r.session.meta.get("root"), chain=chain)
     return entries
 
 

@@ -181,6 +181,23 @@ class Chains(unittest.TestCase):
         self.assertEqual((self.root / "out.txt").read_text(), "hello")
         self.assertTrue(any(e["kind"] == "write" for e in s.events))
 
+    def test_the_model_taking_over_from_another_engine_is_told(self):
+        cc, b = Fake("cc", engine="claude-code"), Fake("b")
+        seen = []
+        b.chat = lambda messages, tools: (seen.append(messages[-1]["content"]), Reply("ok"))[1]
+        s, r = self.runner(cc, b)
+        r._cc_round = lambda text: ("limit", ("wait", None))
+        r._round("go on")
+        self.assertIn("Another model (cc/cc-m) worked on this", seen[0])
+        self.assertTrue(seen[0].endswith("go on") or "go on" in seen[0])
+        told = []
+        r.cool.clear()
+        r._cc_round = lambda text: (told.append(text), ("done", "ok"))[1]
+        r._round("next")                                # back on Claude Code: told about b's work
+        self.assertIn("Another model (b/b-m) worked on this", told[0])
+        r._round("again")                               # same engine again: nothing to tell
+        self.assertEqual(told[1], "again")
+
     def test_only_claude_code_models_change_the_model_of_the_process(self):
         c1, c2 = Fake("c1", engine="claude-code"), Fake("c2", engine="claude-code")
         s, r = self.runner(c1, c2)
