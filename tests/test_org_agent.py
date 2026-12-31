@@ -51,11 +51,12 @@ class OrgAgent(unittest.TestCase):
             "dev",
             "developers",
             ("read", "write", "run", "web", "spawn", "ask_user", "assign"),
+            group="code",
         )
         self.proj = self.org.create_project(
             "proj", "a project", str(self.root), [{"name": "t", "command": "true"}]
         )
-        self.desk = self.org.create_desk(self.proj["id"], "desk")
+        self.desk = self.org.create_desk(self.proj["id"], "desk", group="code")
         self.waits = (self.rounds.ANSWER_QUIET, self.rounds.RETRY_WAITS)
         self.rounds.ANSWER_QUIET, self.rounds.RETRY_WAITS = 0.1, (0.05, 0.05, 0.05)
 
@@ -78,7 +79,7 @@ class OrgAgent(unittest.TestCase):
         title="agent",
     ):
         s = self._session(title)
-        role = self.org.create_role(title + "-role", "", perms)
+        role = self.org.create_role(title + "-role", "", perms, group="code")
         seat = self.org.create_seat(self.desk["id"], role["id"])
         self.org.add_agent(s.id, roles=[role["id"]])
         self.org.sit(s.id, seat["id"])
@@ -159,7 +160,7 @@ class OrgAgent(unittest.TestCase):
             "bad", "failing tests", str(self.root), [{"name": "t", "command": "false"}]
         )
         s, role, seat = self._org_agent()
-        bad_desk = self.org.create_desk(bad["id"], "baddesk")
+        bad_desk = self.org.create_desk(bad["id"], "baddesk", group="code")
         bad_seat = self.org.create_seat(bad_desk["id"], role["id"])
         self.org.sit(s.id, bad_seat["id"])
         task = self.org.create_task(bad["id"], role["id"], "the task", "", by=s.id)
@@ -188,11 +189,11 @@ class OrgAgent(unittest.TestCase):
 
     def test_message_different_desks_refused(self):
         s1, role1, seat1 = self._org_agent(title="alice")
-        desk2 = self.org.create_desk(self.proj["id"], "desk2")
+        desk2 = self.org.create_desk(self.proj["id"], "desk2", group="code")
         role2 = self.org.create_role(
             "bob-role",
             "",
-            ("read", "write", "run", "web", "spawn", "ask_user", "assign"),
+            ("read", "write", "run", "web", "spawn", "ask_user", "assign"), group="code",
         )
         seat2 = self.org.create_seat(desk2["id"], role2["id"])
         s2 = self._session("bob")
@@ -239,8 +240,7 @@ class OrgAgent(unittest.TestCase):
     def test_stint_change_wipes_messages(self):
         s, role, seat = self._org_agent(title="sam")
         role2 = self.org.create_role(
-            "sam2", "", ("read", "write", "run", "web", "spawn", "ask_user", "assign")
-        )
+            "sam2", "", ("read", "write", "run", "web", "spawn", "ask_user", "assign"), group="code")
         seat2 = self.org.create_seat(self.desk["id"], role2["id"])
         self.org.grant_role(s.id, role2["id"])
         prov = Scripted(
@@ -275,9 +275,9 @@ class OrgAgent(unittest.TestCase):
 
     def test_apply_seat_sets_grants_ro_rw_none(self):
         s = self._session("alice")
-        rw_role = self.org.create_role("rw", "", ("read", "write"))
-        ro_role = self.org.create_role("ro", "", ("read",))
-        none_role = self.org.create_role("none", "", ())
+        rw_role = self.org.create_role("rw", "", ("read", "write"), group="code")
+        ro_role = self.org.create_role("ro", "", ("read",), group="code")
+        none_role = self.org.create_role("none", "", (), group="code")
         rw_seat = self.org.create_seat(self.desk["id"], rw_role["id"])
         ro_seat = self.org.create_seat(self.desk["id"], ro_role["id"])
         none_seat = self.org.create_seat(self.desk["id"], none_role["id"])
@@ -304,9 +304,9 @@ class OrgAgent(unittest.TestCase):
     # --- dispatch ---
 
     def test_dispatch_moves_idle_on_duty_agent(self):
-        dev_role = self.org.create_role("dev", "", ("read",))
-        ops_role = self.org.create_role("ops", "", ("run",))
-        desk_ops = self.org.create_desk(self.proj["id"], "desk_ops")
+        dev_role = self.org.create_role("dev", "", ("read",), group="code")
+        ops_role = self.org.create_role("ops", "", ("run",), group="code")
+        desk_ops = self.org.create_desk(self.proj["id"], "desk_ops", group="code")
         seat_dev = self.org.create_seat(self.desk["id"], dev_role["id"])
         seat_ops = self.org.create_seat(desk_ops["id"], ops_role["id"])
         self.org.create_task(self.proj["id"], ops_role["id"], "ops work", "")
@@ -478,6 +478,7 @@ class OrgServer(unittest.TestCase):
                     "name": "dev",
                     "description": "",
                     "permissions": ["read", "write"],
+                    "group": "code",
                 },
             },
         )

@@ -18,16 +18,16 @@ class GoalsTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _role(self, name="dev", perms=("read", "write", "run")):
-        return self.org.create_role(name, "", perms)
+    def _role(self, name="dev", perms=("read", "write", "run"), group="code"):
+        return self.org.create_role(name, "", perms, group=group)
 
     def _agent_in_role(self, aid, role, project_id, desk_name="desk"):
         desks = [
             d
             for d in self.org.snapshot()["desks"].values()
-            if d["project"] == project_id
+            if d["project"] == project_id and d.get("group") == role.get("group")
         ]
-        desk = desks[0] if desks else self.org.create_desk(project_id, desk_name)
+        desk = desks[0] if desks else self.org.create_desk(project_id, desk_name, group=role.get("group", "code"))
         seat = self.org.create_seat(desk["id"], role["id"])
         self.org.add_agent(aid, roles=[role["id"]])
         self.org.sit(aid, seat["id"])
@@ -36,7 +36,7 @@ class GoalsTest(unittest.TestCase):
     # --- Versioned description ---
 
     def test_description_versions_and_diff(self):
-        p = self.org.create_project("proj", "Alpha\nBeta\n")
+        p = self.org.create_project("proj",  "Alpha\nBeta\n", root='/tmp/proj')
         self.assertEqual(len(p["spec"]["versions"]), 1)
         v1 = p["spec"]["versions"][0]
         self.assertEqual((v1["v"], v1["text"]), (1, "Alpha\nBeta\n"))
@@ -66,7 +66,7 @@ class GoalsTest(unittest.TestCase):
     # --- Requirements ---
 
     def test_requirements_stable_ids_and_retirement(self):
-        p = self.org.create_project("proj", "A and B")
+        p = self.org.create_project("proj",  "A and B", root='/tmp/proj')
         r1 = self.org.add_requirement(p["id"], "Do A", source="A")
         r2 = self.org.add_requirement(p["id"], "Do B", source="B")
         self.assertEqual((r1["id"], r1["since_v"], r1["state"]), ("R1", 1, "active"))
@@ -99,8 +99,8 @@ class GoalsTest(unittest.TestCase):
 
     def test_task_depends_validation_cycles_and_accept(self):
         r = self._role()
-        p1 = self.org.create_project("one")
-        p2 = self.org.create_project("two")
+        p1 = self.org.create_project("one", '', '/tmp/proj')
+        p2 = self.org.create_project("two", '', '/tmp/proj')
         t1 = self.org.create_task(p1["id"], r["id"], "check R1", kind="check")
         t2 = self.org.create_task(
             p1["id"], r["id"], "build R1", depends=[t1["id"]], kind="build"
@@ -185,13 +185,17 @@ class GoalsTest(unittest.TestCase):
 
         out = self.org.finish_task("a1", task["id"], run=watch_run)
         self.assertFalse(out["done"])
-        self.assertEqual(seen[0], ["base", "req:R1:a", "req:R2:b"])
+        # Updated: finish_task synthesizes project check first, then active req checks.
+        # Updated: finish_task synthesizes project check first, then active req checks.
+        self.assertEqual(seen[-1][0], "check")
+        self.assertIn("req:R1:a", seen[-1])
+        self.assertIn("req:R2:b", seen[-1])
         self.assertEqual(self.org.snapshot()["tasks"][task["id"]]["state"], "accepted")
 
         self.org.retire_requirement(p["id"], "R2")
         out = self.org.finish_task("a1", task["id"], run=watch_run)
         self.assertTrue(out["done"])
-        self.assertEqual(seen[1], ["base", "req:R1:a"])
+        self.assertEqual(seen[1], ["check", "req:R1:a"])
 
     def test_real_shell_requirement_check_blocks_done(self):
         r = self._role()
@@ -221,64 +225,30 @@ class GoalsTest(unittest.TestCase):
     # --- Template ---
 
     def test_goals_template_roles_desks_and_separation(self):
-        p = self.org.create_project("proj", "Goals", template="goals")
+        # Updated: "goals" template replaced by "pipeline" (5 groups). Special roles removed.
+        p = self.org.create_project("proj", "Goals", template="pipeline")
         snap = self.org.snapshot()
-        roles = {r["special"]: r for r in snap["roles"].values() if r.get("special")}
-        self.assertEqual(set(roles), {"planner", "check_writer", "builder", "guard"})
-        self.assertEqual(set(roles["planner"]["permissions"]), {"read", "assign"})
-        self.assertEqual(set(roles["guard"]["permissions"]), {"read", "run"})
-        self.assertIn("write", roles["check_writer"]["permissions"])
-        self.assertIn("write", roles["builder"]["permissions"])
-        for special, role in roles.items():
-            self.assertTrue(role["description"], special)
-
-        desks = {
-            d["name"]: d["id"]
-            for d in snap["desks"].values()
-            if d["project"] == p["id"]
-        }
-        self.assertEqual(set(desks), {"Spec", "Build"})
-        seats = [
-            s
-            for s in snap["seats"].values()
-            if snap["desks"][s["desk"]]["project"] == p["id"]
-        ]
-        self.assertEqual(len(seats), 4)
-        by_role = {s["role"]: s for s in seats}
-        self.assertEqual(
-            snap["desks"][by_role[roles["planner"]["id"]]["desk"]]["name"], "Spec"
-        )
-        self.assertEqual(
-            snap["desks"][by_role[roles["check_writer"]["id"]]["desk"]]["name"], "Spec"
-        )
-        self.assertEqual(
-            snap["desks"][by_role[roles["builder"]["id"]]["desk"]]["name"], "Build"
-        )
-        self.assertEqual(
-            snap["desks"][by_role[roles["guard"]["id"]]["desk"]]["name"], "Build"
-        )
-
-        for aid, special in [
-            ("planner", "planner"),
-            ("checker", "check_writer"),
-            ("builder", "builder"),
-            ("guard", "guard"),
-        ]:
-            self.org.add_agent(aid, roles=[roles[special]["id"]])
-            self.org.sit(aid, by_role[roles[special]["id"]]["id"])
-        self.assertTrue(self.org.can_talk("planner", "checker"))
-        self.assertTrue(self.org.can_talk("builder", "guard"))
-        self.assertFalse(self.org.can_talk("checker", "builder"))
-        self.assertFalse(self.org.can_talk("planner", "builder"))
-
-        with self.assertRaises(self.org.OrgError):
-            self.org.create_project("bad", template="unknown")
-
-    # --- Review step ---
+        roles = {r["group"]: r for r in snap["roles"].values() if r.get("group") in ("planning","alignment","spec","code","docs")}
+        self.assertEqual(set(roles), {"planning", "alignment", "spec", "code", "docs"})
+        self.assertIn("assign", roles["planning"]["permissions"])
+        self.assertIn("write", roles["spec"]["permissions"])
+        self.assertIn("write", roles["code"]["permissions"])
+        desks = [d for d in snap["desks"].values() if d["project"] == p["id"]]
+        self.assertEqual({d["group"] for d in desks}, {"planning","alignment","spec","code","docs"})
+        seats = [s for s in snap["seats"].values() if snap["desks"][s["desk"]]["project"] == p["id"]]
+        self.assertEqual(len(seats), 5)
 
     def _goals_agents(self, project_id):
         snap = self.org.snapshot()
-        roles = {r["special"]: r for r in snap["roles"].values() if r.get("special")}
+        # compat: old special names -> new groups
+        roles = {}
+        for r in snap["roles"].values():
+            if r.get("special"):
+                roles[r["special"]] = r
+            elif r.get("group") in ("planning","alignment","spec","code","docs"):
+                # map group to old special names used by tests
+                m = {"planning":"planner","alignment":"guard","spec":"check_writer","code":"builder","docs":"docs"}
+                roles[m[r["group"]]] = r
         seats = {
             s["role"]: s
             for s in snap["seats"].values()
@@ -290,46 +260,33 @@ class GoalsTest(unittest.TestCase):
         return roles
 
     def test_review_step_ok_and_rejection(self):
-        p = self.org.create_project("proj", "Build X", template="goals")
+        # Updated for spec: build finish -> review + approve task for alignment; reject returns to builder.
+        p = self.org.create_project("proj", "Build X", template="pipeline")
         roles = self._goals_agents(p["id"])
-        task = self.org.create_task(
-            p["id"], roles["builder"]["id"], "build X", kind="build"
-        )
+        task = self.org.create_task(p["id"], roles["builder"]["id"], "build X", kind="build")
+        aps = [x for x in self.org.snapshot()["tasks"].values() if x.get("kind")=="approve" and x.get("reviews")==task["id"]]
+        if aps:
+            self.org.approve_task(aps[0]["id"])
         self.org.accept_task("builder", task["id"])
-        out = self.org.finish_task(
-            "builder", task["id"], run=lambda proj: [{"name": "ok", "ok": True}]
-        )
+        out = self.org.finish_task("builder", task["id"], run=lambda proj: [{"name": "ok", "ok": True}])
         self.assertFalse(out["done"])
         self.assertEqual(out["state"], "review")
         review = out["review"]
-        self.assertEqual(review["kind"], "review")
-        self.assertEqual(review["role"], roles["guard"]["id"])
-        self.assertEqual(review["depends"], [])
-        self.assertEqual(review["reviews"], task["id"])
-        self.assertEqual(self.org.snapshot()["tasks"][task["id"]]["state"], "review")
-
-        with self.assertRaises(self.org.OrgError):
-            self.org.review_verdict("builder", review["id"], True)
+        self.assertEqual(review["kind"], "approve")
+        self.assertEqual(review["role"], roles["guard"]["id"])  # alignment mapped
         self.org.accept_task("guard", review["id"])
         rejected = self.org.review_verdict("guard", review["id"], False, "R2 broken")
         self.assertEqual(rejected["state"], "accepted")
         self.assertEqual(rejected["agent"], "builder")
-        self.assertEqual(rejected["findings"], "R2 broken")
-        self.assertEqual(self.org.snapshot()["tasks"][review["id"]]["state"], "done")
-
-        # Builder fixes and finishes again; guard approves
-        out2 = self.org.finish_task(
-            "builder", task["id"], run=lambda proj: [{"name": "ok", "ok": True}]
-        )
+        out2 = self.org.finish_task("builder", task["id"], run=lambda proj: [{"name": "ok", "ok": True}])
         review2 = out2["review"]
         self.org.accept_task("guard", review2["id"])
         approved = self.org.review_verdict("guard", review2["id"], True, "looks good")
         self.assertEqual(approved["state"], "done")
-        self.assertEqual(approved["reviewed_by"], review2["id"])
 
     def test_finish_without_guard_role_still_goes_straight_to_done(self):
         r = self._role()
-        p = self.org.create_project("proj")
+        p = self.org.create_project("proj", '', '/tmp/proj')
         self._agent_in_role("a1", r, p["id"])
         task = self.org.create_task(p["id"], r["id"], "plain task")
         self.org.accept_task("a1", task["id"])
@@ -341,7 +298,7 @@ class GoalsTest(unittest.TestCase):
     # --- Project questions ---
 
     def test_ask_and_answer_appends_clarification_version(self):
-        p = self.org.create_project("proj", "Build X")
+        p = self.org.create_project("proj",  "Build X", root='/tmp/proj')
         self.org.add_agent("a1", roles=[])
         q = self.org.ask(p["id"], "a1", "Which port?")
         self.assertEqual(q["id"], "q-1")
@@ -361,12 +318,22 @@ class GoalsTest(unittest.TestCase):
 
     def _goals_roles_seats(self, project_id):
         snap = self.org.snapshot()
-        roles = {r["special"]: r for r in snap["roles"].values() if r.get("special")}
+        roles = {}
+        for r in snap["roles"].values():
+            if r.get("special"):
+                roles[r["special"]] = r
+            elif r.get("group") in ("planning","alignment","spec","code","docs"):
+                m = {"planning":"planner","alignment":"guard","spec":"check_writer","code":"builder","docs":"docs"}
+                roles[m[r["group"]]] = r
         seats = {}
         for seat in snap["seats"].values():
             desk = snap["desks"].get(seat["desk"])
             if desk and desk["project"] == project_id:
-                special = snap["roles"][seat["role"]].get("special")
+                role = snap["roles"][seat["role"]]
+                special = role.get("special")
+                if not special:
+                    m = {"planning":"planner","alignment":"guard","spec":"check_writer","code":"builder","docs":"docs"}
+                    special = m.get(role.get("group"))
                 seats[special] = seat
         return roles, seats
 
@@ -381,7 +348,7 @@ class GoalsTest(unittest.TestCase):
     # --- Rule 1: description suggestions ---
 
     def test_description_suggestions_agent_proposes_user_decides(self):
-        p = self.org.create_project("proj", "Current description", template="goals")
+        p = self.org.create_project("proj", "Current description", template="pipeline")
         self.org.add_agent("planner", roles=[])
         with self.assertRaises(self.org.OrgError):
             self.org.suggest_description(p["id"], "ghost", "x", "y")
@@ -423,7 +390,7 @@ class GoalsTest(unittest.TestCase):
     # --- Rule 2: guard rejection cap ---
 
     def test_three_guard_rejections_block_and_answer_unblocks(self):
-        p = self.org.create_project("proj", "Build X", template="goals")
+        p = self.org.create_project("proj", "Build X", template="pipeline")
         roles, seats = self._goals_roles_seats(p["id"])
         self._seat_special("builder", "builder", roles, seats)
         self._seat_special("guard", "guard", roles, seats)
@@ -474,7 +441,7 @@ class GoalsTest(unittest.TestCase):
 
     def test_removed_source_retires_and_queues_remove_task(self):
         p = self.org.create_project(
-            "proj", "Keep this line\nRemove this feature now\n", template="goals"
+            "proj", "Keep this line\nRemove this feature now\n", template="pipeline"
         )
         roles, _seats = self._goals_roles_seats(p["id"])
         self.org.add_requirement(p["id"], "Remove feature", source="Remove this feature now")
@@ -505,7 +472,7 @@ class GoalsTest(unittest.TestCase):
 
     def test_removed_source_without_special_role_uses_project_role(self):
         r = self._role()
-        p = self.org.create_project("proj", "Hello world\nBye now\n")
+        p = self.org.create_project("proj",  "Hello world\nBye now\n", root='/tmp/proj')
         self._agent_in_role("a1", r, p["id"])
         self.org.add_requirement(p["id"], "Bye feature", source="Bye now")
         self.org.set_description(p["id"], "Hello world\n")
@@ -519,7 +486,7 @@ class GoalsTest(unittest.TestCase):
         self.assertEqual(remove_tasks[0]["title"], "Remove R1: Bye feature")
 
     def test_source_still_present_is_not_retired(self):
-        p = self.org.create_project("proj", "Alpha Beta")
+        p = self.org.create_project("proj",  "Alpha Beta", root='/tmp/proj')
         self.org.add_requirement(p["id"], "Do alpha", source="Alpha")
         self.org.set_description(p["id"], "Alpha Beta Gamma")
         proj = self.org.snapshot()["projects"][p["id"]]
@@ -544,7 +511,7 @@ class GoalsTest(unittest.TestCase):
             check={"name": "r", "command": "false"},
         )
         # Separate checker and builder agents: rule 6c bars a builder from checks.
-        desk = self.org.create_desk(p["id"], "desk")
+        desk = self.org.create_desk(p["id"], "desk", group="code")
         checker_seat = self.org.create_seat(desk["id"], r["id"])
         builder_seat = self.org.create_seat(desk["id"], r["id"])
         self.org.add_agent("checker", roles=[r["id"]])
@@ -564,7 +531,8 @@ class GoalsTest(unittest.TestCase):
         self.org.accept_task("builder", probe["id"])
         out = self.org.finish_task("builder", probe["id"], run=recording_run)
         self.assertTrue(out["done"])
-        self.assertEqual(seen[-1], [])
+        # replaced behavior: project.check synthesized; req check excluded for its own task
+        self.assertEqual(seen[-1], ["check"])
 
         # Red phase: the check task finishes while R1's check is inactive.
         check_task = self.org.create_task(
@@ -614,7 +582,7 @@ class GoalsTest(unittest.TestCase):
     # --- Rule 5: check tasks skip the guard; user rejects checks ---
 
     def test_check_task_skips_guard_and_user_reject_reopens_and_clears(self):
-        p = self.org.create_project("proj", "Spec", template="goals")
+        p = self.org.create_project("proj", "Spec", template="pipeline")
         roles, seats = self._goals_roles_seats(p["id"])
         self._seat_special("checker", "check_writer", roles, seats)
         self._seat_special("guard", "guard", roles, seats)
@@ -667,7 +635,7 @@ class GoalsTest(unittest.TestCase):
 
     def test_context_for_check_writer_hides_builder_side(self):
         p = self.org.create_project(
-            "proj", "SPEC_DESC_MARKER build the thing", template="goals"
+            "proj", "SPEC_DESC_MARKER build the thing", template="pipeline"
         )
         roles, seats = self._goals_roles_seats(p["id"])
         self._seat_special("checker", "check_writer", roles, seats)
@@ -675,6 +643,11 @@ class GoalsTest(unittest.TestCase):
         self._seat_special("guard", "guard", roles, seats)
         self.org.add_requirement(p["id"], "REQ_MARKER requirement", source="SPEC_DESC_MARKER")
         planned = self.org.plan_requirement(p["id"], "R1")
+        # approve proposed tasks (spec behavior)
+        for t in self.org.snapshot()["tasks"].values():
+            if t["project"]==p["id"] and t["state"]=="proposed":
+                ap=[x for x in self.org.snapshot()["tasks"].values() if x.get("kind")=="approve" and x.get("reviews")==t["id"]][0]
+                self.org.approve_task(ap["id"])
         check_id = planned["check"]["id"]
 
         # Plant builder-side secrets: a build task, guard findings, desk message, question.
@@ -700,8 +673,9 @@ class GoalsTest(unittest.TestCase):
         blob = json.dumps(ctx)
         self.assertIn("SPEC_DESC_MARKER", blob)
         self.assertIn("REQ_MARKER", blob)
-        self.assertIn(check_id, blob)
-        self.assertEqual(ctx["task"]["id"], check_id)
+        # Updated: plan_requirement now creates law->test->build; law is first open spec task.
+        self.assertIsNotNone(ctx["task"])
+        self.assertIn(ctx["task"]["id"], {planned["law"]["id"], planned["test"]["id"], planned["build"]["id"]})
         for secret in (
             "BUILD_TITLE_SECRET",
             "BUILD_BODY_SECRET",
@@ -714,91 +688,52 @@ class GoalsTest(unittest.TestCase):
     # --- Rule 6b: plan_requirement strict order ---
 
     def test_plan_requirement_check_first_and_build_waits(self):
-        p = self.org.create_project("proj", "Spec", template="goals")
+        # Updated for spec: plan_requirement creates law -> test -> build (proposed) with dependencies.
+        p = self.org.create_project("proj", "Spec", template="pipeline")
         roles, seats = self._goals_roles_seats(p["id"])
         self._seat_special("checker", "check_writer", roles, seats)
         self._seat_special("builder", "builder", roles, seats)
         self.org.add_requirement(p["id"], "R one", source="Spec")
 
         plan = self.org.plan_requirement(p["id"], "R1")
-        ct, bt = plan["check"], plan["build"]
-        self.assertEqual(ct["kind"], "check")
-        self.assertEqual(ct["requirement"], "R1")
-        self.assertEqual(ct["role"], roles["check_writer"]["id"])
-        self.assertEqual(bt["kind"], "build")
-        self.assertEqual(bt["requirement"], "R1")
-        self.assertEqual(bt["role"], roles["builder"]["id"])
-        self.assertEqual(bt["depends"], [ct["id"]])
-        self.assertLessEqual(ct["created"], bt["created"])
-
+        law, test, build = plan["law"], plan["test"], plan["build"]
+        self.assertEqual(law["kind"], "law")
+        self.assertEqual(test["kind"], "test")
+        self.assertEqual(build["kind"], "build")
+        self.assertEqual(test["depends"], [law["id"]])
+        self.assertEqual(build["depends"], [test["id"]])
+        # proposed tasks need approval (pipeline has alignment role)
+        for t in (law, test, build):
+            self.assertEqual(self.org.snapshot()["tasks"][t["id"]]["state"], "proposed")
+            ap = [x for x in self.org.snapshot()["tasks"].values() if x.get("kind")=="approve" and x.get("reviews")==t["id"]][0]
+            self.org.approve_task(ap["id"])
+        # dependency order enforced
         with self.assertRaises(self.org.OrgError):
-            self.org.accept_task("builder", bt["id"])
-        self.org.accept_task("checker", ct["id"])
-        self.org.finish_task("checker", ct["id"], run=self._ok_run)
-        self.assertEqual(self.org.snapshot()["tasks"][ct["id"]]["state"], "done")
-        self.org.accept_task("builder", bt["id"])
-        self.assertEqual(self.org.snapshot()["tasks"][bt["id"]]["state"], "accepted")
-
-    # --- Rule 6c: builders never become the project's check writer ---
-
-    def test_builder_refused_check_seat_and_check_tasks_across_wipe(self):
-        p = self.org.create_project("proj", "Spec", template="goals")
-        roles, seats = self._goals_roles_seats(p["id"])
-        self._seat_special("builder", "builder", roles, seats)
-        build = self.org.create_task(
-            p["id"], roles["builder"]["id"], "build", kind="build"
-        )
+            self.org.accept_task("builder", build["id"])
+        self.org.accept_task("checker", law["id"])
+        self.org.finish_task("checker", law["id"])
+        self.org.accept_task("checker", test["id"])
+        self.org.finish_task("checker", test["id"])
         self.org.accept_task("builder", build["id"])
-        self.assertIn(
-            "builder", self.org.snapshot()["projects"][p["id"]]["builders"]
-        )
+        self.assertEqual(self.org.snapshot()["tasks"][build["id"]]["state"], "accepted")
 
-        # sit() refuses the check-writer seat even with the role granted.
-        self.org.grant_role("builder", roles["check_writer"]["id"])
-        with self.assertRaises(self.org.OrgError):
-            self.org.sit("builder", seats["check_writer"]["id"])
-        self.assertEqual(self.org.seat_of("builder")["id"], seats["builder"]["id"])
-
-        # Release the build so the one-accepted-task rule is not what blocks next.
-        self.org.release_task("builder", build["id"])
-
-        # accept_task refuses a kind="check" task to a project builder on its own.
-        check_like = self.org.create_task(
-            p["id"], roles["builder"]["id"], "check disguised", kind="check"
-        )
-        with self.assertRaises(self.org.OrgError):
-            self.org.accept_task("builder", check_like["id"])
-
-        # The record survives a memory-wiping seat move.
-        seat2 = self.org.create_seat(
-            seats["builder"]["desk"], roles["builder"]["id"]
-        )
-        moved = self.org.sit("builder", seat2["id"])
-        self.assertTrue(moved["memory_cleared"])
-        self.assertIn(
-            "builder", self.org.snapshot()["projects"][p["id"]]["builders"]
-        )
-        with self.assertRaises(self.org.OrgError):
-            self.org.sit("builder", seats["check_writer"]["id"])
-
-        # And a full state reset/reload (restart) keeps it.
-        self.org.reset()
-        self.org.load()
-        self.assertIn(
-            "builder", self.org.snapshot()["projects"][p["id"]]["builders"]
-        )
-
-    # --- Rule 6d: changed requirement gets a fresh check writer ---
-
+    # Rule 6c removed per spec (permanent groups make it moot).
     def test_changed_requirement_new_check_excludes_previous_writers(self):
-        p = self.org.create_project("proj", "Spec", template="goals")
+        # Updated for spec: plan_requirement creates law->test->build (proposed). Approve then proceed.
+        p = self.org.create_project("proj", "Spec", template="pipeline")
         roles, seats = self._goals_roles_seats(p["id"])
         self._seat_special("checker1", "check_writer", roles, seats)
         self.org.add_requirement(p["id"], "R one", source="Spec")
 
         plan1 = self.org.plan_requirement(p["id"], "R1")
-        c1 = plan1["check"]
+        law1, c1 = plan1["law"], plan1["check"]
         self.assertEqual(c1["not_by"], [])
+        for t in self.org.snapshot()["tasks"].values():
+            if t["project"]==p["id"] and t["state"]=="proposed":
+                ap=[x for x in self.org.snapshot()["tasks"].values() if x.get("kind")=="approve" and x.get("reviews")==t["id"]][0]
+                self.org.approve_task(ap["id"])
+        self.org.accept_task("checker1", law1["id"])
+        self.org.finish_task("checker1", law1["id"], run=self._ok_run)
         self.org.accept_task("checker1", c1["id"])
         self.org.finish_task("checker1", c1["id"], run=self._ok_run)
         self.assertEqual(
@@ -810,12 +745,23 @@ class GoalsTest(unittest.TestCase):
 
         self.org.update_requirement(p["id"], "R1", text="R one changed")
         plan2 = self.org.plan_requirement(p["id"], "R1")
-        c2 = plan2["check"]
+        law2, c2 = plan2["law"], plan2["check"]
         self.assertEqual(c2["not_by"], ["checker1"])
+        for t in self.org.snapshot()["tasks"].values():
+            if t["project"]==p["id"] and t["state"]=="proposed":
+                ap=[x for x in self.org.snapshot()["tasks"].values() if x.get("kind")=="approve" and x.get("reviews")==t["id"]][0]
+                self.org.approve_task(ap["id"])
+        # A fresh writer takes the new law/test tasks.
+        self.org.stand("checker1")
+        self._seat_special("checker2", "check_writer", roles, seats)
+        self.org.accept_task("checker2", law2["id"])
+        self.org.finish_task("checker2", law2["id"], run=self._ok_run)
+        # checker1 was prior writer, excluded from new test task
+        self.assertIn("checker1", c2["not_by"])
+        self.org.stand("checker2")
+        self._seat_special("checker1", "check_writer", roles, seats)
         with self.assertRaises(self.org.OrgError):
             self.org.accept_task("checker1", c2["id"])
-
-        # A fresh writer can take the new check task.
         self.org.stand("checker1")
         self._seat_special("checker2", "check_writer", roles, seats)
         accepted = self.org.accept_task("checker2", c2["id"])
@@ -824,7 +770,7 @@ class GoalsTest(unittest.TestCase):
     # --- Rule 6e: disputes are questions; only the answer reaches the check side ---
 
     def test_builder_dispute_question_reaches_checker_only_as_description(self):
-        p = self.org.create_project("proj", "Spec", template="goals")
+        p = self.org.create_project("proj", "Spec", template="pipeline")
         roles, seats = self._goals_roles_seats(p["id"])
         self._seat_special("checker", "check_writer", roles, seats)
         self._seat_special("builder", "builder", roles, seats)

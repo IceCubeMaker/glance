@@ -22,37 +22,37 @@ class OrgTest(unittest.TestCase):
     # --- Basic CRUD and validation ---
 
     def test_create_role_and_permissions(self):
-        r = self.org.create_role("dev", "Developer", ("read", "write", "run"))
+        r = self.org.create_role("dev", "Developer", ("read", "write", "run"), group="code")
         self.assertEqual(r["name"], "dev")
         self.assertEqual(set(r["permissions"]), {"read", "write", "run"})
         self.assertTrue(r["id"].startswith("r-"))
 
     def test_bad_permission_rejected(self):
         with self.assertRaises(self.org.OrgError):
-            self.org.create_role("dev", "", ("read", "fly"))
+            self.org.create_role("dev", "", ("read", "fly"), group="code")
 
     def test_update_role(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         r2 = self.org.update_role(r["id"], permissions=("read", "write"))
         self.assertEqual(set(r2["permissions"]), {"read", "write"})
 
     def test_delete_role_refused_when_used_by_seat(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         self.org.create_seat(d["id"], r["id"])
         with self.assertRaises(self.org.OrgError):
             self.org.delete_role(r["id"])
 
     def test_delete_role_refused_when_unfinished_tasks(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
         self.org.create_task(p["id"], r["id"], "task")
         with self.assertRaises(self.org.OrgError):
             self.org.delete_role(r["id"])
 
     def test_delete_role_removes_from_agents(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         a = self.org.add_agent("agent1", roles=[r["id"]])
         self.org.delete_role(r["id"])
         a2 = self.org.add_agent("agent1")  # reload
@@ -75,9 +75,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(len(p2["tests"]), 1)
 
     def test_delete_project_refused_when_occupied(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -85,9 +85,9 @@ class OrgTest(unittest.TestCase):
             self.org.delete_project(p["id"])
 
     def test_delete_project_cascades(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.create_task(p["id"], r["id"], "task")
         self.org.delete_project(p["id"])
@@ -97,21 +97,21 @@ class OrgTest(unittest.TestCase):
 
     def test_create_desk(self):
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         self.assertEqual(d["name"], "desk")
         self.assertEqual(d["project"], p["id"])
         self.assertTrue(d["id"].startswith("d-"))
 
     def test_rename_desk(self):
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "old")
+        d = self.org.create_desk(p["id"], "old", group="code")
         d2 = self.org.rename_desk(d["id"], "new")
         self.assertEqual(d2["name"], "new")
 
     def test_delete_desk_refused_when_occupied(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -119,17 +119,17 @@ class OrgTest(unittest.TestCase):
             self.org.delete_desk(d["id"])
 
     def test_delete_desk_cascades_seats(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.delete_desk(d["id"])
         self.assertNotIn(s["id"], self.org.load()["seats"])
 
     def test_create_seat(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.assertEqual(s["desk"], d["id"])
         self.assertEqual(s["role"], r["id"])
@@ -137,9 +137,9 @@ class OrgTest(unittest.TestCase):
         self.assertTrue(s["id"].startswith("s-"))
 
     def test_delete_seat_refused_when_occupied(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -149,7 +149,7 @@ class OrgTest(unittest.TestCase):
     # --- Agents ---
 
     def test_add_agent_idempotent(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         a1 = self.org.add_agent("a1", roles=[r["id"]], keep_memory=True)
         a2 = self.org.add_agent("a1", roles=[], keep_memory=False)
         self.assertEqual(a1["id"], a2["id"])
@@ -157,9 +157,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(a2["roles"], [r["id"]])
 
     def test_remove_agent_stands_up_first(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -174,14 +174,14 @@ class OrgTest(unittest.TestCase):
         )
 
     def test_set_keep_memory(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         self.org.add_agent("a1", roles=[r["id"]], keep_memory=False)
         a = self.org.set_keep_memory("a1", True)
         self.assertTrue(a["keep_memory"])
 
     def test_grant_revoke_role(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         a = self.org.add_agent("a1", roles=[r1["id"]])
         self.org.grant_role("a1", r2["id"])
         a = self.org.add_agent("a1")  # reload
@@ -191,9 +191,9 @@ class OrgTest(unittest.TestCase):
         self.assertNotIn(r1["id"], a["roles"])
 
     def test_revoke_role_stands_up_if_seated_in_that_role(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -203,19 +203,19 @@ class OrgTest(unittest.TestCase):
     # --- Sitting / Standing ---
 
     def test_sit_requires_role(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r1["id"])
         self.org.add_agent("a1", roles=[r2["id"]])
         with self.assertRaises(self.org.OrgError):
             self.org.sit("a1", s["id"])
 
     def test_sit_refused_when_occupied(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.add_agent("a2", roles=[r["id"]])
@@ -224,9 +224,9 @@ class OrgTest(unittest.TestCase):
             self.org.sit("a2", s["id"])
 
     def test_sit_same_seat_noop(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         res1 = self.org.sit("a1", s["id"])
@@ -235,9 +235,9 @@ class OrgTest(unittest.TestCase):
         self.assertFalse(res2["memory_cleared"])
 
     def test_sit_switch_seat_releases_tasks_and_bumps_stint(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]], keep_memory=False)
@@ -255,9 +255,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(task_reloaded["state"], "open")
 
     def test_sit_keep_memory_no_stint_bump(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]], keep_memory=True)
@@ -269,9 +269,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(a["stint"], 0)
 
     def test_stand_releases_tasks_no_stint_bump(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]], keep_memory=False)
         self.org.sit("a1", s["id"])
@@ -285,9 +285,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(task_reloaded["state"], "open")
 
     def test_seat_of_role_of_project_of(self):
-        r = self.org.create_role("dev", "", ("read", "write"))
+        r = self.org.create_role("dev", "", ("read", "write"), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -309,7 +309,7 @@ class OrgTest(unittest.TestCase):
     # --- Tasks ---
 
     def test_create_task_validation(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
         with self.assertRaises(self.org.OrgError):
             self.org.create_task(p["id"], r["id"], "")  # empty title
@@ -319,10 +319,10 @@ class OrgTest(unittest.TestCase):
             self.org.create_task(p["id"], r["id"], "ok", "x" * 8001)  # text too long
 
     def test_create_task_assign_permission(self):
-        r_no_assign = self.org.create_role("dev", "", ("read",))
-        r_assign = self.org.create_role("lead", "", ("read", "assign"))
+        r_no_assign = self.org.create_role("dev", "", ("read",), group="code")
+        r_assign = self.org.create_role("lead", "", ("read", "assign"), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s_no = self.org.create_seat(d["id"], r_no_assign["id"])
         s_yes = self.org.create_seat(d["id"], r_assign["id"])
         self.org.add_agent("a1", roles=[r_no_assign["id"], r_assign["id"]])
@@ -336,7 +336,7 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(task["by"], "a1")
 
     def test_update_delete_task(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
         task = self.org.create_task(p["id"], r["id"], "orig")
         task2 = self.org.update_task(task["id"], title="new", text="desc")
@@ -346,9 +346,9 @@ class OrgTest(unittest.TestCase):
         self.assertNotIn(task["id"], self.org.load()["tasks"])
 
     def test_delete_task_refused_when_accepted(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -358,7 +358,7 @@ class OrgTest(unittest.TestCase):
             self.org.delete_task(task["id"])
 
     def test_open_tasks_filtering(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p1 = self.org.create_project("p1", "", "/tmp")
         p2 = self.org.create_project("p2", "", "/tmp")
         self.org.create_task(p1["id"], r["id"], "t1")
@@ -372,9 +372,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(p1_open[0]["title"], "t1")
 
     def test_tasks_of_agent(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -392,9 +392,9 @@ class OrgTest(unittest.TestCase):
     # --- Accept / Release / Finish ---
 
     def test_accept_task_requirements(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         task = self.org.create_task(p["id"], r["id"], "task")
@@ -403,7 +403,7 @@ class OrgTest(unittest.TestCase):
             self.org.accept_task("a1", task["id"])
         self.org.sit("a1", s["id"])
         # Wrong role
-        r2 = self.org.create_role("ops", "", ("run",))
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         task2 = self.org.create_task(p["id"], r2["id"], "task2")
         with self.assertRaises(self.org.OrgError):
             self.org.accept_task("a1", task2["id"])
@@ -414,9 +414,9 @@ class OrgTest(unittest.TestCase):
         self.assertIn("already accepted", str(cm.exception))
 
     def test_one_accepted_task_at_a_time(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -427,9 +427,9 @@ class OrgTest(unittest.TestCase):
             self.org.accept_task("a1", t2["id"])
 
     def test_accept_task_race(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -459,9 +459,9 @@ class OrgTest(unittest.TestCase):
         self.assertIn("already accepted", errors[0])
 
     def test_release_task(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -473,9 +473,9 @@ class OrgTest(unittest.TestCase):
         self.assertIsNone(task_reloaded["agent"])
 
     def test_release_task_only_by_owner(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -488,11 +488,11 @@ class OrgTest(unittest.TestCase):
             self.org.release_task("a2", task["id"])
 
     def test_finish_task_with_passing_test(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project(
             "proj", "", "/tmp", [{"name": "test", "command": "true"}]
         )
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -509,11 +509,11 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(task_reloaded["result"], "done")
 
     def test_finish_task_with_failing_test_stays_accepted(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project(
             "proj", "", "/tmp", [{"name": "test", "command": "false"}]
         )
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -528,11 +528,11 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(task_reloaded["state"], "accepted")
 
     def test_finish_task_with_injected_run(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project(
             "proj", "", "/tmp", [{"name": "test", "command": "false"}]
         )
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -551,11 +551,11 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(task_reloaded["state"], "done")
 
     def test_finish_task_rechecks_ownership_after_tests(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project(
             "proj", "", "/tmp", [{"name": "test", "command": "true"}]
         )
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -589,9 +589,9 @@ class OrgTest(unittest.TestCase):
     # --- Messaging ---
 
     def test_desk_mates(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -604,10 +604,10 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(self.org.desk_mates("a3"), [])
 
     def test_can_talk(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d1 = self.org.create_desk(p["id"], "desk1")
-        d2 = self.org.create_desk(p["id"], "desk2")
+        d1 = self.org.create_desk(p["id"], "desk1", group="code")
+        d2 = self.org.create_desk(p["id"], "desk2", group="code")
         s1 = self.org.create_seat(d1["id"], r["id"])
         s2 = self.org.create_seat(d1["id"], r["id"])
         s3 = self.org.create_seat(d2["id"], r["id"])
@@ -624,9 +624,9 @@ class OrgTest(unittest.TestCase):
         self.assertFalse(self.org.can_talk("a1", "a2"))
 
     def test_send_message_broadcast_and_direct(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -646,7 +646,7 @@ class OrgTest(unittest.TestCase):
             self.org.send_message("a1", "hello")
         # Refused when recipient not at same desk
         self.org.sit("a1", s1["id"])
-        d2 = self.org.create_desk(p["id"], "desk2")
+        d2 = self.org.create_desk(p["id"], "desk2", group="code")
         s3 = self.org.create_seat(d2["id"], r["id"])
         self.org.add_agent("a3", roles=[r["id"]])
         self.org.sit("a3", s3["id"])
@@ -654,9 +654,9 @@ class OrgTest(unittest.TestCase):
             self.org.send_message("a1", "hello", to="a3")
 
     def test_send_message_validation(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -666,9 +666,9 @@ class OrgTest(unittest.TestCase):
             self.org.send_message("a1", "x" * 4001)
 
     def test_inbox_unread_and_mark_read(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -691,9 +691,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(len(inbox_a2), 0)
 
     def test_inbox_excludes_own_messages(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -705,9 +705,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(len(inbox), 0)
 
     def test_message_limit_500(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -722,9 +722,9 @@ class OrgTest(unittest.TestCase):
     # --- Auto-switch ---
 
     def test_next_seat_none_when_has_accepted_task(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -734,9 +734,9 @@ class OrgTest(unittest.TestCase):
         self.assertIsNone(self.org.next_seat("a1"))
 
     def test_next_seat_none_when_current_role_has_open_tasks(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -745,10 +745,10 @@ class OrgTest(unittest.TestCase):
         self.assertIsNone(self.org.next_seat("a1"))
 
     def test_next_seat_finds_candidate(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r1["id"])
         s2 = self.org.create_seat(d["id"], r2["id"])
         self.org.add_agent("a1", roles=[r1["id"], r2["id"]])
@@ -759,12 +759,12 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(next_s, s2["id"])
 
     def test_next_seat_ordering_same_project_first(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p1 = self.org.create_project("p1", "", "/tmp")
         p2 = self.org.create_project("p2", "", "/tmp")
-        d1 = self.org.create_desk(p1["id"], "desk1")
-        d2 = self.org.create_desk(p2["id"], "desk2")
+        d1 = self.org.create_desk(p1["id"], "desk1", group="code")
+        d2 = self.org.create_desk(p2["id"], "desk2", group="code")
         s1 = self.org.create_seat(d1["id"], r1["id"])  # current
         s2 = self.org.create_seat(d1["id"], r2["id"])  # same project
         s3 = self.org.create_seat(d2["id"], r2["id"])  # different project
@@ -776,10 +776,10 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(next_s, s2["id"])  # same project preferred
 
     def test_next_seat_ordering_more_open_tasks_first(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r1["id"])  # current
         s2 = self.org.create_seat(d["id"], r2["id"])  # 1 open task
         s3 = self.org.create_seat(d["id"], r2["id"])  # 2 open tasks
@@ -794,9 +794,9 @@ class OrgTest(unittest.TestCase):
         self.assertIn(next_s, (s2["id"], s3["id"]))
 
     def test_next_seat_excludes_current_seat(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r["id"])
         s2 = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
@@ -813,10 +813,10 @@ class OrgTest(unittest.TestCase):
         self.assertIsNone(self.org.next_seat("a1"))
 
     def test_auto_switch_moves_and_bumps_stint(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r1["id"])
         s2 = self.org.create_seat(d["id"], r2["id"])
         self.org.add_agent("a1", roles=[r1["id"], r2["id"]], keep_memory=False)
@@ -831,10 +831,10 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(a["stint"], 1)
 
     def test_auto_switch_keep_memory_no_bump(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r1["id"])
         s2 = self.org.create_seat(d["id"], r2["id"])
         self.org.add_agent("a1", roles=[r1["id"], r2["id"]], keep_memory=True)
@@ -847,9 +847,9 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(a["stint"], 0)
 
     def test_auto_switch_none_when_no_candidate(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.sit("a1", s["id"])
@@ -859,11 +859,11 @@ class OrgTest(unittest.TestCase):
     # --- Persistence ---
 
     def test_persistence_save_reset_reload(self):
-        r = self.org.create_role("dev", "", ("read", "write", "assign"))
+        r = self.org.create_role("dev", "", ("read", "write", "assign"), group="code")
         p = self.org.create_project(
             "proj", "desc", "/root", [{"name": "t", "command": "true"}]
         )
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.add_agent("parent1", roles=[r["id"]])
         self.org.add_agent("a1", roles=[r["id"]], keep_memory=True, parent="parent1")
@@ -897,9 +897,9 @@ class OrgTest(unittest.TestCase):
     # --- Snapshot ---
 
     def test_snapshot_includes_computed(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s = self.org.create_seat(d["id"], r["id"])
         self.org.create_task(p["id"], r["id"], "task1")
         self.org.create_task(p["id"], r["id"], "task2")
@@ -912,12 +912,12 @@ class OrgTest(unittest.TestCase):
     # --- Duty ---
 
     def test_duty_default_false(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         self.org.add_agent("a1", roles=[r["id"]])
         self.assertFalse(self.org.add_agent("a1")["duty"])
 
     def test_set_duty(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.set_duty("a1", True)
         self.assertTrue(self.org.agents_on_duty() == ["a1"])
@@ -927,7 +927,7 @@ class OrgTest(unittest.TestCase):
             self.org.set_duty("nope", True)
 
     def test_agents_on_duty_multiple(self):
-        r = self.org.create_role("dev", "", ("read",))
+        r = self.org.create_role("dev", "", ("read",), group="code")
         self.org.add_agent("a1", roles=[r["id"]])
         self.org.add_agent("a2", roles=[r["id"]])
         self.org.set_duty("a1", True)
@@ -937,10 +937,10 @@ class OrgTest(unittest.TestCase):
         self.assertEqual(self.org.agents_on_duty(), ["a1"])
 
     def test_auto_switch_is_atomic_seat_not_taken_in_between(self):
-        r1 = self.org.create_role("dev", "", ("read",))
-        r2 = self.org.create_role("ops", "", ("run",))
+        r1 = self.org.create_role("dev", "", ("read",), group="code")
+        r2 = self.org.create_role("ops", "", ("run",), group="code")
         p = self.org.create_project("proj", "", "/tmp")
-        d = self.org.create_desk(p["id"], "desk")
+        d = self.org.create_desk(p["id"], "desk", group="code")
         s1 = self.org.create_seat(d["id"], r1["id"])
         s2 = self.org.create_seat(d["id"], r2["id"])
         self.org.add_agent("a1", roles=[r1["id"], r2["id"]], keep_memory=False)

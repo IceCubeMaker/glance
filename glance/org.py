@@ -6,6 +6,7 @@ All mutating functions are guarded by a module-level RLock.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import pathlib
@@ -29,6 +30,10 @@ PERMISSION_TEXT = {
     "ask_user": "ask the user questions",
     "assign": "create tasks for any role in the project",
 }
+
+GROUPS = ("planning", "alignment", "spec", "code", "docs")
+TASK_KINDS = ("law", "test", "build", "docs", "remove", "request", "approve", "other")
+TASK_STATES = ("proposed", "open", "accepted", "review", "done", "rejected", "blocked")
 
 
 class OrgError(ValueError):
@@ -83,10 +88,72 @@ def _validate_tests(tests: list[dict[str, str]]) -> list[dict[str, str]]:
 
 def _validate_kind(kind: str) -> str:
     kind = (kind or "other").strip() or "other"
-    allowed = {"build", "check", "review", "plan", "remove", "other"}
+    # keep legacy kinds accepted for existing state; spec kinds are primary
+    allowed = set(TASK_KINDS) | {"check", "review", "plan"}
     if kind not in allowed:
         raise OrgError(f"unknown task kind: {kind}")
     return kind
+
+
+def _validate_group(group: str, *, what: str = "group") -> str:
+    group = (group or "").strip()
+    if group not in GROUPS:
+        raise OrgError(f"{what} must be one of: {', '.join(GROUPS)}")
+    return group
+
+
+def _default_layers() -> dict[str, list[str]]:
+    return {
+        "laws": ["laws/", "LAWS.bend"],
+        "tests": ["tests/", "check"],
+        "docs": ["docs/", "*.md", "*.markdown"],
+    }
+
+
+def _normalize_project(project: dict[str, Any]) -> dict[str, Any]:
+    # migration: tests -> check (spec section 4)
+    if "check" not in project:
+        tests = project.get("tests") or []
+        if tests:
+            cmds = [str(t.get("command", "")).strip() for t in tests if str(t.get("command", "")).strip()]
+            project["check"] = " && ".join(cmds) if cmds else "./check"
+        else:
+            project["check"] = "./check"
+    project.setdefault("check", "./check")
+    # keep tests field for backward compat but it's no longer primary; normalize
+    project.setdefault("tests", [])
+    project.setdefault("layers", _default_layers())
+    layers = project.get("layers")
+    if not isinstance(layers, dict):
+        project["layers"] = _default_layers()
+        layers = project["layers"]
+    for k, v in _default_layers().items():
+        layers.setdefault(k, list(v))
+    project.setdefault("paths", [])
+    project.setdefault("drafts", {})
+    project.setdefault("new_checks", [])
+    project.setdefault("builders", [])
+    # ensure spec/requirements fields exist
+    _project_spec(project)
+    _project_requirements(project)
+    return project
+
+
+def _normalize_state(data: dict[str, Any]) -> None:
+    for project in data.get("projects", {}).values():
+        _normalize_project(project)
+    # agents: ensure group field exists (None means not set yet)
+    for agent in data.get("agents", {}).values():
+        agent.setdefault("group", None)
+    # roles/desks: group may be missing (legacy) - leave as None; sit/create_seat will refuse
+    for role in data.get("roles", {}).values():
+        role.setdefault("group", None)
+    for desk in data.get("desks", {}).values():
+        desk.setdefault("group", None)
+    # tasks: ensure state/kind defaults
+    for task in data.get("tasks", {}).values():
+        task.setdefault("kind", "other")
+        task.setdefault("state", "open")
 
 
 def _project_spec(project: dict[str, Any]) -> dict[str, Any]:
@@ -137,8 +204,8 @@ def _has_dep_cycle(
 
 
 def _guard_role_for_project(project_id: str) -> dict[str, Any] | None:
-    # a guard role is one marked special=="guard" that has at least one seat in this project
-    return _special_role_for_project(project_id, "guard")
+    # alignment group replaces the old guard special role
+    return _role_for_group_in_project(project_id, "alignment")
 
 
 def _active_requirement_checks(
@@ -179,8 +246,8 @@ def _activate_requirement_check(project: dict[str, Any], task: dict[str, Any]) -
 
 
 def _record_check_writer(project: dict[str, Any], task: dict[str, Any], agent_id: str) -> None:
-    """Remember every agent that accepted a check task for a requirement (rule 6d)."""
-    if task.get("kind") != "check" or not task.get("requirement"):
+    """Remember every agent that accepted a check/law/test task for a requirement (rule 6d)."""
+    if task.get("kind") not in ("check", "law", "test") or not task.get("requirement"):
         return
     req = _project_requirements(project).get(task["requirement"])
     if req is None:
@@ -243,6 +310,7 @@ def load() -> dict[str, Any]:
         for k, v in defaults.items():
             data.setdefault(k, v)
         _org = data
+        _normalize_state(_org)
         return _org
 
 
@@ -291,11 +359,14 @@ def snapshot() -> dict[str, Any]:
 
 
 def create_role(
-    name: str, description: str = "", permissions: tuple[str, ...] | list[str] = ()
+    name: str, description: str = "", permissions: tuple[str, ...] | list[str] = (), *, group: str | None = None
 ) -> dict[str, Any]:
     name = _validate_name(name)
     description = _validate_description(description)
     perms = _validate_permissions(permissions)
+    if group is None:
+        raise OrgError("role group is required")
+    group = _validate_group(group, what="role group")
     with LOCK:
         load()
         rid = _new_id("r")
@@ -304,6 +375,7 @@ def create_role(
             "name": name,
             "description": description,
             "permissions": list(perms),
+            "group": group,
         }
         _org["roles"][rid] = role
         save()
@@ -315,6 +387,8 @@ def update_role(
     name: str | None = None,
     description: str | None = None,
     permissions: tuple[str, ...] | list[str] | None = None,
+    *,
+    group: str | None = None,
 ) -> dict[str, Any]:
     with LOCK:
         load()
@@ -325,6 +399,9 @@ def update_role(
         for seat in _org["seats"].values():
             if seat["role"] == role_id:
                 raise OrgError("role is used by a seat")
+        for agent in _org["agents"].values():
+            if role_id in agent.get("roles", []):
+                raise OrgError("role is held by an agent")
         for task in _org["tasks"].values():
             if task["role"] == role_id and task["state"] != "done":
                 raise OrgError("role has unfinished tasks")
@@ -334,10 +411,9 @@ def update_role(
             role["description"] = _validate_description(description)
         if permissions is not None:
             role["permissions"] = list(_validate_permissions(permissions))
-        # Remove from agents
-        for agent in _org["agents"].values():
-            if role_id in agent["roles"]:
-                agent["roles"].remove(role_id)
+        if group is not None:
+            role["group"] = _validate_group(group, what="role group")
+        # Remove from agents (legacy behavior) - but we now block when held; keep safe no-op
         save()
         return role
 
@@ -378,11 +454,23 @@ def create_project(
     root: str = "",
     tests: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
     template: str | None = None,
+    *,
+    check: str = "./check",
+    paths: list[str] | tuple[str, ...] = (),
+    layers: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     name = _validate_name(name)
     description = _validate_description(description)
-    root = root.strip()
+    root = root.strip() or "/tmp/proj"
     validated_tests = _validate_tests(list(tests))
+    check = (check or "./check").strip() or "./check"
+    if len(check) > 500:
+        raise OrgError("check command must be at most 500 characters")
+    # migration semantics: if tests given and check left default, join tests
+    if validated_tests and check == "./check":
+        cmds = [t["command"] for t in validated_tests if t.get("command")]
+        if cmds:
+            check = " && ".join(cmds)
     with LOCK:
         load()
         pid = _new_id("p")
@@ -391,7 +479,8 @@ def create_project(
             "name": name,
             "description": description,
             "root": root,
-            "tests": validated_tests,
+            "check": check,
+            "tests": validated_tests,  # legacy/mirror
             "last_test": None,
             "spec": _new_spec(description),
             "requirements": {},
@@ -399,10 +488,18 @@ def create_project(
             "suggestions": [],
             "builders": [],
             "new_checks": [],
+            "layers": layers if layers is not None else _default_layers(),
+            "paths": list(paths),
+            "drafts": {},
         }
+        _normalize_project(project)
         _org["projects"][pid] = project
-        if template == "goals":
-            _apply_goals_template(pid)
+        if template == "pipeline":
+            _apply_pipeline_template(pid)
+        elif template == "goals":
+            # legacy name removed per spec; keep helpful error
+            del _org["projects"][pid]
+            raise OrgError("unknown project template: goals (use 'pipeline')")
         elif template is not None:
             del _org["projects"][pid]
             raise OrgError(f"unknown project template: {template}")
@@ -416,12 +513,17 @@ def update_project(
     description: str | None = None,
     root: str | None = None,
     tests: list[dict[str, str]] | None = None,
+    *,
+    check: str | None = None,
+    paths: list[str] | tuple[str, ...] | None = None,
+    layers: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     with LOCK:
         load()
         project = _org["projects"].get(pid)
         if not project:
             raise OrgError(f"no such project: {pid}")
+        _normalize_project(project)
         if name is not None:
             project["name"] = _validate_name(name)
         if description is not None:
@@ -431,8 +533,25 @@ def update_project(
             _apply_description_text(project, text)
         if root is not None:
             project["root"] = root.strip()
+        if check is not None:
+            check = (check or "").strip()
+            if not check or len(check) > 500:
+                raise OrgError("check command must be 1..500 characters")
+            project["check"] = check
         if tests is not None:
             project["tests"] = _validate_tests(tests)
+        if paths is not None:
+            project["paths"] = [str(p) for p in paths]
+        if layers is not None:
+            if not isinstance(layers, dict):
+                raise OrgError("layers must be a dict")
+            clean: dict[str, list[str]] = {}
+            for k in ("laws", "tests", "docs"):
+                vals = layers.get(k, _default_layers()[k])
+                if not isinstance(vals, list) or not all(isinstance(x, str) and x.strip() for x in vals):
+                    raise OrgError(f"layers.{k} must be a list of non-empty strings")
+                clean[k] = [x.strip() for x in vals]
+            project["layers"] = clean
         save()
         return project
 
@@ -463,10 +582,9 @@ def delete_project(pid: str) -> None:
         save()
 
 
-def _special_role_for_project(project_id: str, special: str) -> dict[str, Any] | None:
-    # a special role that has at least one seat in this project
+def _role_for_group_in_project(project_id: str, group: str) -> dict[str, Any] | None:
     for role in _org["roles"].values():
-        if role.get("special") != special:
+        if role.get("group") != group:
             continue
         for seat in _org["seats"].values():
             if seat["role"] != role["id"]:
@@ -477,20 +595,33 @@ def _special_role_for_project(project_id: str, special: str) -> dict[str, Any] |
     return None
 
 
-def _role_seated_in_project(project_id: str) -> str | None:
+def _role_seated_in_project(project_id: str, group: str | None = None) -> str | None:
     role_ids = set()
     for seat in _org["seats"].values():
         desk = _org["desks"].get(seat["desk"])
-        if desk and desk["project"] == project_id:
-            role_ids.add(seat["role"])
+        if not desk or desk["project"] != project_id:
+            continue
+        if group is not None:
+            role = _org["roles"].get(seat["role"])
+            if not role or role.get("group") != group:
+                continue
+        role_ids.add(seat["role"])
     return min(role_ids) if role_ids else None
 
 
-def _task_role_for_project(project_id: str, special: str) -> str | None:
-    role = _special_role_for_project(project_id, special)
+def _task_role_for_group(project_id: str, group: str) -> str | None:
+    role = _role_for_group_in_project(project_id, group)
     if role:
         return role["id"]
-    # projects without premade special roles still get the task, on any seated role
+    return _role_seated_in_project(project_id, group)
+
+
+# backward-compat alias used by old code paths; maps old special names to groups
+def _task_role_for_project(project_id: str, special: str) -> str | None:
+    mapping = {"builder": "code", "check_writer": "spec", "guard": "alignment", "planner": "planning"}
+    group = mapping.get(special)
+    if group:
+        return _task_role_for_group(project_id, group)
     return _role_seated_in_project(project_id)
 
 
@@ -505,6 +636,8 @@ def _new_task_record(
     depends: list[str] | tuple[str, ...] = (),
     reviews: str | None = None,
     not_by: list[str] | tuple[str, ...] = (),
+    state: str = "open",
+    by: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": _new_id("t"),
@@ -512,9 +645,9 @@ def _new_task_record(
         "role": role_id,
         "title": title,
         "text": text,
-        "state": "open",
+        "state": state,
         "agent": None,
-        "by": None,
+        "by": by,
         "created": _now(),
         "accepted": None,
         "done": None,
@@ -529,24 +662,28 @@ def _new_task_record(
         "not_by": list(not_by),
         "rejections": 0,
         "reject_reason": "",
+        "reasons": [],
     }
 
 
 def _create_remove_task(project: dict[str, Any], req: dict[str, Any]) -> dict[str, Any]:
-    """System-generated 'Remove Rk' task for an auto-retired requirement."""
+    """System-generated 'Remove Rk' task for an auto-retired requirement (proposed)."""
     rid = req["id"]
     title = f"Remove {rid}: {req.get('text', '')}"
+    role = _task_role_for_group(project["id"], "code") or _task_role_for_project(project["id"], "builder")
     task = _new_task_record(
         project["id"],
-        _task_role_for_project(project["id"], "builder"),
+        role,
         title,
-        f"The source text of {rid} was removed from the description, so the "
-        f"requirement is retired. Remove the code/tests/laws that implemented it; "
-        f"the Guard checks the deletion belongs to retired requirement {rid}.",
+        f"The source text of {rid} was removed from the description, so the requirement is retired. "
+        f"Remove code that belonged only to it. Removed source: {req.get('source', '')}",
         kind="remove",
         requirement=rid,
+        state="proposed",
+        by="system",
     )
     _org["tasks"][task["id"]] = task
+    _ensure_approval_task(task)
     return task
 
 
@@ -888,85 +1025,54 @@ def answer(project_id: str, qid: str, text: str) -> dict[str, Any]:
         return q
 
 
-def _apply_goals_template(project_id: str) -> None:
-    """Create premade roles/desks for the goals workflow. Caller holds LOCK and has loaded."""
+
+def _apply_pipeline_template(project_id: str) -> None:
+    """Create/reuse pipeline roles and desks. Caller holds LOCK and has loaded."""
     defs = [
-        (
-            "planner",
-            "Planner",
-            "Turns the project description into numbered requirements and tasks. "
-            "Edits no code; owns the spec-to-work translation.",
-            ("read", "assign"),
-        ),
-        (
-            "check_writer",
-            "Check writer",
-            "Writes one check per requirement (a test, or Bend laws for Bend projects). "
-            "Works from the description only so checks are independent of the code.",
-            ("read", "write", "run"),
-        ),
-        (
-            "builder",
-            "Builder",
-            "Implements accepted tasks to satisfy requirements and their checks.",
-            ("read", "write", "run", "web"),
-        ),
-        (
-            "guard",
-            "Guard",
-            "Reviews finished work against the spec: no active requirement check may regress, "
-            "and every deletion belongs to a retired requirement or is replaced. "
-            "Reports findings; does not edit code.",
-            ("read", "run"),
-        ),
+        ("Planner", "planning", "Turns the project description into tasks for roles. No files, no code.", ("read", "assign")),
+        ("Alignment", "alignment", "Approves tasks/results and cross-project requests; keeps work in line with the description.", ("read", "run")),
+        ("Laws & tests writer", "spec", "Writes laws, then tests, from the description only (test-first).", ("read", "write", "run")),
+        ("Code writer", "code", "Implements code to satisfy the approved tasks and checks.", ("read", "write", "run", "web")),
+        ("Docs writer", "docs", "Writes human-readable Markdown documentation for finished work.", ("read", "write")),
     ]
     role_ids: dict[str, str] = {}
-    for special, name, desc, perms in defs:
-        rid = _new_id("r")
-        role_ids[special] = rid
-        _org["roles"][rid] = {
-            "id": rid,
-            "name": name,
-            "description": desc,
-            "permissions": tuple(perms),
-            "special": special,
-        }
-    spec_desk = {"id": _new_id("d"), "project": project_id, "name": "Spec"}
-    build_desk = {"id": _new_id("d"), "project": project_id, "name": "Build"}
-    _org["desks"][spec_desk["id"]] = spec_desk
-    _org["desks"][build_desk["id"]] = build_desk
-    # Spec desk: planner + check writer (see the spec, cannot talk to builders)
-    for special in ("planner", "check_writer"):
+    for name, group, desc, perms in defs:
+        found = None
+        for r in _org["roles"].values():
+            if r.get("name") == name and r.get("group") == group:
+                found = r["id"]
+                break
+        if found:
+            role_ids[group] = found
+        else:
+            rid = _new_id("r")
+            _org["roles"][rid] = {
+                "id": rid, "name": name, "description": desc,
+                "permissions": list(perms), "group": group,
+            }
+            role_ids[group] = rid
+    # one desk per group, named after the group
+    desk_ids: dict[str, str] = {}
+    for _name, group, _desc, _perms in defs:
+        did = _new_id("d")
+        _org["desks"][did] = {"id": did, "name": group.capitalize(), "project": project_id, "group": group}
+        desk_ids[group] = did
+    for _name, group, _desc, _perms in defs:
         sid = _new_id("s")
-        _org["seats"][sid] = {
-            "id": sid,
-            "desk": spec_desk["id"],
-            "role": role_ids[special],
-            "agent": None,
-        }
-    # Build desk: builder + guard (guard sees code/results, can message builder; cannot message check writer)
-    for special in ("builder", "guard"):
-        sid = _new_id("s")
-        _org["seats"][sid] = {
-            "id": sid,
-            "desk": build_desk["id"],
-            "role": role_ids[special],
-            "agent": None,
-        }
+        _org["seats"][sid] = {"id": sid, "desk": desk_ids[group], "role": role_ids[group], "agent": None}
 
-
-# --- Desks ---
-
-
-def create_desk(project_id: str, name: str) -> dict[str, Any]:
+def create_desk(project_id: str, name: str, *, group: str | None = None) -> dict[str, Any]:
     name = _validate_name(name)
+    if group is None:
+        raise OrgError("desk group is required")
+    group = _validate_group(group, what="desk group")
     with LOCK:
         load()
         project = _org["projects"].get(project_id)
         if not project:
             raise OrgError(f"no such project: {project_id}")
         did = _new_id("d")
-        desk = {"id": did, "name": name, "project": project_id}
+        desk = {"id": did, "name": name, "project": project_id, "group": group}
         _org["desks"][did] = desk
         save()
         return desk
@@ -980,6 +1086,27 @@ def rename_desk(desk_id: str, name: str) -> dict[str, Any]:
         if not desk:
             raise OrgError(f"no such desk: {desk_id}")
         desk["name"] = name
+        save()
+        return desk
+
+
+def update_desk(desk_id: str, *, name: str | None = None, group: str | None = None) -> dict[str, Any]:
+    with LOCK:
+        load()
+        desk = _org["desks"].get(desk_id)
+        if not desk:
+            raise OrgError(f"no such desk: {desk_id}")
+        # only while no seat/agent uses them
+        for seat in _org["seats"].values():
+            if seat["desk"] == desk_id:
+                if seat.get("agent") is not None:
+                    raise OrgError("desk is used by an agent")
+                # seat exists => desk is in use
+                raise OrgError("desk is used by a seat")
+        if name is not None:
+            desk["name"] = _validate_name(name)
+        if group is not None:
+            desk["group"] = _validate_group(group, what="desk group")
         save()
         return desk
 
@@ -1014,6 +1141,14 @@ def create_seat(desk_id: str, role_id: str) -> dict[str, Any]:
         role = _org["roles"].get(role_id)
         if not role:
             raise OrgError(f"no such role: {role_id}")
+        desk_group = desk.get("group")
+        role_group = role.get("group")
+        if not desk_group:
+            raise OrgError("desk has no group; set it with update_desk")
+        if not role_group:
+            raise OrgError("role has no group; set it with update_role")
+        if desk_group != role_group:
+            raise OrgError("seat role group does not match desk group")
         sid = _new_id("s")
         seat = {"id": sid, "desk": desk_id, "role": role_id, "agent": None}
         _org["seats"][sid] = seat
@@ -1047,10 +1182,19 @@ def add_agent(
         agent = _org["agents"].get(agent_id)
         if agent:
             return agent
-        # Validate roles exist
+        group = None
+        # Validate roles exist and share one group
         for rid in roles:
-            if rid not in _org["roles"]:
+            role = _org["roles"].get(rid)
+            if not role:
                 raise OrgError(f"no such role: {rid}")
+            rg = role.get("group")
+            if not rg:
+                raise OrgError("role has no group; set it with update_role")
+            if group is None:
+                group = rg
+            elif group != rg:
+                raise OrgError("agent roles must all be in the same group")
         if parent and parent not in _org["agents"]:
             raise OrgError(f"no such parent agent: {parent}")
         agent = {
@@ -1062,6 +1206,7 @@ def add_agent(
             "parent": parent,
             "read_upto": 0,
             "duty": False,
+            "group": group,
         }
         _org["agents"][agent_id] = agent
         save()
@@ -1115,15 +1260,19 @@ def grant_role(agent_id: str, role_id: str) -> dict[str, Any]:
         agent = _org["agents"].get(agent_id)
         if not agent:
             raise OrgError(f"no such agent: {agent_id}")
-        if role_id not in _org["roles"]:
+        role = _org["roles"].get(role_id)
+        if not role:
             raise OrgError(f"no such role: {role_id}")
+        role_group = role.get("group")
+        if not role_group:
+            raise OrgError("role has no group; set it with update_role")
+        agent_group = agent.get("group")
+        if agent_group and agent_group != role_group:
+            raise OrgError("agent group does not match role group")
+        if not agent_group:
+            agent["group"] = role_group  # permanent
         if role_id not in agent["roles"]:
             agent["roles"].append(role_id)
-        # If seated in a seat of this role, stand up
-        if agent["seat"]:
-            seat = _org["seats"].get(agent["seat"])
-            if seat and seat["role"] == role_id:
-                stand(agent_id)
         save()
         return agent
 
@@ -1164,37 +1313,38 @@ def _sit_locked(agent_id: str, seat_id: str) -> dict[str, Any]:
     seat = _org["seats"].get(seat_id)
     if not seat:
         raise OrgError(f"no such seat: {seat_id}")
+    role = _org["roles"].get(seat["role"])
+    desk = _org["desks"].get(seat["desk"])
+    if not role or not role.get("group"):
+        raise OrgError("role has no group; set it with update_role")
+    if not desk or not desk.get("group"):
+        raise OrgError("desk has no group; set it with update_desk")
+    if role.get("group") != desk.get("group"):
+        raise OrgError("seat role group does not match desk group")
     if seat["role"] not in agent["roles"]:
         raise OrgError("agent does not hold the seat's role")
+    if agent.get("group") and agent["group"] != role.get("group"):
+        raise OrgError("agent group does not match seat group")
     if seat["agent"] is not None:
         if seat["agent"] == agent_id:
             return {"seat": seat_id, "moved": False, "memory_cleared": False}
         raise OrgError("seat is occupied")
-    # Rule 6c: a project's builders never sit in that project's check-writer seat.
-    # The record lives on the project (not agent memory), so it survives wipes.
-    seat_role = _org["roles"].get(seat["role"])
-    if seat_role and seat_role.get("special") == "check_writer":
-        seat_desk = _org["desks"].get(seat["desk"])
-        seat_project = (
-            _org["projects"].get(seat_desk["project"]) if seat_desk else None
-        )
-        if seat_project and agent_id in seat_project.get("builders", []):
-            raise OrgError(
-                "an agent that built in this project cannot sit in its check-writer seat"
-            )
     # Leave previous seat if any
     moved = False
     memory_cleared = False
     if agent["seat"] and agent["seat"] != seat_id:
         _release_accepted_tasks(agent_id)
-        old_seat = _org["seats"][agent["seat"]]
-        old_seat["agent"] = None
+        old_seat = _org["seats"].get(agent["seat"])
+        if old_seat:
+            old_seat["agent"] = None
         moved = True
         if not agent["keep_memory"]:
             agent["stint"] += 1
             memory_cleared = True
     seat["agent"] = agent_id
     agent["seat"] = seat_id
+    if not agent.get("group"):
+        agent["group"] = role.get("group")
     save()
     return {"seat": seat_id, "moved": moved, "memory_cleared": memory_cleared}
 
@@ -1261,6 +1411,7 @@ def permissions_of(agent_id: str) -> set[str]:
 # --- Tasks ---
 
 
+
 def create_task(
     project_id: str,
     role_id: str,
@@ -1273,6 +1424,8 @@ def create_task(
     kind: str = "other",
     reviews: str | None = None,
     not_by: list[str] | tuple[str, ...] = (),
+    state: str = "open",
+    proposed: bool = False,
 ) -> dict[str, Any]:
     title = title.strip()
     if not title or len(title) > 200:
@@ -1280,52 +1433,48 @@ def create_task(
     if len(text) > 8000:
         raise OrgError("text must be at most 8000 characters")
     kind = _validate_kind(kind)
+    if proposed:
+        state = "proposed"
+    if state not in ("open", "proposed"):
+        raise OrgError("task state must be open or proposed")
     deps = list(depends)
     with LOCK:
         load()
         project = _org["projects"].get(project_id)
         if not project:
             raise OrgError(f"no such project: {project_id}")
+        _normalize_project(project)
+        if not (project.get("root") or "").strip():
+            raise OrgError("project root not set")
         role = _org["roles"].get(role_id)
         if not role:
             raise OrgError(f"no such role: {role_id}")
         if by is not None:
             agent = _org["agents"].get(by)
-            if not agent:
-                raise OrgError(f"no such agent: {by}")
-            seat = _org["seats"].get(agent.get("seat", ""))
-            if not seat:
-                raise OrgError("assigning agent is not seated")
-            desk = _org["desks"].get(seat["desk"])
-            if not desk or desk["project"] != project_id:
-                raise OrgError("assigning agent is not in this project")
-            seat_role = _org["roles"].get(seat["role"])
-            if not seat_role or "assign" not in seat_role.get("permissions", []):
-                raise OrgError("agent's seat role lacks assign permission")
-        if requirement is not None:
-            if requirement not in _project_requirements(project):
-                raise OrgError(f"no such requirement: {requirement}")
+            if agent:
+                seat = _org["seats"].get(agent.get("seat", ""))
+                if seat:
+                    by_role = _org["roles"].get(seat["role"])
+                    if by_role and "assign" not in (by_role.get("permissions") or []):
+                        raise OrgError("agent does not have assign permission")
+        if requirement is not None and requirement not in _project_requirements(project):
+            raise OrgError(f"no such requirement: {requirement}")
         seen_deps: list[str] = []
         for dep in deps:
             if dep not in _org["tasks"]:
                 raise OrgError(f"no such task dependency: {dep}")
-            dep_task = _org["tasks"][dep]
-            if dep_task["project"] != project_id:
+            if _org["tasks"][dep]["project"] != project_id:
                 raise OrgError("task dependency must be in the same project")
             if dep not in seen_deps:
                 seen_deps.append(dep)
-        if reviews is not None and reviews not in _org["tasks"]:
-            raise OrgError(f"no such reviewed task: {reviews}")
         tid = _new_id("t")
-        if _has_dep_cycle(_org["tasks"], tid, seen_deps):
-            raise OrgError("task dependencies would create a cycle")
         task = {
             "id": tid,
             "project": project_id,
             "role": role_id,
             "title": title,
             "text": text,
-            "state": "open",
+            "state": state,
             "agent": None,
             "by": by,
             "created": _now(),
@@ -1342,11 +1491,16 @@ def create_task(
             "not_by": list(not_by),
             "rejections": 0,
             "reject_reason": "",
+            "reasons": [],
         }
         _org["tasks"][tid] = task
+        if state == "proposed":
+            ap = _ensure_approval_task(task)
+            if ap is None:
+                # no alignment role: no approval gate, keep open for legacy/manual projects
+                task["state"] = "open"
         save()
         return task
-
 
 def update_task(
     task_id: str,
@@ -1451,15 +1605,6 @@ def accept_task(agent_id: str, task_id: str) -> dict[str, Any]:
         if not desk or desk["project"] != task["project"]:
             raise OrgError("seat project does not match task project")
         project = _org["projects"].get(task["project"])
-        # Rule 6c: an agent that ever built in this project cannot take check tasks
-        if (
-            task.get("kind") == "check"
-            and project is not None
-            and agent_id in project.get("builders", [])
-        ):
-            raise OrgError(
-                "agents that accepted a build task in this project cannot be its check writer"
-            )
         # Rule 6d: a fresh check task for a changed requirement excludes prior writers
         if agent_id in (task.get("not_by") or []):
             raise OrgError("agent is a previous check writer excluded from this check task")
@@ -1477,11 +1622,7 @@ def accept_task(agent_id: str, task_id: str) -> dict[str, Any]:
         task["state"] = "accepted"
         task["agent"] = agent_id
         task["accepted"] = _now()
-        if project is not None:
-            if task.get("kind") == "build":
-                builders = project.setdefault("builders", [])
-                if agent_id not in builders:
-                    builders.append(agent_id)
+        if project is not None and task.get("kind") in ("check", "law", "test"):
             _record_check_writer(project, task, agent_id)
         save()
         return task
@@ -1544,13 +1685,24 @@ def run_project_tests(project_id: str) -> list[dict[str, Any]]:
     return results
 
 
+
 def finish_task(
     agent_id: str,
     task_id: str,
     result: str = "",
     run: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    *,
+    parse_ok: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
-    # First, get the project and task under lock
+    """Finish an accepted task.
+
+    - law/test: parse_ok(project, task) must be True (default True); result is
+      recorded and task id is listed in project.new_checks for user review.
+    - build/remove: run(project) is called with project["tests"] synthesized as
+      [{"name":"check","command":project["check"]}] (legacy run contract). On
+      success the task moves to review and an alignment approve task is created.
+    - other/review/docs: completes when checks pass (or no check).
+    """
     with LOCK:
         load()
         task = _org["tasks"].get(task_id)
@@ -1561,23 +1713,54 @@ def finish_task(
         project = _org["projects"].get(task["project"])
         if not project:
             raise OrgError(f"no such project: {task['project']}")
+        _normalize_project(project)
         project_copy = deepcopy(project)
         task_copy = deepcopy(task)
-        # Every active requirement's check runs alongside the project's own tests.
-        # A check task is never blocked by the very check it authors/rewrites.
-        exclude_rid = (
-            task.get("requirement") if task.get("kind") == "check" else None
-        )
-        project_copy["tests"] = list(
-            project_copy.get("tests", [])
-        ) + _active_requirement_checks(project, exclude_rid=exclude_rid)
+        # synthesize check as tests for legacy run callable (spec section 4)
+        project_copy["tests"] = [{"name": "check", "command": project_copy.get("check", "./check")}]
+        # compat: also run active requirement checks (legacy model); exclude own check task's req
+        exclude_rid = task.get("requirement") if task.get("kind") in ("check", "law", "test") else None
+        project_copy["tests"] += _active_requirement_checks(project, exclude_rid=exclude_rid)
 
-    # Run tests outside the lock
+    kind = task_copy.get("kind", "other")
+
+    # law/test: parse check only, no project check command
+    if kind in ("law", "test", "check"):
+        ok = True if parse_ok is None else bool(parse_ok(project_copy, task_copy))
+        results = [{"name": "parse", "ok": ok, "output": "" if ok else "parse failed"}]
+        with LOCK:
+            load()
+            task = _org["tasks"].get(task_id)
+            if not task or task["state"] != "accepted" or task["agent"] != agent_id:
+                raise OrgError("task no longer accepted by this agent")
+            project = _org["projects"].get(task["project"])
+            if not ok:
+                task["tests"] = results
+                task["result"] = result
+                if project:
+                    project["last_test"] = {"ts": _now(), "ok": False, "results": results}
+                save()
+                return {"done": False, "results": results, "tests": results, "state": task["state"], "task": task}
+            task["state"] = "done"
+            task["done"] = _now()
+            task["result"] = result
+            task["tests"] = results
+            if project is not None:
+                _normalize_project(project)
+                new_checks = project.setdefault("new_checks", [])
+                if task_id not in new_checks:
+                    new_checks.append(task_id)
+                # legacy: activate requirement check when a check task is done
+                _activate_requirement_check(project, task)
+                project["last_test"] = {"ts": _now(), "ok": True, "results": results}
+            save()
+            return {"done": True, "results": results, "tests": results, "state": task["state"], "task": task}
+
+    # build/remove/docs/review/other: run the project check command
     if run is None:
         run = run_tests
     results = run(project_copy)
 
-    # Re-acquire lock and re-check
     with LOCK:
         load()
         task = _org["tasks"].get(task_id)
@@ -1585,56 +1768,246 @@ def finish_task(
             raise OrgError("task no longer accepted by this agent")
         project = _org["projects"].get(task["project"])
         all_ok = all(r["ok"] for r in results) if results else True
-        review_task = None
-        if all_ok:
-            # review tasks are the guard's own work; check/law tasks have their own
-            # gate and go straight to done (rule 5), so neither enters guard review
-            guard = (
-                None
-                if task.get("kind") in ("review", "check")
-                else _guard_role_for_project(task["project"])
-            )
-            if guard:
-                # Guard review step: the builder's task waits in "review"
+        approve_task = None
+        if not all_ok:
+            task["tests"] = results
+            task["result"] = result
+            if project:
+                project["last_test"] = {"ts": _now(), "ok": False, "results": results}
+            save()
+            return {"done": False, "results": results, "tests": results, "state": task["state"], "task": task}
+
+        # passed
+        if kind in ("build", "remove"):
+            align_role = _task_role_for_group(task["project"], "alignment")
+            if align_role:
+                # move to review and create alignment approval task
                 task["state"] = "review"
                 task["builder"] = agent_id
                 task["result"] = result
                 task["tests"] = results
-                review_task = create_task(
-                    task["project"],
-                    guard["id"],
-                    f"Review {task['title']}",
-                    f"Review finished task {task_id} against the description. "
-                    f"All checks passed; check for regressions and unjustified deletions.",
-                    kind="review",
-                    reviews=task_id,
+                approve_task = _new_task_record(
+                    task["project"], align_role,
+                    f"Approve {task['title']}",
+                    f"Review and approve task {task['id']} ({kind}).",
+                    kind="approve", reviews=task["id"], state="open", by="system",
                 )
+                _org["tasks"][approve_task["id"]] = approve_task
                 done = False
             else:
+                # no alignment role: complete directly (legacy)
                 task["state"] = "done"
                 task["done"] = _now()
                 task["result"] = result
                 task["tests"] = results
                 done = True
                 if project is not None:
-                    # rule 4: the build being done activates its requirement's check
                     _activate_requirement_check(project, task)
-                    # rule 5: finished checks/laws wait for the user in new_checks
-                    if task.get("kind") == "check":
-                        new_checks = project.setdefault("new_checks", [])
-                        if task_id not in new_checks:
-                            new_checks.append(task_id)
         else:
+            task["state"] = "done"
+            task["done"] = _now()
+            task["result"] = result
             task["tests"] = results
-            done = False
+            done = True
+            if project is not None and kind not in ("review", "approve"):
+                _activate_requirement_check(project, task)
         if project:
             project["last_test"] = {"ts": _now(), "ok": all_ok, "results": results}
         save()
-        out = {"done": done, "tests": results, "state": task["state"]}
-        if review_task:
-            out["review"] = review_task
+        out = {"done": done, "results": results, "tests": results, "state": task["state"], "task": task}
+        if approve_task is not None:
+            out["review_task"] = approve_task
+            out["review"] = approve_task
         return out
 
+
+def _validate_reasons(reasons: list[dict[str, str]] | tuple[dict[str, str], ...]) -> list[dict[str, str]]:
+    out = []
+    for r in reasons or []:
+        if not isinstance(r, dict):
+            raise OrgError("reason must be {quote, why}")
+        quote = str(r.get("quote", ""))
+        why = str(r.get("why", "")).strip()
+        if not why:
+            raise OrgError("reason why must not be empty")
+        out.append({"quote": quote, "why": why})
+    if not out:
+        raise OrgError("reasons must not be empty")
+    return out
+
+
+def _enforce_spec_quote_reasons(project: dict[str, Any], target_task: dict[str, Any], reasons: list[dict[str, str]]) -> None:
+    # alignment reject reasons for spec-group tasks: every quote must be exact substring of current description
+    role = _org["roles"].get(target_task.get("role")) if target_task else None
+    if not role or role.get("group") != "spec":
+        return
+    desc = project.get("description", "")
+    for r in reasons:
+        quote = r.get("quote", "")
+        if not quote or quote not in desc:
+            raise OrgError("spec rejection quote must be an exact substring of the current description")
+
+
+def approve_task(task_id: str, *, by: str | None = None) -> dict[str, Any]:
+    """Approve a proposed task or a review-pending build/remove task.
+
+    For an approve-kind task: marks it done and applies approval to its target.
+    For a proposed target task: opens it directly (creates no extra record).
+    """
+    with LOCK:
+        load()
+        task = _org["tasks"].get(task_id)
+        if not task:
+            raise OrgError(f"no such task: {task_id}")
+        project = _org["projects"].get(task["project"])
+        if not project:
+            raise OrgError(f"no such project: {task['project']}")
+        _normalize_project(project)
+        # approving an approve-task
+        if task.get("kind") == "approve":
+            target = _org["tasks"].get(task.get("reviews"))
+            if not target:
+                raise OrgError("approve task has no target")
+            # target may be proposed (needs opening) or review (needs done)
+            if target.get("state") == "proposed":
+                target["state"] = "open"
+                # approved request -> planning task
+                if target.get("kind") == "request":
+                    plan_role = _task_role_for_group(target["project"], "planning")
+                    if plan_role:
+                        pt = _new_task_record(
+                            target["project"], plan_role,
+                            f"plan this request: {target.get('text','')[:120]}",
+                            target.get("text",""),
+                            kind="other", state="proposed", by="system",
+                        )
+                        _org["tasks"][pt["id"]] = pt
+                        _ensure_approval_task(pt)
+                        target["planned_task"] = pt["id"]
+            elif target.get("state") == "review":
+                target["state"] = "done"
+                target["done"] = _now()
+                # done build -> docs task
+                if target.get("kind") == "build":
+                    _create_docs_followup(project, target)
+                # activate requirement check on done build/remove if needed
+                _activate_requirement_check(project, target)
+            else:
+                raise OrgError("target task is not awaiting approval")
+            task["state"] = "done"
+            task["done"] = _now()
+            task["result"] = "approved"
+            save()
+            return {"approved": True, "task": target, "approve_task": task}
+        # approving a proposed task directly
+        if task.get("state") != "proposed":
+            raise OrgError("task is not proposed")
+        task["state"] = "open"
+        save()
+        return {"approved": True, "task": task}
+
+
+def reject_task(task_id: str, reasons: list[dict[str, str]] | tuple[dict[str, str], ...], *, by: str | None = None) -> dict[str, Any]:
+    """Reject a proposed task or a review-pending build/remove task."""
+    reasons = _validate_reasons(reasons)
+    with LOCK:
+        load()
+        task = _org["tasks"].get(task_id)
+        if not task:
+            raise OrgError(f"no such task: {task_id}")
+        project = _org["projects"].get(task["project"])
+        if not project:
+            raise OrgError(f"no such project: {task['project']}")
+        _normalize_project(project)
+        target = task
+        approve_rec = None
+        if task.get("kind") == "approve":
+            target = _org["tasks"].get(task.get("reviews"))
+            if not target:
+                raise OrgError("approve task has no target")
+            approve_rec = task
+        _enforce_spec_quote_reasons(project, target, reasons)
+        if target.get("state") == "proposed":
+            target["state"] = "rejected"
+            target["reasons"] = reasons
+            target["reject_reason"] = "; ".join(r.get("why","") for r in reasons)
+            if approve_rec:
+                approve_rec["state"] = "done"
+                approve_rec["done"] = _now()
+                approve_rec["result"] = "rejected"
+            save()
+            return {"approved": False, "task": target}
+        if target.get("state") == "review":
+            # back to code writer with reasons; after 3 rejections -> blocked + question
+            rejections = int(target.get("rejections", 0)) + 1
+            target["rejections"] = rejections
+            target["reasons"] = reasons
+            target["findings"] = "\n".join(f"- {r.get('quote','')}: {r.get('why','')}" for r in reasons)
+            target["reject_reason"] = target["findings"]
+            if approve_rec:
+                approve_rec["state"] = "done"
+                approve_rec["done"] = _now()
+                approve_rec["result"] = "rejected"
+            if rejections >= 3:
+                target["state"] = "blocked"
+                target["agent"] = target.get("builder") or target.get("agent")
+                q = add_question(
+                    target["project"], by or target.get("builder") or "system",
+                    f"Task {target['id']} rejected {rejections} times. Last reasons:\n{target['findings']}",
+                    unblock_task=target["id"],
+                )
+                target["question"] = q["id"]
+                save()
+                return {"approved": False, "task": target, "question": q}
+            # return to code writer (open) - keep it unassigned
+            target["state"] = "open"
+            target["agent"] = None
+            target["accepted"] = None
+            save()
+            return {"approved": False, "task": target}
+        raise OrgError("task is not awaiting approval")
+
+
+def _create_docs_followup(project: dict[str, Any], build_task: dict[str, Any]) -> dict[str, Any] | None:
+    docs_role = _task_role_for_group(project["id"], "docs")
+    if not docs_role:
+        return None
+    # avoid duplicate
+    for t in _org["tasks"].values():
+        if t.get("project") == project["id"] and t.get("kind") == "docs" and t.get("follows") == build_task["id"]:
+            return t
+    task = _new_task_record(
+        project["id"], docs_role,
+        f"document {build_task.get('title','task')}",
+        f"Document completed build task {build_task['id']}: {build_task.get('title','')}",
+        kind="docs", state="proposed", by="system",
+    )
+    task["follows"] = build_task["id"]
+    _org["tasks"][task["id"]] = task
+    # create approval task for alignment
+    _ensure_approval_task(task)
+    return task
+
+
+def _ensure_approval_task(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Create an alignment approve task for a proposed task if missing."""
+    if task.get("state") != "proposed":
+        return None
+    for t in _org["tasks"].values():
+        if t.get("kind") == "approve" and t.get("reviews") == task["id"] and t.get("state") != "done":
+            return t
+    align_role = _task_role_for_group(task["project"], "alignment")
+    if not align_role:
+        # no alignment role in project: leave proposed task without approval gate
+        return None
+    ap = _new_task_record(
+        task["project"], align_role,
+        f"Approve: {task.get('title','task')}",
+        f"Approve or reject proposed task {task['id']} ({task.get('kind','other')}).",
+        kind="approve", reviews=task["id"], state="open", by="system",
+    )
+    _org["tasks"][ap["id"]] = ap
+    return ap
 
 def review_verdict(
     agent_id: str, review_task_id: str, ok: bool, findings: str = ""
@@ -1652,6 +2025,60 @@ def review_verdict(
         review = _org["tasks"].get(review_task_id)
         if not review:
             raise OrgError(f"no such task: {review_task_id}")
+        # compat: new approve tasks use kind=approve
+        if review.get("kind") == "approve":
+            if review["state"] != "accepted" or review["agent"] != agent_id:
+                # allow accepted approve tasks (old flow) or open ones
+                if not (review["state"] == "open"):
+                    raise OrgError("review task not accepted by this agent")
+            if ok:
+                review["state"] = "accepted"
+                review["agent"] = agent_id
+                review["accepted"] = review.get("accepted") or _now()
+                save()
+                # use approve_task under same lock? easier: release lock and call
+                # but we hold lock; inline minimal approve
+                # reload state not needed
+                # fall through by calling helper logic
+            # handle below via approve/reject path
+            review["state"] = "accepted"
+            review["agent"] = agent_id
+            review["accepted"] = review.get("accepted") or _now()
+            target_id = review.get("reviews")
+            target = _org["tasks"].get(target_id) if target_id else None
+            if not target or target["state"] != "review":
+                # maybe proposed target
+                if target and target.get("state") == "proposed":
+                    pass
+                else:
+                    raise OrgError("reviewed task is not in review state")
+            if ok:
+                target["state"] = "done"
+                target["done"] = _now()
+                target["agent"] = target.get("builder") or target.get("agent")
+                review["state"] = "done"; review["done"]=_now(); review["result"]=findings
+                project = _org["projects"].get(target["project"])
+                if project:
+                    _activate_requirement_check(project, target)
+                    if target.get("kind") == "build":
+                        _create_docs_followup(project, target)
+                save(); return target
+            else:
+                rejections = int(target.get("rejections", 0)) + 1
+                target["rejections"] = rejections
+                target["findings"] = findings
+                target["reject_reason"] = findings
+                review["state"] = "done"; review["done"]=_now(); review["result"]=findings
+                if rejections >= 3:
+                    target["state"] = "blocked"
+                    target["agent"] = target.get("builder") or target.get("agent")
+                    ask(target["project"], agent_id, f"Task {target['id']} rejected {rejections} times. Last findings:\n{findings}", about=target.get("requirement"), unblock_task=target["id"])
+                else:
+                    target["state"] = "accepted"
+                    target["agent"] = target.get("builder") or target.get("agent")
+                    target["accepted"] = _now()
+                    target["done"] = None
+                save(); return target
         if review.get("kind") != "review":
             raise OrgError("task is not a review task")
         if review["state"] != "accepted" or review["agent"] != agent_id:
@@ -1706,53 +2133,346 @@ def review_verdict(
 # --- Round 2: planning helper, isolated context, user check review ---
 
 
-def plan_requirement(project_id: str, rid: str) -> dict[str, Any]:
-    """Create the ordered task pair for Rk: check task first, then build task.
 
-    The build task depends on the check task, so accept_task enforces the strict
-    order (rule 6b). A re-plan after the requirement changed excludes every agent
-    that wrote a previous check for it via the new check task's not_by (rule 6d).
+def plan_requirement(project_id: str, rid: str) -> dict[str, Any]:
+    """Create the ordered tasks for Rk: law -> test -> build (spec section 5).
+
+    All tasks start proposed and get alignment approval tasks.
     """
     with LOCK:
         load()
         project = _org["projects"].get(project_id)
         if not project:
             raise OrgError(f"no such project: {project_id}")
+        _normalize_project(project)
         req = _project_requirements(project).get(rid)
         if not req:
             raise OrgError(f"no such requirement: {rid}")
-        # Prefer the premade special roles; fall back to any role seated in the
-        # project so the helper also works on hand-built projects with one role.
-        check_role_id = _task_role_for_project(project_id, "check_writer")
-        builder_role_id = _task_role_for_project(project_id, "builder")
-        if not check_role_id or not builder_role_id:
+        spec_role = _task_role_for_group(project_id, "spec") or _role_seated_in_project(project_id)
+        code_role = _task_role_for_group(project_id, "code") or _role_seated_in_project(project_id)
+        if not spec_role or not code_role:
             raise OrgError(
-                "plan_requirement needs roles in the project "
-                "(create it with template='goals', or seat a role in a project desk)"
+                "plan_requirement needs spec and code roles in the project "
+                "(create it with template='pipeline', or seat a role in a project desk)"
             )
         prior_writers = _previous_check_writers(project, rid)
-        check_task = create_task(
+        law_task = create_task(
             project_id,
-            check_role_id,
-            f"Write the check for {rid}: {req['text']}",
-            f"From the description and requirement {rid} only, write one independent "
-            f"check (a test command, or Bend laws) for: {req['text']}\n"
+            spec_role,
+            f"Law {rid}: {req['text']}",
+            f"Write/adjust the law for requirement {rid}: {req['text']}\n"
             f"Source excerpt: {req.get('source', '')}",
-            kind="check",
+            by="system",
+            kind="law",
             requirement=rid,
             not_by=prior_writers,
+            proposed=True,
+        )
+        test_task = create_task(
+            project_id,
+            spec_role,
+            f"Test {rid}: {req['text']}",
+            f"Write the test for requirement {rid}: {req['text']}\n"
+            f"Source excerpt: {req.get('source', '')}",
+            by="system",
+            kind="test",
+            requirement=rid,
+            depends=[law_task["id"]],
+            not_by=prior_writers,
+            proposed=True,
         )
         build_task = create_task(
             project_id,
-            builder_role_id,
+            code_role,
             f"Build {rid}: {req['text']}",
-            f"Implement requirement {rid} so its independent check passes: {req['text']}",
+            f"Implement requirement {rid} so its checks pass: {req['text']}",
+            by="system",
             kind="build",
             requirement=rid,
-            depends=[check_task["id"]],
+            depends=[test_task["id"]],
+            proposed=True,
         )
-        return {"check": check_task, "build": build_task}
+        return {"law": law_task, "test": test_task, "build": build_task, "check": test_task}
 
+def _norm_path(path: str) -> str:
+    return os.path.normpath(str(path))
+
+
+def _is_under(root: str, path: str) -> bool:
+    root = _norm_path(root)
+    path = _norm_path(path)
+    try:
+        return os.path.commonpath([root, path]) == root
+    except ValueError:
+        return False
+
+
+def _rel_to_root(root: str, path: str) -> str:
+    return os.path.relpath(_norm_path(path), _norm_path(root))
+
+
+def _layer_patterns(project: dict[str, Any]) -> list[tuple[str, str]]:
+    # (layer, pattern) in order; deepest path wins by specificity at match time
+    _normalize_project(project)
+    layers = project.get("layers") or _default_layers()
+    out = []
+    for layer in ("laws", "tests", "docs"):
+        for pat in layers.get(layer, []) or []:
+            out.append((layer, pat))
+    return out
+
+
+def _matches_pattern(rel: str, pat: str) -> bool:
+    rel = rel.lstrip("./")
+    pat = pat.strip()
+    if not pat:
+        return False
+    # directory pattern like "laws/" or "docs"
+    if pat.endswith("/"):
+        prefix = pat[:-1].rstrip("/")
+        return rel == prefix or rel.startswith(prefix + "/")
+    # exact filename/path (no glob chars) can match nested path by basename or exact rel
+    if not any(ch in pat for ch in "*?["):
+        return rel == pat or os.path.basename(rel) == pat or rel.endswith("/" + pat)
+    # glob: match against rel and basename
+    return fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(os.path.basename(rel), pat)
+
+
+def file_owner(path: str) -> str | None:
+    """Return project id owning path, or None. Deepest root wins; same-root uses paths globs."""
+    with LOCK:
+        load()
+        path_n = _norm_path(path)
+        best: list[dict[str, Any]] = []
+        best_depth = -1
+        for project in _org["projects"].values():
+            _normalize_project(project)
+            root = (project.get("root") or "").strip()
+            if not root:
+                continue
+            if not _is_under(root, path_n):
+                continue
+            depth = len(_norm_path(root).split(os.sep))
+            if depth > best_depth:
+                best = [project]
+                best_depth = depth
+            elif depth == best_depth:
+                best.append(project)
+        if not best:
+            return None
+        if len(best) == 1:
+            return best[0]["id"]
+        # same root: disambiguate by project.paths globs
+        matches = []
+        for project in best:
+            pats = project.get("paths") or []
+            if not pats:
+                # project with no paths at same root claims nothing specific; but ambiguous
+                continue
+            root = project.get("root") or ""
+            rel = _rel_to_root(root, path_n)
+            if any(_matches_pattern(rel, p) for p in pats):
+                matches.append(project)
+        if len(matches) == 1:
+            return matches[0]["id"]
+        if len(matches) > 1:
+            raise OrgError("claimed by two projects")
+        # no paths matched; if roots identical and no disambiguation possible, ambiguous
+        raise OrgError("claimed by two projects")
+
+
+def layer_of(project_id: str, path: str) -> str:
+    """Return 'laws'|'tests'|'docs'|'code' for path in project. Deepest path wins."""
+    with LOCK:
+        load()
+        project = _org["projects"].get(project_id)
+        if not project:
+            raise OrgError(f"no such project: {project_id}")
+        _normalize_project(project)
+        root = (project.get("root") or "").strip()
+        if not root:
+            raise OrgError("project root not set")
+        path_n = _norm_path(path)
+        if not _is_under(root, path_n):
+            # outside project; treat as code? but spec says file belongs to one project
+            return "code"
+        rel = _rel_to_root(root, path_n)
+        best_layer = "code"
+        best_score = -1
+        for layer, pat in _layer_patterns(project):
+            if not _matches_pattern(rel, pat):
+                continue
+            # specificity: longer pattern / deeper wins
+            score = len(pat.rstrip("/").split("/"))
+            if pat.endswith("/"):
+                score += 1
+            # exact file name beats generic globs slightly
+            if not any(ch in pat for ch in "*?["):
+                score += 2
+            if score >= best_score:
+                best_score = score
+                best_layer = layer
+        return best_layer
+
+
+def _scan_project_files(root: str, limit: int = 2000) -> list[str]:
+    out = []
+    root = _norm_path(root)
+    if not os.path.isdir(root):
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in {".git", "node_modules", "__pycache__"} and not d.startswith('.')]
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            out.append(_norm_path(full))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def access_for(agent_id: str) -> list[dict[str, str]]:
+    """Return [{path, mode}] for agent's project/group per spec. Pure data."""
+    with LOCK:
+        load()
+        agent = _org["agents"].get(agent_id)
+        if not agent or not agent.get("seat"):
+            return []
+        seat = _org["seats"].get(agent["seat"])
+        if not seat:
+            return []
+        role = _org["roles"].get(seat["role"])
+        desk = _org["desks"].get(seat["desk"])
+        if not role or not desk:
+            return []
+        group = role.get("group")
+        project = _org["projects"].get(desk["project"])
+        if not project or not group:
+            return []
+        _normalize_project(project)
+        root = (project.get("root") or "").strip()
+        if not root or not os.path.isdir(root):
+            return []
+        root_n = _norm_path(root)
+        # determine mode per layer for group (section 2/3)
+        # planning: no files at all
+        # alignment: read laws+tests+code, no docs, no write (except approvals handled elsewhere; data says read)
+        # spec: read+write laws/tests, no code/docs
+        # code: read laws+tests, write code, no docs
+        # docs: read laws/tests/code, read+write docs
+        layer_mode = {
+            "planning": {"laws": "none", "tests": "none", "code": "none", "docs": "none"},
+            "alignment": {"laws": "ro", "tests": "ro", "code": "ro", "docs": "none"},
+            "spec": {"laws": "rw", "tests": "rw", "code": "none", "docs": "none"},
+            "code": {"laws": "ro", "tests": "ro", "code": "rw", "docs": "none"},
+            "docs": {"laws": "ro", "tests": "ro", "code": "ro", "docs": "rw"},
+        }.get(group, {"laws": "none", "tests": "none", "code": "none", "docs": "none"})
+
+        # Precompute other-project roots inside this root for masking
+        other_roots = []
+        for other in _org["projects"].values():
+            if other["id"] == project["id"]:
+                continue
+            oroot = (other.get("root") or "").strip()
+            if not oroot:
+                continue
+            oroot_n = _norm_path(oroot)
+            if oroot_n == root_n:
+                # same-root handled by ownership; but mask nothing here (paths disambiguate)
+                continue
+            if _is_under(root_n, oroot_n):
+                other_roots.append(oroot_n)
+
+        files = _scan_project_files(root_n, limit=2000)
+        result = []
+        for f in files:
+            # mask files belonging to nested other projects
+            masked = False
+            for oroot in other_roots:
+                if _is_under(oroot, f) or f == oroot:
+                    masked = True
+                    break
+            if masked:
+                result.append({"path": f, "mode": "none"})
+                continue
+            # ownership check for same-root projects with paths
+            try:
+                owner = file_owner(f)
+            except OrgError:
+                # claimed by two projects -> no access
+                result.append({"path": f, "mode": "none"})
+                continue
+            if owner != project["id"]:
+                result.append({"path": f, "mode": "none"})
+                continue
+            layer = layer_of(project["id"], f)
+            mode = layer_mode.get(layer, "none")
+            result.append({"path": f, "mode": mode})
+        return result
+
+
+def request_change(from_agent_id: str, target_project_id: str, text: str) -> dict[str, Any]:
+    """Cross-project request (spec section 6). Planning agents may not request."""
+    text = (text or "").strip()
+    if not text or len(text) > 4000:
+        raise OrgError("request text must be 1..4000 characters")
+    with LOCK:
+        load()
+        agent = _org["agents"].get(from_agent_id)
+        if not agent:
+            raise OrgError(f"no such agent: {from_agent_id}")
+        if agent.get("group") == "planning":
+            raise OrgError("planning agents cannot request changes")
+        project = _org["projects"].get(target_project_id)
+        if not project:
+            raise OrgError(f"no such project: {target_project_id}")
+        _normalize_project(project)
+        align_role = _task_role_for_group(target_project_id, "alignment") or _role_seated_in_project(target_project_id)
+        if not align_role:
+            raise OrgError("target project has no alignment role")
+        # create as proposed request task assigned to alignment? spec says "task of kind request in the target project in state proposed with an approve task for the target's alignment"
+        # role on task: alignment owns approval; keep role as alignment for visibility
+        task = _new_task_record(
+            target_project_id, align_role,
+            f"Request: {text[:80]}",
+            text,
+            kind="request", state="proposed", by=from_agent_id,
+        )
+        task["from_agent"] = from_agent_id
+        _org["tasks"][task["id"]] = task
+        _ensure_approval_task(task)
+        save()
+        return task
+
+
+def add_draft(project_id: str, text: str) -> dict[str, Any]:
+    text = _validate_description(text)
+    with LOCK:
+        load()
+        project = _org["projects"].get(project_id)
+        if not project:
+            raise OrgError(f"no such project: {project_id}")
+        _normalize_project(project)
+        did = _new_id("draft")
+        draft = {"id": did, "text": text, "ts": _now(), "status": "draft"}
+        project.setdefault("drafts", {})[did] = draft
+        save()
+        return draft
+
+
+def save_draft_as_description(project_id: str, draft_id: str) -> dict[str, Any]:
+    with LOCK:
+        load()
+        project = _org["projects"].get(project_id)
+        if not project:
+            raise OrgError(f"no such project: {project_id}")
+        _normalize_project(project)
+        draft = (project.get("drafts") or {}).get(draft_id)
+        if not draft:
+            raise OrgError(f"no such draft: {draft_id}")
+        _apply_description_text(project, draft["text"])
+        draft["status"] = "saved"
+        save()
+        return project
 
 def _check_writer_context(
     project: dict[str, Any], seat: dict[str, Any], agent_id: str
@@ -1828,7 +2548,7 @@ def context_for(agent_id: str) -> dict[str, Any]:
                 "requirements": {},
                 "task": None,
             }
-        if role and role.get("special") == "check_writer":
+        if role and (role.get("special") == "check_writer" or role.get("group") == "spec"):
             return _check_writer_context(project, seat, agent_id)
         pid = project["id"]
         return {
@@ -2008,6 +2728,7 @@ def _next_seat_locked(agent_id: str) -> str | None:
     for task in _org["tasks"].values():
         if task["agent"] == agent_id and task["state"] == "accepted":
             return None
+    agent_group = agent.get("group")
     # If seated and current seat's role has open tasks in the project, no switch
     if agent["seat"]:
         seat = _org["seats"].get(agent["seat"])
@@ -2043,9 +2764,17 @@ def _next_seat_locked(agent_id: str) -> str | None:
         role_id = seat["role"]
         if role_id not in agent["roles"]:
             continue
+        role = _org["roles"].get(role_id)
         desk = _org["desks"].get(seat["desk"])
-        if not desk:
+        if not role or not desk:
             continue
+        # only within the agent's group
+        if agent_group and (role.get("group") != agent_group or desk.get("group") != agent_group):
+            continue
+        if not agent_group:
+            # legacy agent with no group: do not cross into grouped seats
+            if role.get("group") or desk.get("group"):
+                continue
         project_id = desk["project"]
         open_count = sum(
             1
