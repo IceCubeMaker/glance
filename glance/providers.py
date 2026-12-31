@@ -175,7 +175,7 @@ def fetch_models(name):
         return list(p.get("models", []))
     base = (p.get("base_url") or "").rstrip("/")
     key = _key(p, name)
-    base_headers = {"Accept": "application/json"}
+    base_headers = {"Accept": "application/json", "User-Agent": "glance/1.0"}
     auth_headers = dict(base_headers)
     if key:
         auth_headers["Authorization"] = "Bearer " + key
