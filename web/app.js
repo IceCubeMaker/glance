@@ -1378,7 +1378,35 @@ function stopOrgPoll() {
 
 function escAttr(s) { return esc(s).replace(/"/g, "&quot;"); }
 
+function renderSidebarOrg() {
+  const box = document.getElementById('sidebar-org-body');
+  if (!box) return;
+  const projects = (org && org.projects) ? org.projects : {};
+  const desks = (org && org.desks) ? org.desks : {};
+  const seats = (org && org.seats) ? org.seats : {};
+  const roles = (org && org.roles) ? org.roles : {};
+  const agents = (org && org.agents) ? org.agents : {};
+  const pids = Object.keys(projects);
+  if (!pids.length) { box.innerHTML = '<p class="muted">No projects yet.</p>'; return; }
+  box.innerHTML = pids.map(pid => {
+    const p = projects[pid];
+    const pdesks = (p.desks || []).map(id => desks[id]).filter(Boolean);
+    const desksHtml = pdesks.length ? pdesks.map(d => {
+      const dseats = Object.values(seats).filter(s => s.desk === d.id);
+      const seatsHtml = dseats.length ? dseats.map(s => {
+        const role = roles[s.role];
+        const agent = s.agent ? (agents[s.agent] || (window.orgAgents||{})[s.agent] || {}) : null;
+        const aname = agent ? (agent.title || agent.name || s.agent) : 'empty';
+        return `<div class="sorg-seat"><span class="role">${esc(role ? role.name : 'seat')}</span><span class="agent">${esc(aname)}</span></div>`;
+      }).join('') : '<div class="sorg-empty">No seats</div>';
+      return `<div class="sorg-desk"><div class="name">${esc(d.name || 'Desk')}</div>${seatsHtml}</div>`;
+    }).join('') : '<div class="sorg-desk"><div class="sorg-empty">No desks</div></div>';
+    return `<div class="sorg-project"><div class="name">${esc(p.name || 'Project')}</div>${desksHtml}</div>`;
+  }).join('');
+}
+
 function renderOrg() {
+  renderSidebarOrg();
   renderOrgProjects();
   renderOrgRoles();
   renderOrgAgents();
@@ -1763,7 +1791,7 @@ function setupOrg() {
     if (orgOpen()) closeOrg(); else await openOrg();
   };
   // fetch permissions for tooltips
-  fetch("/api/org").then(r=>r.json()).then(d => { window.__orgPerms = d.permissions || {}; if (d.org) { org = d.org; orgAgents = d.agents||{}; } if (orgOpen()) { renderOrg(); startOrgPoll(); } }).catch(()=>{});
+  fetch("/api/org").then(r=>r.json()).then(d => { window.__orgPerms = d.permissions || {}; if (d.org) { org = d.org; orgAgents = d.agents||{}; } renderSidebarOrg(); if (orgOpen()) { renderOrg(); startOrgPoll(); } }).catch(()=>{});
   if (localStorage.getItem(orgOpenKey) === "true") {
     openOrg().catch(()=>{});
   }
