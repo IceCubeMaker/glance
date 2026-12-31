@@ -247,12 +247,16 @@ def _file_kind(path):
         return "perl"
     if suf == ".lua":
         return "lua"
+    if suf in (".html", ".htm"):
+        return "html"
     if suf in (".bat", ".cmd"):
         return "batch"
     if suf in (".f90", ".f95", ".f03", ".f", ".for"):
         return "fortran"
     if suf == ".nix":
         return "nix"
+    if suf in (".service", ".timer", ".socket"):
+        return "systemd"
     if suf == ".sh":
         return "shell"
     # shebang check for shell
@@ -709,6 +713,71 @@ def _js_eslint(root, files):
         problems.extend(res)
     return problems, []
 
+
+
+def _systemd_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        try:
+            src = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        has_service = '[Service]' in src
+        after = ''
+        wants = ''
+        has_restart = False
+        is_oneshot = False
+        for i, raw in enumerate(src.splitlines(), 1):
+            s = raw.strip()
+            if s.lower().startswith('after='):
+                after = s
+            if s.lower().startswith('wants='):
+                wants = s
+            if s.lower().startswith('restart='):
+                has_restart = True
+            if s.lower().startswith('type=oneshot'):
+                is_oneshot = True
+        if 'network.target' in after and 'network-online.target' not in after and 'network-online.target' not in wants:
+            for i, raw in enumerate(src.splitlines(), 1):
+                if raw.strip().lower().startswith('after=') and 'network.target' in raw:
+                    _add_problem(problems, rel, i, "systemd-network-online", "After=network.target",
+                                 "use network-online.target (and Wants=network-online.target) when the service needs the network to be up", "systemd")
+                    break
+        if has_service and not has_restart and not is_oneshot and p.suffix == '.service':
+            _add_problem(problems, rel, 1, "systemd-no-restart", "Restart=",
+                         "consider setting Restart=on-failure (or appropriate Restart policy) so the service can recover", "systemd")
+    return problems
+def _shell_guardrails(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        try:
+            src = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        for i, raw in enumerate(src.splitlines(), 1):
+            s = raw.strip()
+            if not s or s.startswith('#'):
+                continue
+            # chmod 777
+            if re.search(r'\bchmod\b[^\n]*\b777\b', s):
+                _add_problem(problems, rel, i, "sh-chmod-777", "chmod 777", "do not use chmod 777; set minimal permissions", "security")
+            # chown -R without --no-dereference/-h
+            if re.search(r'\bchown\b[^\n]*\s-R\b', s) and not re.search(r'--no-dereference|\s-h\b|\s-P\b', s):
+                _add_problem(problems, rel, i, "sh-chown-r-deref", "chown -R", "use chown -R --no-dereference/-h to avoid following symlinks outside target", "security")
+            # rm -rf dangerous root-ish pattern
+            if re.search(r'\brm\b[^\n]*\s-rf\s+/(?:\s|$)|\brm\b[^\n]*\s-rf\s+/\*', s):
+                _add_problem(problems, rel, i, "sh-rm-rf-root", "rm -rf /", "dangerous rm -rf on root path", "security")
+            # rm -rf with unquoted variable at start
+            if re.search(r'\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\$[A-Za-z_]\w*\s*$', s):
+                _add_problem(problems, rel, i, "sh-rm-rf-unquoted-var", "rm -rf $var", "quote rm -rf variable paths and guard against empty values", "security")
+            # kill -9
+            if re.search(r'\bkill\s+-9\b|\bkill\s+-KILL\b', s):
+                _add_problem(problems, rel, i, "sh-kill-9", "kill -9", "prefer SIGTERM first; SIGKILL skips cleanup handlers", "ops")
+            # systemctl enable without start nearby (narrow: same line only not enough) - skip
+            # iptables flush without persistence note - skip
+    return problems
 def _shell_syntax(root, files):
     problems = []
     exe = _which("bash")
@@ -1015,6 +1084,1173 @@ def _iter_source_lines(src):
 
 def _add_problem(problems, file, line, kind, name, what, tool):
     problems.append({"file": file, "line": int(line), "kind": kind, "name": name, "what": what, "tool": tool})
+
+def _js_ts_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_c_like(src)
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+        suf = p.suffix.lower()
+        is_test = _is_test_file(rel)
+        for i, line in enumerate(mlines, 1):
+            s = line.strip()
+            if not s:
+                continue
+            # js-no-debugger
+            if re.search(r'\bdebugger\b\s*;?', s):
+                _add_problem(problems, rel, i, "js-no-debugger", "debugger",
+                             "remove debugger statement", "lint")
+            # js-no-console
+            if re.search(r'\bconsole\.log\s*\(', s):
+                _add_problem(problems, rel, i, "js-no-console", "console.log",
+                             "remove console.log; use a proper logger or remove debug output", "lint")
+            # js-no-alert
+            if re.search(r'\b(?:alert|confirm|prompt)\s*\(', s):
+                _add_problem(problems, rel, i, "js-no-alert", "alert",
+                             "avoid alert/confirm/prompt; use UI components", "lint")
+            # js-no-with
+            if re.search(r'\bwith\s*\(', s):
+                _add_problem(problems, rel, i, "js-no-with", "with",
+                             "do not use with(); it makes scope ambiguous", "lint")
+            # ts-no-any
+            if suf in ('.ts', '.tsx'):
+                if re.search(r':\s*any\b', s) or re.search(r'\bas\s+any\b', s) or re.search(r'<any>', s):
+                    _add_problem(problems, rel, i, "ts-no-any", "any",
+                                 "avoid explicit any; use a specific type or unknown", "types")
+                # ts-no-non-null-assertion (heuristic: x!./x![ / x!) but not != !==)
+                # match identifier/)/] followed by ! followed by . [ ) ; , or end
+                if re.search(r'[A-Za-z0-9_\)\]\']!\s*[\.\[\)\,;\n]', s) and not re.search(r'!=', s):
+                    _add_problem(problems, rel, i, "ts-no-non-null-assertion", "!",
+                                 "avoid non-null assertion (!); handle null/undefined explicitly", "types")
+            # js-no-var (prefer let/const)
+            if re.match(r'^(?:export\s+)?var\s+', s):
+                _add_problem(problems, rel, i, "js-no-var", "var",
+                             "use let or const instead of var", "lint")
+            # test-only: no arbitrary sleep
+            if is_test:
+                if re.search(r'\b(?:setTimeout|setInterval)\s*\(\s*[^,]+,\s*\d+\s*\)', s):
+                    _add_problem(problems, rel, i, "js-no-test-sleep", "sleep",
+                                 "avoid arbitrary sleep/timeouts in tests; wait for a condition/event", "tests")
+                if re.search(r'\b(?:sleep|delay)\s*\(\s*\d+\s*\)', s):
+                    _add_problem(problems, rel, i, "js-no-test-sleep", "sleep",
+                                 "avoid arbitrary sleep/timeouts in tests; wait for a condition/event", "tests")
+    return problems
+
+
+def _nix_style(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        try:
+            src = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        masked = _mask_python_like(src)
+        raw_lines = src.splitlines()
+        for i, raw in enumerate(masked.splitlines(), 1):
+            s = raw.strip()
+            src_line = raw_lines[i-1] if i-1 < len(raw_lines) else raw
+            raw_s = src_line.strip()
+            if not raw_s or raw_s.startswith('#'):
+                continue
+            # empty_inherit
+            if re.match(r'^inherit\s*;\s*$', s):
+                _add_problem(problems, rel, i, "nix-empty-inherit", "inherit", "remove empty inherit;", "nix")
+            # empty_let_in
+            if re.match(r'^let\s+in\b', s):
+                _add_problem(problems, rel, i, "nix-empty-let-in", "let-in", "remove empty let ... in", "nix")
+            # legacy_let_syntax: let { ... body ...; } (old rec form) - narrow
+            if re.search(r'\blet\s*\{', s) and re.search(r'\bbody\s*=', s):
+                _add_problem(problems, rel, i, "nix-legacy-let", "let", "use modern let ... in instead of legacy let { body = ...; }", "nix")
+            # bool_comparison
+            if re.search(r'==\s*(?:true|false)\b|\b(?:true|false)\s*==', s):
+                _add_problem(problems, rel, i, "nix-bool-comparison", "== true/false", "compare booleans directly; do not use == true/false", "nix")
+            if re.search(r'!=\s*(?:true|false)\b|\b(?:true|false)\s*!=', s):
+                _add_problem(problems, rel, i, "nix-bool-comparison", "!= true/false", "compare booleans directly; do not use != true/false", "nix")
+            # bool_simplification
+            if re.search(r'\bif\b.+\bthen\s+true\s+else\s+false\b', s) or re.search(r'\bif\b.+\bthen\s+false\s+else\s+true\b', s):
+                _add_problem(problems, rel, i, "nix-bool-simplification", "if-then-bool", "simplify boolean if-expression", "nix")
+            # empty_pattern
+            if re.search(r'\{\s*\}\s*:\s*', s):
+                _add_problem(problems, rel, i, "nix-empty-pattern", "{}", "avoid empty pattern; use _: or a named arg set", "nix")
+            # hardcoded home paths
+            if re.search(r'"/(?:home|Users)/[A-Za-z0-9_.-]+/', src_line):
+                _add_problem(problems, rel, i, "nix-hardcoded-home-path", "/home/...", "avoid hardcoded absolute home paths; use config.users.users.<name>.home or variables", "nix")
+            # absolute import path
+            if re.search(r'(?<!\w)imports\s*=|^\s*/[A-Za-z0-9_.-]+', s) and re.search(r'"\s*/[A-Za-z0-9_.-]+', s):
+                pass
+            mimp = re.match(r'^\s*(/[^\s]+\.nix)\s*$', s)
+            if mimp and '/nix/store/' not in s:
+                _add_problem(problems, rel, i, "nix-absolute-import", mimp.group(1), "use relative paths or ./modules/... for imports; avoid absolute paths", "nix")
+            # manual_inherit (very narrow): a = b; where b is same as attr path end
+            # skip - too heuristic
+            # collapsible let in let in
+            if re.match(r'^let\b', s):
+                # look ahead for in let
+                pass
+        # collapsible let-in (multiline)
+        if re.search(r'\bin\s*\n\s*let\b', masked):
+            # find line
+            m = re.search(r'\bin\s*\n\s*let\b', masked)
+            if m:
+                line = masked[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "nix-collapsible-let-in", "let-in-let", "collapse nested let ... in let ... in into one let block", "nix")
+    return problems
+def _html_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        text = _read_text(p)
+        lower = text.lower()
+        lines = text.splitlines()
+
+        # doctype must be first non-comment content and be html5
+        stripped_lead = re.sub(r'<!--.*?-->', '', text, flags=re.S).lstrip()
+        if not stripped_lead.lower().startswith('<!doctype html'):
+            # find line
+            line = 1
+            for i, ln in enumerate(lines, 1):
+                s = ln.strip()
+                if not s or s.startswith('<!--'):
+                    continue
+                line = i
+                break
+            _add_problem(problems, rel, line, "html-doctype", "doctype",
+                         "DOCTYPE must be <!DOCTYPE html> and be the first non-comment content", "html")
+        # lang
+        mhtml = re.search(r'<html\b([^>]*)>', lower)
+        if mhtml:
+            if not re.search(r'\blang\s*=\s*["\'][^"\']+["\']', mhtml.group(1)):
+                line = text[:mhtml.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-lang", "html",
+                             "<html> must have a non-empty lang attribute", "html")
+        # title present and non-empty
+        mtitle = re.search(r'<title\b[^>]*>(.*?)</title>', text, flags=re.I|re.S)
+        if not mtitle:
+            _add_problem(problems, rel, 1, "html-title", "title", "<title> must be present and non-empty", "html")
+        elif not mtitle.group(1).strip():
+            line = text[:mtitle.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-title", "title", "<title> must be non-empty", "html")
+        # meta charset
+        if not re.search(r'<meta\b[^>]*charset\s*=\s*["\']?[^"\'>\s]+', lower):
+            _add_problem(problems, rel, 1, "html-meta-charset", "meta", "<meta charset> must be present", "html")
+        # meta viewport
+        if not re.search(r'<meta\b[^>]*name\s*=\s*["\']viewport["\']', lower):
+            _add_problem(problems, rel, 1, "html-meta-viewport", "meta", '<meta name="viewport"> must be present', "html")
+        # meta description non-empty
+        mdesc = re.search(r'<meta\b([^>]*name\s*=\s*["\']description["\'][^>]*)>', text, flags=re.I)
+        if not mdesc:
+            _add_problem(problems, rel, 1, "html-meta-description", "meta", '<meta name="description"> must be present and non-empty', "html")
+        else:
+            mcont = re.search(r'content\s*=\s*["\']([^"\']*)["\']', mdesc.group(1), flags=re.I)
+            if not mcont or not mcont.group(1).strip():
+                line = text[:mdesc.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-meta-description", "meta", '<meta name="description"> content must be non-empty', "html")
+        # canonical
+        mcanon = re.search(r'<link\b([^>]*rel\s*=\s*["\']canonical["\'][^>]*)>', text, flags=re.I)
+        if not mcanon:
+            _add_problem(problems, rel, 1, "html-link-canonical", "link", '<link rel="canonical"> must be present with non-empty href', "html")
+        else:
+            mhref = re.search(r'href\s*=\s*["\']([^"\']*)["\']', mcanon.group(1), flags=re.I)
+            if not mhref or not mhref.group(1).strip():
+                line = text[:mcanon.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-link-canonical", "link", 'canonical href must be non-empty', "html")
+        # script inside head (simple scope)
+        mhead = re.search(r'<head\b[^>]*>(.*?)</head>', text, flags=re.I|re.S)
+        if mhead:
+            head = mhead.group(1)
+            for sm in re.finditer(r'<script\b', head, flags=re.I):
+                line = text[:mhead.start(1) + sm.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-head-script", "script",
+                             "do not put <script> in <head>; move to end of body or use defer/module", "html")
+        # img alt
+        for m in re.finditer(r'<img\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            if not re.search(r'\balt\s*=', attrs, flags=re.I):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-img-alt", "img", "<img> must have an alt attribute", "html")
+        # inline style
+        for m in re.finditer(r'\bstyle\s*=\s*["\']', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-no-inline-style", "style",
+                         "avoid inline style attributes; use CSS classes", "html")
+            break
+        # inline event handlers
+        for m in re.finditer(r'\son(?:click|load|error|mouseover|mouseout|submit|change|input|keyup|keydown)\s*=\s*["\']', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-no-inline-handler", "on*",
+                         "avoid inline event handler attributes; use addEventListener", "html")
+            break
+        # button without type
+        for m in re.finditer(r'<button\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            if not re.search(r'\btype\s*=', attrs, flags=re.I):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-button-type", "button", "<button> must have an explicit type attribute", "html")
+        # duplicate ids
+        seen_ids = {}
+        for m in re.finditer(r'\bid\s*=\s*["\']([^"\']+)["\']', text, flags=re.I):
+            val = m.group(1)
+            if val in seen_ids:
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-duplicate-id", val, f'duplicate id "{val}"', "html")
+            else:
+                seen_ids[val] = True
+        # positive tabindex
+        for m in re.finditer(r'\btabindex\s*=\s*["\']([1-9]\d*)["\']', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-tabindex-positive", m.group(1), "avoid positive tabindex; use 0 or -1", "html")
+        # h1-require
+        if not re.search(r'<h1\b', lower):
+            _add_problem(problems, rel, 1, "html-h1-require", "h1", "document must have at least one <h1>", "html")
+        # no <style> tags (use external CSS)
+        for m in re.finditer(r'<style\b', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-style-disabled", "style", "do not use <style> tags; use external CSS", "html")
+            break
+        # obsolete tags
+        for m in re.finditer(r'<\s*/?\s*(font|center|marquee|blink|big|strike|tt|acronym|applet|basefont|dir|frame|frameset|noframes|isindex)\b', text, flags=re.I):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-tag-no-obsolete", m.group(1).lower(), f'obsolete HTML tag <{m.group(1).lower()}>; use modern HTML/CSS', "html")
+        # tag names must be lowercase (allow SVG camelCase by only checking common HTML tags)
+        for m in re.finditer(r'<\s*/?\s*([A-Za-z][A-Za-z0-9:_-]*)', text):
+            tag = m.group(1)
+            # skip doctype handled above and common SVG camelCase tags
+            if tag.lower() in ('doctype',):
+                continue
+            if tag != tag.lower() and tag.lower() not in ('lineargradient','radialgradient','clippath','fegaussianblur','femerge','femergenode','feoffset','feblend','fecolormatrix','foreignobject','textpath','glyphref','altglyph','altglyphdef','altglyphitem','animatecolor','animatemotion','animatetransform'):
+                # only flag if it looks like an HTML tag (all-alpha-ish)
+                if tag.lower() in ('html','head','body','div','span','p','a','img','ul','ol','li','table','thead','tbody','tr','td','th','form','input','button','label','select','option','textarea','script','link','meta','title','h1','h2','h3','h4','h5','h6','header','footer','main','nav','section','article','aside','br','hr','pre','code','em','strong','b','i','u','small','sub','sup'):
+                    line = text[:m.start()].count('\n') + 1
+                    _add_problem(problems, rel, line, "html-tagname-lowercase", tag, "HTML tag names must be lowercase", "html")
+        # tag name special chars (only letters, numbers, -, :, _)
+        for m in re.finditer(r'<\s*/?\s*([^\s>/!][^\s>/]*)', text):
+            tag = m.group(1)
+            if tag.startswith('!'):
+                continue
+            if not re.fullmatch(r'[A-Za-z][A-Za-z0-9:_.-]*', tag):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-tagname-specialchars", tag[:40], "tag names must use only letters, numbers, -, :, _", "html")
+                break
+        # void elements not self-closed
+        void_tags = {'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+        for m in re.finditer(r'<\s*([A-Za-z][A-Za-z0-9:-]*)\b([^>]*?)/\s*>', text):
+            tag = m.group(1).lower()
+            if tag in void_tags:
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-empty-tag-not-self-closed", tag, f'void element <{tag}> must not be self-closed', "html")
+        # frame/iframe must have accessible name (title)
+        for m in re.finditer(r'<(iframe|frame)\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(2)
+            has_title = re.search(r'\btitle\s*=\s*["\']([^"\']+)["\']', attrs, flags=re.I)
+            has_aria = re.search(r'\baria-label\s*=\s*["\']([^"\']+)["\']', attrs, flags=re.I)
+            if not has_title and not has_aria:
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-frame-title-require", m.group(1).lower(), "<iframe>/<frame> must have an accessible name (title or aria-label)", "html")
+        # src not empty
+        for m in re.finditer(r'<(img|script|source|iframe|frame|embed|track)\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(2)
+            sm = re.search(r'\bsrc\s*=\s*["\']([^"\']*)["\']', attrs, flags=re.I)
+            if sm and not sm.group(1).strip():
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-src-not-empty", m.group(1).lower(), "src attribute must not be empty", "html")
+            elif m.group(1).lower() in ('img','script','source') and not re.search(r'\bsrc\s*=', attrs, flags=re.I) and m.group(1).lower() != 'img':
+                # img without src is also bad but caught elsewhere; script/source without src is suspect
+                pass
+        # href must be absolute or relative (not empty/malformed)
+        for m in re.finditer(r'\bhref\s*=\s*["\']([^"\']*)["\']', text, flags=re.I):
+            val = m.group(1).strip()
+            if not val or val.lower().startswith('javascript:'):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-href-abs-or-rel", "href", "href must be a non-empty absolute or relative URL", "html")
+        # area[href] and input[type=image] must have alt/value
+        for m in re.finditer(r'<area\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            if re.search(r'\bhref\s*=', attrs, flags=re.I) and not re.search(r'\balt\s*=\s*["\'][^"\']*["\']', attrs, flags=re.I):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-img-alt", "area", "<area href> must have an alt attribute", "html")
+        for m in re.finditer(r'<input\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            if re.search(r'\btype\s*=\s*["\']image["\']', attrs, flags=re.I):
+                if not re.search(r'\balt\s*=\s*["\'][^"\']*["\']', attrs, flags=re.I):
+                    line = text[:m.start()].count('\n') + 1
+                    _add_problem(problems, rel, line, "html-img-alt", "input[type=image]", "<input type=\"image\"> must have an alt attribute", "html")
+        # form must have valid method
+        for m in re.finditer(r'<form\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            mm = re.search(r'\bmethod\s*=\s*["\']([^"\']*)["\']', attrs, flags=re.I)
+            if not mm:
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-form-method-require", "form", "<form> must have a valid method (get/post/dialog)", "html")
+            elif mm.group(1).lower() not in ('get','post','dialog'):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-form-method-require", "form", "<form> method must be get, post, or dialog", "html")
+        # label-require: inputs (except hidden/submit/button/reset/image) must have a label or aria-label/aria-labelledby
+        input_ids = set()
+        for m in re.finditer(r'<label\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            fm = re.search(r'\bfor\s*=\s*["\']([^"\']+)["\']', attrs, flags=re.I)
+            if fm:
+                input_ids.add(fm.group(1))
+        for m in re.finditer(r'<input\b([^>]*)>', text, flags=re.I):
+            attrs = m.group(1)
+            tm = re.search(r'\btype\s*=\s*["\']([^"\']*)["\']', attrs, flags=re.I)
+            itype = (tm.group(1).lower() if tm else 'text')
+            if itype in ('hidden','submit','button','reset','image'):
+                continue
+            has_id = re.search(r'\bid\s*=\s*["\']([^"\']+)["\']', attrs, flags=re.I)
+            idv = has_id.group(1) if has_id else None
+            has_aria = re.search(r'\b(?:aria-label|aria-labelledby|title)\s*=\s*["\'][^"\']+["\']', attrs, flags=re.I)
+            wrapped = False
+            # cheap wrapped-label heuristic: <label ...> ... <input ...> ... </label> (same line neighborhood not checked; keep conservative)
+            if idv and idv in input_ids:
+                wrapped = True
+            if not wrapped and not has_aria:
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-label-require", "input", "<input> must have a corresponding <label> or aria-label", "html")
+        # attr-lowercase
+        for m in re.finditer(r'<[A-Za-z][A-Za-z0-9:-]*\b([^>]*)>', text):
+            attrs = m.group(1)
+            for am in re.finditer(r'\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)(\s*=)', attrs):
+                aname = am.group(1)
+                # ignore data-* and aria-* values case? names should be lowercase; also xmlns:*
+                if aname != aname.lower() and not aname.startswith('viewBox') and not aname.startswith('preserveAspectRatio'):
+                    line = text[:m.start()].count('\n') + 1
+                    _add_problem(problems, rel, line, "html-attr-lowercase", aname, "attribute names must be lowercase", "html")
+                    break
+        # attr-no-duplication
+        for m in re.finditer(r'<[A-Za-z][A-Za-z0-9:-]*\b([^>]*)>', text):
+            attrs = m.group(1)
+            seen = set()
+            for am in re.finditer(r'\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)\s*=', attrs):
+                aname = am.group(1).lower()
+                if aname in seen:
+                    line = text[:m.start()].count('\n') + 1
+                    _add_problem(problems, rel, line, "html-attr-no-duplication", aname, f'duplicate attribute "{aname}" on element', "html")
+                    break
+                seen.add(aname)
+        # attr-value-double-quotes (only for = followed by quote)
+        for m in re.finditer(r"""\s[A-Za-z_:][A-Za-z0-9_:\-\.]*\s*=\s*'[^']*'""", text):
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-attr-value-double-quotes", "attr", "attribute values must use double quotes", "html")
+            break
+        # attr-value-not-empty
+        for m in re.finditer(r'\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)\s*=\s*(?:""|'')', text):
+            aname = m.group(1).lower()
+            # alt="" is allowed for decorative images; value="" may be intentional for buttons/inputs
+            if aname in ('alt','value','content','action'):
+                continue
+            line = text[:m.start()].count('\n') + 1
+            _add_problem(problems, rel, line, "html-attr-value-not-empty", aname, f'attribute "{aname}" must not be empty', "html")
+        # attr-whitespace (leading/trailing spaces in values)
+        for m in re.finditer(r'''\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)\s*=\s*(["'])(\s+[^"']*|[^"']*\s+)\2''', text):
+            val = m.group(3)
+            if val != val.strip():
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-attr-whitespace", m.group(1), "attribute value must not have leading/trailing whitespace", "html")
+                break
+        # attr-unsafe-chars in attribute values (simple)
+        for m in re.finditer(r'''\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)\s*=\s*"([^"]*)"''', text):
+            val = m.group(2)
+            if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', val):
+                line = text[:m.start()].count('\n') + 1
+                _add_problem(problems, rel, line, "html-attr-unsafe-chars", m.group(1), "attribute value contains unsafe control characters", "html")
+                break
+        # tag-pair (conservative): check common non-void container tags are balanced
+        void = {'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+        stack = []
+        for m in re.finditer(r'<\s*(/)?\s*([A-Za-z][A-Za-z0-9:-]*)([^>]*)>', text):
+            is_close = bool(m.group(1))
+            tag = m.group(2).lower()
+            attrs = m.group(3) or ''
+            if tag in void or tag.startswith('!'):
+                continue
+            if attrs.rstrip().endswith('/'):
+                continue
+            line = text[:m.start()].count('\n') + 1
+            if is_close:
+                if not stack:
+                    # stray close - could be noisy, skip
+                    continue
+                if stack and stack[-1][0] == tag:
+                    stack.pop()
+                else:
+                    # look for matching open
+                    names = [t for t,_ in stack]
+                    if tag in names:
+                        while stack and stack[-1][0] != tag:
+                            stack.pop()
+                        if stack:
+                            stack.pop()
+                    # else ignore stray close
+            else:
+                stack.append((tag, line))
+        # don't flag unclosed tags at end - too noisy for fragments/templates; skip
+
+        # UI/Tailwind static guardrails
+        for i, raw in enumerate(lines, 1):
+            if re.search(r'\bh-screen\b', raw):
+                _add_problem(problems, rel, i, "ui-no-h-screen", "h-screen", "use h-dvh (or h-svh) instead of h-screen for mobile-safe viewport height", "ui")
+            if re.search(r'\bz-\[[^\]]+\]', raw):
+                _add_problem(problems, rel, i, "ui-no-arbitrary-z", "z-[...]", "use a fixed z-index scale token/class instead of arbitrary z-* values", "ui")
+            # fixed px width/height without responsive variant on same line (heuristic)
+            if re.search(r'\b(?:w|h)-\[\d+px\]', raw) and not re.search(r'\b(?:sm|md|lg|xl|2xl):', raw):
+                _add_problem(problems, rel, i, "ui-fixed-px-no-breakpoint", "w/h-[Npx]", "fixed px width/height should include responsive breakpoint variants when used for layout containers", "ui")
+            if re.search(r'\bstyle\s*=\s*\{\{', raw):
+                _add_problem(problems, rel, i, "ui-no-inline-style-prop", "style={{}}", "do not use inline style={{}} props; use classes/tokens", "ui")
+            if re.search(r'\b(?:grid-cols|flex)-\[[^\]]+\]', raw):
+                _add_problem(problems, rel, i, "ui-no-arbitrary-layout", "grid/flex-[...]", "avoid arbitrary numbers in grid/flex utility values; use scale tokens", "ui")
+            # size-* for square elements (Tailwind): w-N h-N same
+            wm = re.search(r'\bw-(\d+)\b', raw)
+            hm = re.search(r'\bh-(\d+)\b', raw)
+            if wm and hm and wm.group(1) == hm.group(1):
+                _add_problem(problems, rel, i, "ui-use-size", f"w-{wm.group(1)} h-{hm.group(1)}", f"use size-{wm.group(1)} instead of matching w/h pair", "ui")
+    return problems
+
+def _lua_check(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_python_like(src)  # good enough for -- comments and strings
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+        for i, line in enumerate(mlines, 1):
+            s = line.strip()
+            if not s:
+                continue
+            # lua-no-print
+            if re.search(r'\bprint\s*\(', s):
+                _add_problem(problems, rel, i, "lua-no-print", "print",
+                             "do not leave print() calls in code; use a logger or remove", "lint")
+            # lua-no-load-user-input / unsafe dynamic load
+            if re.search(r'\b(?:loadstring|dofile)\s*\(', s) or re.search(r'(?<!\.)\bload\s*\(', s):
+                _add_problem(problems, rel, i, "lua-unsafe-load", "load",
+                             "avoid dynamic code loading (load/loadstring/dofile); use safe static requires", "security")
+            # lua-pcall-unchecked: pcall/xpcall as bare statement (result discarded)
+            if re.match(r'^(?:pcall|xpcall)\s*\(', s):
+                _add_problem(problems, rel, i, "lua-pcall-unchecked", "pcall",
+                             "pcall result is ignored; capture ok, err and handle the error", "error")
+            # lua-no-empty-error-handler
+            if re.match(r'^if\s+not\s+[A-Za-z_]\w*\s+then\s*(?:--.*)?$', s):
+                # look ahead for end
+                j = i
+                while j < len(mlines) and not mlines[j].strip():
+                    j += 1
+                if j < len(mlines) and mlines[j].strip() == 'end':
+                    _add_problem(problems, rel, i, "lua-no-empty-error-handler", "if-not-ok",
+                                 "empty error handler hides failures; handle or propagate the error", "error")
+            if re.match(r'^if\s+not\s+[A-Za-z_]\w*\s+then\s+end\s*$', s):
+                _add_problem(problems, rel, i, "lua-no-empty-error-handler", "if-not-ok",
+                             "empty error handler hides failures; handle or propagate the error", "error")
+            # naming: function
+            m = re.match(r'^(?:local\s+)?function\s+([A-Za-z_][\w\.:]*)\s*\(', s)
+            if m:
+                name = m.group(1)
+                # take last segment for method names
+                simple = name.split(':')[-1].split('.')[-1]
+                if simple.startswith('_'):
+                    check = simple[1:] or simple
+                    ok = re.fullmatch(r'_*[a-z][a-z0-9_]*', simple) is not None
+                else:
+                    ok = re.fullmatch(r'[a-z][a-z0-9_]*', simple) is not None or re.fullmatch(r'[A-Z][A-Za-z0-9]*', simple) is not None
+                # enforce snake_case for functions
+                if not re.fullmatch(r'_?[a-z][a-z0-9_]*', simple):
+                    _add_problem(problems, rel, i, "lua-naming", simple,
+                                 "Lua function name must be snake_case", "naming")
+            # local variable naming (simple)
+            m = re.match(r'^local\s+([A-Za-z_]\w*)\s*=', s)
+            if m:
+                name = m.group(1)
+                # allow ALL_CAPS constants
+                if _is_const_name(name):
+                    pass
+                elif name.startswith('_'):
+                    if not re.fullmatch(r'_+[a-z][a-z0-9_]*|_+', name):
+                        _add_problem(problems, rel, i, "lua-naming", name,
+                                     "Lua local name must be snake_case (or _snake_case / ALL_CAPS for constants)", "naming")
+                else:
+                    if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+                        _add_problem(problems, rel, i, "lua-naming", name,
+                                     "Lua local name must be snake_case (or ALL_CAPS for constants)", "naming")
+
+            # duplicate function arguments
+            m = re.match(r'^(?:local\s+)?function\s+[A-Za-z_][\w\.:]*\s*\(([^)]*)\)', s)
+            if m:
+                args = [a.strip() for a in m.group(1).split(',') if a.strip() and a.strip() != '...']
+                seen_args = set()
+                for a in args:
+                    an = a.split(':')[0].strip()
+                    if an in seen_args:
+                        _add_problem(problems, rel, i, "lua-duplicate-arg", an,
+                                     f'duplicate function argument "{an}"', "control")
+                    seen_args.add(an)
+
+            # empty code blocks (very narrow)
+            if re.search(r'\bdo\s+end\b', s) or re.search(r'\bthen\s+end\b', s):
+                _add_problem(problems, rel, i, "lua-empty-block", "block",
+                             "empty code block; remove it or implement the logic", "control")
+
+            # constant condition (narrow)
+            m = re.match(r'^(?:if|elseif|while)\s+(.+)\s+then\b', s)
+            if m:
+                cond = m.group(1).strip()
+                if cond in ('true', 'false', 'nil') or re.fullmatch(r'\d+\s*[<>!=]=?\s*\d+', cond):
+                    _add_problem(problems, rel, i, "lua-constant-condition", cond[:40],
+                                 "constant condition; use a real condition", "control")
+
+            # love.timer.sleep in main thread
+            if re.search(r'\blove\.timer\.sleep\s*\(', s):
+                _add_problem(problems, rel, i, "love-sleep-main-thread", "love.timer.sleep",
+                             "do not call love.timer.sleep() on the main thread; it freezes rendering and input", "perf")
+
+        # Love2D per-frame callback checks
+        frame_funcs = []
+        func_stack = []
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            if not s:
+                continue
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            mfunc = re.match(r'^function\s+(love\.(?:update|draw))\s*\(', s)
+            if mfunc:
+                func_stack.append((mfunc.group(1), indent, i))
+                continue
+            if s == 'end' and func_stack:
+                nm, ind, st = func_stack.pop()
+                frame_funcs.append((nm, st, i))
+        def in_frame_lua(li):
+            for nm, st, en in frame_funcs:
+                if st < li <= en:
+                    return nm
+            return None
+        for i, raw in enumerate(mlines):
+            frame = in_frame_lua(i)
+            if not frame:
+                continue
+            s = raw.strip()
+            lineno = i + 1
+            # table creation / table.* in per-frame
+            if re.search(r'\{', s) and not re.search(r'^\s*--', s):
+                # narrow: obvious table literal
+                if re.search(r'=\s*\{', s) or re.search(r'\btable\.(?:insert|remove|sort|concat)\s*\(', s):
+                    _add_problem(problems, rel, lineno, "love-alloc-in-frame", frame,
+                                 "avoid table allocation/mutation patterns in per-frame callbacks; reuse tables", "perf")
+            # string concatenation
+            if '..' in s:
+                _add_problem(problems, rel, lineno, "love-string-concat-in-frame", frame,
+                                 "avoid string concatenation in per-frame callbacks; precompute or reuse", "perf")
+            # resource creation
+            if re.search(r'\blove\.(?:graphics|audio)\.(?:newImage|newFont|newCanvas|newSpriteBatch|newQuad|newShader|newParticleSystem|newSoundData|newSource)\s*\(', s):
+                _add_problem(problems, rel, lineno, "love-resource-in-frame", frame,
+                                 "do not create graphics/audio resources in per-frame callbacks; load once in love.load()", "perf")
+            # world query calls
+            if re.search(r':query(?:BoundingBox|Point|Segment|RayClosest|ShapesInRange)?\s*\(|\bworld:query\w*\s*\(', s):
+                _add_problem(problems, rel, lineno, "love-query-in-frame", frame,
+                                 "avoid world:query* in per-frame callbacks; it can leak memory (Love2D issue)", "perf")
+
+        # table.remove inside for loops (Lua)
+        loop_stack = []
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            if re.match(r'^for\b', s) or re.match(r'^while\b', s):
+                loop_stack.append((indent, i))
+            if re.search(r'\btable\.remove\s*\(', s) and loop_stack:
+                _add_problem(problems, rel, i+1, "lua-table-remove-in-loop", "table.remove",
+                             "do not use table.remove inside a loop; iterate backwards by index or build a new table", "control")
+            if s == 'end' and loop_stack:
+                loop_stack.pop()
+
+        # conf.lua checks
+        if p.name == 'conf.lua':
+            if not re.search(r'\bt\.version\s*=', src):
+                _add_problem(problems, rel, 1, "love-conf-missing-version", "conf.lua",
+                             "set t.version in conf.lua to avoid version mismatch warnings", "config")
+            if not re.search(r'\bt\.identity\s*=', src):
+                _add_problem(problems, rel, 1, "love-conf-missing-identity", "conf.lua",
+                             "set t.identity in conf.lua before release to avoid orphaning player saves", "config")
+    return problems
+
+def _godot_scene_project_guardrails(root):
+    problems = []
+    root = pathlib.Path(root)
+    # .tscn checks
+    for p in root.rglob("*.tscn"):
+        if any(part in (".git", "node_modules", "__pycache__") for part in p.parts):
+            continue
+        rel = _rel(root, p)
+        try:
+            text = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        # parse nodes: [node name="..." type="..." parent="..."]
+        nodes = []  # dicts
+        current = None
+        for i, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            m = re.match(r'^\[node\b([^\]]*)\]', line)
+            if m:
+                attrs = m.group(1)
+                name = re.search(r'\bname="([^"]+)"', attrs)
+                ntype = re.search(r'\btype="([^"]+)"', attrs)
+                parent = re.search(r'\bparent="([^"]*)"', attrs)
+                current = {
+                    "name": name.group(1) if name else "",
+                    "type": ntype.group(1) if ntype else "",
+                    "parent": parent.group(1) if parent else None,
+                    "line": i,
+                    "props": {},
+                }
+                nodes.append(current)
+                continue
+            m = re.match(r'^\[', line)
+            if m:
+                current = None
+                continue
+            if current:
+                pm = re.match(r'^([A-Za-z_][A-Za-z0-9_/]*)\s*=\s*(.+)$', line)
+                if pm:
+                    current["props"][pm.group(1)] = pm.group(2).strip()
+
+        by_parent = {}
+        for n in nodes:
+            par = n.get("parent")
+            by_parent.setdefault(par, []).append(n)
+
+        for n in nodes:
+            ntype = n.get("type", "")
+            props = n.get("props", {})
+            line = n.get("line", 1)
+            # CollisionShape2D/3D must have shape
+            if ntype in ("CollisionShape2D", "CollisionShape3D"):
+                shape = props.get("shape")
+                if shape is None or shape.strip() in ("null", ""):
+                    _add_problem(problems, rel, line, "godot-collision-shape-missing", n.get("name") or ntype,
+                                 f"{ntype} node has no shape assigned", "godot-scene")
+            # collision_mask = 0 on Area/Ray
+            if ntype in ("Area2D", "Area3D", "RayCast2D", "RayCast3D"):
+                mask = props.get("collision_mask")
+                if mask is not None and mask.strip() == "0":
+                    _add_problem(problems, rel, line, "godot-collision-mask-zero", n.get("name") or ntype,
+                                 f"{ntype} has collision_mask=0 (will not detect collisions)", "godot-scene")
+            # collision_layer/collision_mask value confusion (narrow): mask set but layer missing is not enough;
+            # flag obvious case where collision_mask is present but equals 0? already handled.
+            # Also flag when collision_layer and collision_mask are both 0 on bodies/areas that usually need them
+            if ntype in ("Area2D", "Area3D"):
+                layer = props.get("collision_layer")
+                mask = props.get("collision_mask")
+                if layer is not None and layer.strip() == "0" and (mask is None or mask.strip() == "0"):
+                    _add_problem(problems, rel, line, "godot-collision-layer-mask-zero", n.get("name") or ntype,
+                                 f"{ntype} has collision_layer and collision_mask both 0; it will not interact", "godot-scene")
+
+        # missing external resources
+        for m in re.finditer(r'^\[ext_resource\b([^\]]*)\]', text, flags=re.M):
+            attrs = m.group(1)
+            pth = re.search(r'\bpath="([^"]+)"', attrs)
+            if pth:
+                res = pth.group(1)
+                if res.startswith('res://'):
+                    rp = root / res[len('res://'):]
+                    if not rp.exists():
+                        line = text[:m.start()].count('\n') + 1
+                        _add_problem(problems, rel, line, "godot-missing-resource", res,
+                                     "external resource path does not exist", "godot-scene")
+
+        # CollisionObject without CollisionShape child (direct children)
+        body_types = {"CharacterBody2D","CharacterBody3D","RigidBody2D","RigidBody3D","StaticBody2D","StaticBody3D","Area2D","Area3D","AnimatableBody2D","AnimatableBody3D"}
+        for n in nodes:
+            if n.get("type", "") in body_types:
+                node_name = n.get("name", "")
+                parent = n.get("parent")
+                if parent is None:
+                    node_path = "."
+                elif parent == ".":
+                    node_path = node_name
+                else:
+                    node_path = parent + "/" + node_name
+                if parent == ".":
+                    children = by_parent.get(node_name, [])
+                elif parent is None:
+                    children = by_parent.get(".", [])
+                else:
+                    children = by_parent.get(node_path, [])
+                has_shape = any(c.get("type","") in ("CollisionShape2D","CollisionShape3D","CollisionPolygon2D","CollisionPolygon3D") for c in children)
+                if not has_shape:
+                    _add_problem(problems, rel, n.get("line", 1), "godot-body-without-shape", n.get("name") or n.get("type"),
+                                 f"{n.get('type')} has no CollisionShape* direct child", "godot-scene")
+            # Never scale physics bodies/shapes (Godot does not support scaled physics)
+            if n.get("type", "") in body_types.union({"CollisionShape2D","CollisionShape3D","CollisionPolygon2D","CollisionPolygon3D"}):
+                sc = n.get("props", {}).get("scale")
+                if sc and sc.strip() not in ("Vector2(1, 1)", "Vector2(1.0, 1.0)", "Vector3(1, 1, 1)", "Vector3(1.0, 1.0, 1.0)"):
+                    _add_problem(problems, rel, n.get("line", 1), "godot-scaled-physics", n.get("name") or n.get("type"),
+                                 "do not scale CollisionShape/RigidBody/physics nodes; scale the visual/mesh instead", "godot-scene")
+        # CylinderShape on character bodies (engine bug risk)
+        sub_types = {}
+        for m in re.finditer(r'^\[sub_resource\b([^\]]*)\]', text, flags=re.M):
+            attrs = m.group(1)
+            tid = re.search(r'\bid="([^"]+)"', attrs)
+            ttype = re.search(r'\btype="([^"]+)"', attrs)
+            if tid and ttype:
+                sub_types[tid.group(1)] = ttype.group(1)
+        for n in nodes:
+            if n.get("type", "") in ("CharacterBody3D", "RigidBody3D"):
+                # look for collision shape children using cylinder
+                node_name = n.get("name", "")
+                parent = n.get("parent")
+                if parent == ".":
+                    children = by_parent.get(node_name, [])
+                elif parent is None:
+                    children = by_parent.get(".", [])
+                else:
+                    children = by_parent.get((parent + "/" + node_name), [])
+                for c in children:
+                    shape = c.get("props", {}).get("shape", "")
+                    mref = re.search(r'SubResource\("([^"]+)"\)', shape)
+                    if mref and sub_types.get(mref.group(1)) == "CylinderShape3D":
+                        _add_problem(problems, rel, c.get("line", 1), "godot-cylinder-shape-character", c.get("name") or c.get("type"),
+                                     "avoid CylinderShape3D for character bodies; use CapsuleShape3D/BoxShape3D", "godot-scene")
+
+    # project.godot checks
+    proj = root / "project.godot"
+    if proj.is_file():
+        try:
+            ptext = proj.read_text(errors="ignore")
+        except OSError:
+            ptext = ""
+        rel = _rel(root, proj)
+        # physics_interpolation enabled
+        interp = re.search(r'^\s*(?:physics/common/)?(?:common/)?physics_interpolation\s*=\s*(.+)\s*$', ptext, flags=re.M)
+        interp_enabled = False
+        if interp:
+            val = interp.group(1).strip().lower()
+            interp_enabled = val in ("true", "1", "on", "yes")
+        if not interp_enabled:
+            _add_problem(problems, rel, 1, "godot-physics-interpolation-disabled", "project.godot",
+                         "enable physics/common/physics_interpolation for smoother motion (Godot 4)", "godot-config")
+        # physics ticks per second
+        ticks = None
+        for key in (r'(?:physics/common/)?common/physics_ticks_per_second', r'(?:physics/common/)?common/physics_fps', r'physics_ticks_per_second', r'physics_fps'):
+            m = re.search(r'^\s*' + key + r'\s*=\s*(\d+)\s*$', ptext, flags=re.M)
+            if m:
+                ticks = int(m.group(1))
+                break
+        if ticks is not None and ticks % 60 != 0:
+            _add_problem(problems, rel, 1, "godot-physics-ticks-not-multiple-of-60", str(ticks),
+                         "physics tick rate should be a multiple of 60 for stable timing", "godot-config")
+        # max_physics_steps_per_frame raised when ticks > 60
+        max_steps = None
+        m = re.search(r'^\s*(?:physics/common/)?(?:common/)?max_physics_steps_per_frame\s*=\s*(\d+)\s*$', ptext, flags=re.M)
+        if m:
+            max_steps = int(m.group(1))
+        if ticks is not None and ticks > 60:
+            # default is 8 in Godot 4; if ticks higher than 60, recommend raising max steps
+            if max_steps is None or max_steps <= 8:
+                _add_problem(problems, rel, 1, "godot-max-physics-steps-too-low", str(max_steps if max_steps is not None else "default"),
+                             "raise physics/common/max_physics_steps_per_frame when physics_ticks_per_second > 60", "godot-config")
+
+        # main scene must exist
+        mms = re.search(r'^\s*run/main_scene\s*=\s*"([^"]+)"\s*$', ptext, flags=re.M)
+        if mms:
+            scene = mms.group(1).strip()
+            if scene.startswith('res://'):
+                scene_path = root / scene[len('res://'):]
+                if not scene_path.exists():
+                    _add_problem(problems, rel, 1, "godot-main-scene-missing", scene,
+                                 "run/main_scene points to a missing file", "godot-config")
+        # input actions declared in project.godot
+        declared_inputs = set(re.findall(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{', ptext, flags=re.M))
+        # also [input] section names like jump={...}
+        input_section = False
+        for line in ptext.splitlines():
+            st = line.strip()
+            if st.startswith('[') and st.endswith(']'):
+                input_section = (st.lower() == '[input]')
+                continue
+            if input_section:
+                mm = re.match(r'^([A-Za-z_][A-Za-z0-9_./-]*)\s*=', st)
+                if mm:
+                    declared_inputs.add(mm.group(1))
+        # scan gd files for Input.is_action_*("name")
+        for gp in root.rglob("*.gd"):
+            if any(part in (".git", "node_modules", "__pycache__") for part in gp.parts):
+                continue
+            try:
+                gsrc = gp.read_text(errors="ignore")
+            except OSError:
+                continue
+            grel = _rel(root, gp)
+            for i, gline in enumerate(gsrc.splitlines(), 1):
+                for mm in re.finditer(r'\bInput\.(?:is_action_(?:pressed|just_pressed|just_released)|get_action_strength|get_axis)\s*\(\s*"([^"]+)"', gline):
+                    action = mm.group(1)
+                    if declared_inputs and action not in declared_inputs:
+                        _add_problem(problems, grel, i, "godot-undefined-input-action", action,
+                                     f'Input action "{action}" is not declared in project.godot [input]', "godot-config")
+    return problems
+
+
+def _gdscript_guardrails(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_python_like(src)
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+
+        # collect function ranges
+        funcs = []  # (name, indent, start, end)
+        func_stack = []
+        for i, raw in enumerate(mlines):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            mfunc = re.match(r'^(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(', stripped)
+            if mfunc:
+                while func_stack and indent <= func_stack[-1][1]:
+                    nm, ind, st = func_stack.pop()
+                    funcs.append((nm, ind, st, i - 1))
+                func_stack.append((mfunc.group(1), indent, i))
+        while func_stack:
+            nm, ind, st = func_stack.pop()
+            funcs.append((nm, ind, st, len(mlines) - 1))
+
+        def func_for_line(li):
+            for nm, ind, st, en in funcs:
+                if st <= li <= en:
+                    return (nm, ind, st, en)
+            return None
+
+        # per-function checks
+        for nm, ind, st, en in funcs:
+            body = "\n".join(mlines[st:en+1])
+            body_lines = list(range(st, en+1))
+            has_move_and_slide = re.search(r'\bmove_and_slide\s*\(', body) is not None
+            # No velocity * delta before move_and_slide() (Godot 4: move_and_slide uses velocity+delta internally)
+            if has_move_and_slide:
+                for li in body_lines:
+                    s = mlines[li].strip()
+                    # velocity *= delta or velocity = velocity * delta / velocity.x = ... * delta
+                    if re.match(r'^velocity\s*(?:\*=|=)\s*.*\bdelta\b', s) or re.match(r'^velocity\.[xyz]\s*(?:\*=|=)\s*.*\bdelta\b', s):
+                        _add_problem(problems, rel, li+1, "gd-velocity-times-delta", nm,
+                                     "in Godot 4 do not multiply velocity by delta before move_and_slide(); set velocity in units/sec and let move_and_slide() apply delta", "movement")
+                    if re.search(r'\bmove_and_slide\s*\(\s*velocity\b', s):
+                        # Godot 3 style call is ok in Godot 3 but the delta-multiplication is the issue; flag only if delta also multiplied nearby
+                        pass
+            # Movement must be in _physics_process (not _process)
+            if nm == '_process':
+                for li in body_lines:
+                    s = mlines[li].strip()
+                    if re.search(r'\bmove_and_slide\s*\(', s):
+                        _add_problem(problems, rel, li+1, "gd-movement-in-process", nm,
+                                     "move_and_slide() must be called in _physics_process, not _process", "movement")
+                    if re.match(r'^(?:velocity|linear_velocity)\b', s) and ('=' in s):
+                        # velocity assignment in _process is suspicious when paired with physics movement
+                        # only flag if move_and_slide also present or it's a clear movement write
+                        if has_move_and_slide or re.search(r'\bmove_and_slide\s*\(', body):
+                            _add_problem(problems, rel, li+1, "gd-movement-in-process", nm,
+                                         "movement velocity should be updated in _physics_process, not _process", "movement")
+            # No position += for gameplay movement
+            for li in body_lines:
+                s = mlines[li].strip()
+                if re.match(r'^(?:global_position|position)\s*[\+\-]=', s) or re.match(r'^(?:global_position|position)\s*=\s*(?:global_position|position)\s*[\+\-]', s):
+                    # allow in editor/tool scripts? conservative: flag; tests can allow-list
+                    _add_problem(problems, rel, li+1, "gd-position-direct-move", nm,
+                                 "avoid direct position/global_position movement for gameplay; use velocity + move_and_slide() (or move_and_collide) in _physics_process", "movement")
+            # jump without is_on_floor() guard
+            for li in body_lines:
+                s = mlines[li].strip()
+                raw = lines[li]
+                if re.search(r'\bis_action_just_pressed\s*\(', s) and re.search(r'["\']jump["\']', raw):
+                    # check same line or same if condition block for is_on_floor()
+                    cond_context = s
+                    if li > st:
+                        cond_context = mlines[li-1].strip() + " " + cond_context
+                    if not re.search(r'\bis_on_floor\s*\(', cond_context):
+                        window = "\n".join(mlines[max(st, li-1):min(en+1, li+3)])
+                        if not re.search(r'\bis_on_floor\s*\(', window):
+                            _add_problem(problems, rel, li+1, "gd-jump-no-floor-guard", nm,
+                                         "jump input should be guarded by is_on_floor() (e.g. if is_on_floor() and Input.is_action_just_pressed(\"jump\"))", "movement")
+
+        # @export @onready on same variable
+        for i, raw in enumerate(lines):
+            stripped = raw.strip()
+            # Godot 4: @export @onready var ... or @onready @export
+            if re.search(r'@export\b.*@onready\b|@onready\b.*@export\b', stripped):
+                _add_problem(problems, rel, i+1, "gd-export-onready-conflict", "var",
+                             "do not combine @export and @onready on the same variable; choose one", "gdscript")
+            # Godot 3 style: export onready var
+            if re.match(r'^(?:export\s+onready|onready\s+export)\b', stripped):
+                _add_problem(problems, rel, i+1, "gd-export-onready-conflict", "var",
+                             "do not combine export and onready on the same variable; choose one", "gdscript")
+        # also handle stacked annotations across lines
+        for i, raw in enumerate(mlines):
+            stripped = raw.strip()
+            if stripped.startswith('@export') or stripped.startswith('@onready'):
+                # look at next non-empty line
+                j = i + 1
+                while j < len(mlines) and not mlines[j].strip():
+                    j += 1
+                if j < len(mlines):
+                    nxt = mlines[j].strip()
+                    if (stripped.startswith('@export') and nxt.startswith('@onready')) or (stripped.startswith('@onready') and nxt.startswith('@export')):
+                        _add_problem(problems, rel, i+1, "gd-export-onready-conflict", "var",
+                                     "do not combine @export and @onready on the same variable; choose one", "gdscript")
+            # @export node var without type hint (Godot 4) - untyped exports are fragile/null
+            m = re.match(r'^@export(?:\([^)]*\))?\s+var\s+([A-Za-z_]\w*)\s*$', stripped)
+            if m:
+                _add_problem(problems, rel, i+1, "gd-export-no-type", m.group(1),
+                             "exported variable must have a type hint (e.g. @export var x: Node2D)", "gdscript-types")
+            # assert() with side effects (assignment) - stripped in exported builds
+            if re.search(r'\bassert\s*\(', stripped):
+                inner = stripped
+                # crude: assignment inside assert that's not comparison
+                if re.search(r'[^=!<>]=[^=]', inner) and not re.search(r'==|!=|<=|>=|:=', inner.split('assert',1)[-1]):
+                    _add_problem(problems, rel, i+1, "gd-assert-side-effect", "assert",
+                                 "do not use assert() for side effects; assert() is removed in exported builds", "gdscript")
+        # Never change disabled/monitoring inside physics signal handlers
+        for nm, ind, st, en in funcs:
+            if re.match(r'^_on_.*(body|area)_(entered|exited)$', nm) or re.match(r'^_on_body_entered$|^_on_area_entered$|^_on_body_exited$|^_on_area_exited$', nm):
+                for li in range(st, en+1):
+                    s = mlines[li].strip()
+                    if re.search(r'\b(?:disabled|monitoring|monitorable)\s*=', s):
+                        _add_problem(problems, rel, li+1, "gd-physics-callback-prop-write", nm,
+                                     "do not change disabled/monitoring/monitorable inside physics signal handlers; use set_deferred() or defer the change", "godot-physics")
+
+        # Engine callbacks must match exact signature (Godot 4)
+        sigs = {"_ready": 0, "_process": 1, "_physics_process": 1, "_input": 1, "_unhandled_input": 1, "_unhandled_key_input": 1, "_draw": 0, "_enter_tree": 0, "_exit_tree": 0}
+        for nm, ind, st, en in funcs:
+            if nm in sigs:
+                def_line = mlines[st].strip()
+                margs = re.search(r'func\s+' + re.escape(nm) + r'\s*\(([^)]*)\)', def_line)
+                if margs:
+                    args = margs.group(1).strip()
+                    argc = 0 if not args else len([a for a in args.split(',') if a.strip()])
+                    if argc != sigs[nm]:
+                        _add_problem(problems, rel, st+1, "gd-callback-signature", nm,
+                                     f"{nm}() must take exactly {sigs[nm]} argument(s) in Godot 4", "gdscript")
+
+        # @onready only in Node subclasses (heuristic: extends RefCounted/Resource/Object)
+        extends_m = re.search(r'^\s*extends\s+([A-Za-z_]\w*)', masked, flags=re.M)
+        extends_name = extends_m.group(1) if extends_m else ""
+        if extends_name in ("RefCounted", "Resource", "Object"):
+            for i, raw in enumerate(mlines):
+                if raw.strip().startswith('@onready'):
+                    _add_problem(problems, rel, i+1, "gd-onready-non-node", extends_name,
+                                 "@onready requires a Node subclass; RefCounted/Resource/Object have no _ready lifecycle", "gdscript")
+
+        # No method named after engine method (silent no-op)
+        engine_methods = {"queue_free","free","duplicate","get_class","is_class","get_parent","get_node","add_child","remove_child"}
+        for nm, ind, st, en in funcs:
+            if nm in engine_methods:
+                _add_problem(problems, rel, st+1, "gd-engine-method-override", nm,
+                             f"defining {nm}() shadows an engine method and will not be called by the engine as expected", "gdscript")
+
+        # C-style ?: ternary (not valid in GDScript)
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            if '?' in s and ':' in s and not s.startswith('#'):
+                # avoid ternary-like in strings masked already; simple heuristic
+                if re.search(r'\b\w.+\?\s*.+\s*:\s*.+', s) and not re.search(r'^\s*(?:if|elif|while|for|match)\b', s):
+                    # GDScript uses "a if cond else b" not "cond ? a : b"
+                    if re.search(r'\)\s*\?|[^<>=!]\?\s*[^?.]', s):
+                        _add_problem(problems, rel, i+1, "gd-no-c-ternary", "?:",
+                                     "GDScript has no C-style ?: ternary; use 'a if cond else b'", "gdscript")
+
+        # := must not infer from Variant sources
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            m = re.match(r'^(?:var|const)\s+([A-Za-z_]\w*)\s*:=\s*(.+)$', s)
+            if m:
+                rhs = m.group(2).strip()
+                if re.search(r'\bget_meta\s*\(|\bget_node\s*\(.*\)\.get\s*\(', rhs) or re.search(r'\[[^\]]+\]\s*$', rhs) or re.search(r'\.get\s*\([^)]*\)\s*$', rhs):
+                    # dict["k"], get_meta(), .get() on Variant-y things
+                    _add_problem(problems, rel, i+1, "gd-variant-infer", m.group(1),
+                                 "do not infer type with := from a Variant source (dict index/get_meta/get); use an explicit type", "gdscript-types")
+
+        # Typed array assignment from engine must use .assign()
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            m = re.match(r'^(?:var|const)\s+[A-Za-z_]\w*\s*:\s*Array\[[^\]]+\]\s*=\s*(.+)$', s)
+            if m:
+                rhs = m.group(1)
+                if re.search(r'\bget_nodes_in_group\s*\(|\bget_children\s*\(|\bget_overlapping_bodies\s*\(|\bget_overlapping_areas\s*\(', rhs):
+                    _add_problem(problems, rel, i+1, "gd-typed-array-assign", "Array[T]",
+                                 "engine returns Array[Node]; use .assign() or Array(...).assign(...) for typed arrays", "gdscript-types")
+
+        # No String.to_int() on untrusted input without is_valid_int() guard (heuristic)
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            if re.search(r'\.to_int\s*\(', s):
+                # check if same function contains is_valid_int guard
+                fn = func_for_line(i)
+                if fn:
+                    _, _, st, en = fn
+                    window = "\n".join(mlines[st:en+1])
+                    if not re.search(r'\bis_valid_int\s*\(', window):
+                        _add_problem(problems, rel, i+1, "gd-unsafe-to-int", "to_int",
+                                     "guard to_int() with is_valid_int() for untrusted input; to_int() silently drops non-digits", "gdscript")
+
+        # Removing from container inside for loop skips items
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            mfor = re.match(r'^for\s+([A-Za-z_]\w*)\s+in\s+([A-Za-z_][\w\.\[\]]*)\s*:', s)
+            if mfor:
+                itname = mfor.group(2).split('.')[0].split('[')[0]
+                indent = len(raw) - len(raw.lstrip(' \t'))
+                for j in range(i+1, len(mlines)):
+                    sj = mlines[j].strip()
+                    if not sj:
+                        continue
+                    indj = len(mlines[j]) - len(mlines[j].lstrip(' \t'))
+                    if indj <= indent:
+                        break
+                    if re.search(r'\b' + re.escape(itname) + r'\.(?:remove_at|erase|pop_front|pop_back|remove)\s*\(', sj):
+                        _add_problem(problems, rel, j+1, "gd-mutate-iterated-container", itname,
+                                     "do not remove from a container while iterating it; iterate a copy or iterate backwards by index", "gdscript")
+                        break
+
+        # Float == almost never true after arithmetic
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            if re.search(r'\b(?:float|real|double)\b', s.lower()):
+                pass
+            # flag ==/!= between float-y expressions (heuristic: contains decimal or delta/math ops)
+            m = re.search(r'([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(==|!=)\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d+\.\d+)', s)
+            if m and not re.search(r'\bis_equal_approx\s*\(', s):
+                left, op, right = m.group(1), m.group(2), m.group(3)
+                if re.search(r'(delta|time|position|velocity|speed|angle|rotation|scale|health|progress|timer)', left + ' ' + right, re.I) or '.' in right:
+                    _add_problem(problems, rel, i+1, "gd-float-equality", op,
+                                 "use is_equal_approx() / abs(a-b) < epsilon for float comparisons", "numeric")
+
+        # Setter must not recursively reassign its own property
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            m = re.match(r'^(?:@export\s+)?var\s+([A-Za-z_]\w*)\b.*\bset\s*\(\s*([A-Za-z_]\w*)\s*\)\s*:', s)
+            if m:
+                prop = m.group(1)
+                indent = len(raw) - len(raw.lstrip(' \t'))
+                for j in range(i+1, len(mlines)):
+                    sj = mlines[j].strip()
+                    if not sj:
+                        continue
+                    indj = len(mlines[j]) - len(mlines[j].lstrip(' \t'))
+                    if indj <= indent:
+                        break
+                    if re.match(r'^' + re.escape(prop) + r'\s*=', sj):
+                        _add_problem(problems, rel, j+1, "gd-setter-recursion", prop,
+                                     "setter reassigns its own property, causing infinite recursion; assign to a backing field", "gdscript")
+                        break
+
+        # await does not move work to thread (narrow heuristic)
+        for i, raw in enumerate(mlines):
+            s = raw.strip()
+            if re.search(r'\bawait\b', s) and re.search(r'\b(load_heavy|generate_world|compute|process_data|heavy)\w*\s*\(', s, re.I):
+                if not re.search(r'\bThread\b|WorkerThreadPool', "\n".join(mlines)):
+                    _add_problem(problems, rel, i+1, "gd-await-not-thread", "await",
+                                 "await does not move work to a thread; use WorkerThreadPool/Thread for heavy work", "perf")
+    return problems
+
+
+def _gdscript_perf(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src_text = _read_text(p)
+        masked = _mask_python_like(src_text)
+        lines = src_text.splitlines()
+        mlines = masked.splitlines()
+
+        # collect per-frame function ranges (_process/_physics_process)
+        frame_ranges = []
+        func_stack = []  # (name, indent, start)
+        for i, raw in enumerate(mlines):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            mfunc = re.match(r'^(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(', stripped)
+            if mfunc:
+                # close any funcs at same or greater indent
+                while func_stack and indent <= func_stack[-1][1]:
+                    nm, ind, st = func_stack.pop()
+                    if nm in ('_process', '_physics_process'):
+                        frame_ranges.append((st, i-1, nm))
+                func_stack.append((mfunc.group(1), indent, i))
+        while func_stack:
+            nm, ind, st = func_stack.pop()
+            if nm in ('_process', '_physics_process'):
+                frame_ranges.append((st, len(mlines)-1, nm))
+
+        def in_frame(li):
+            for st, en, nm in frame_ranges:
+                if st < li <= en:
+                    return nm
+            return None
+
+        for i, raw in enumerate(mlines):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            indent = len(raw) - len(raw.lstrip(' \t'))
+            lineno = i + 1
+            frame = in_frame(i)
+
+            if frame:
+                # 1. print / string formatting in per-frame
+                if re.search(r'\b(?:print|prints|printraw|print_debug|printerr)\s*\(', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-print", frame,
+                                 "do not print in per-frame callbacks; remove or throttle behind a debug flag", "perf")
+                # string formatting % or .format( (heuristic)
+                if re.search(r'"\s*%\s*[^\s=]|\bString\s*\(', stripped) or re.search(r'\.format\s*\(', stripped):
+                    # avoid false positives on simple cases? keep narrow
+                    if re.search(r'"\s*%', stripped) or re.search(r'\.format\s*\(', stripped):
+                        _add_problem(problems, rel, lineno, "gd-process-no-print", frame,
+                                     "avoid per-frame string formatting/allocation; precompute or throttle", "perf")
+
+                # 2. get_node / $NodePath
+                if re.search(r'\bget_node(?:_or_null)?\s*\(', stripped) or re.search(r'(?<!["\'])\$[A-Za-z_/"%]', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-get-node", frame,
+                                 "cache node lookups in @onready instead of per-frame get_node/$", "perf")
+
+                # 3. is_instance_valid()
+                if re.search(r'\bis_instance_valid\s*\(', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-is-instance-valid", frame,
+                                 "avoid per-frame is_instance_valid(); track validity via signals/lifecycle", "perf")
+
+                # 6. emit
+                if re.search(r'\bemit_signal\s*\(|\.emit\s*\(', stripped):
+                    _add_problem(problems, rel, lineno, "gd-process-no-emit", frame,
+                                 "avoid emitting signals every frame; throttle or switch to polling", "perf")
+
+            # 7. class-scope/top-level load() (prefer preload)
+            if indent == 0 and frame is None:
+                # top-level load() assignment/use
+                if re.search(r'(?<!pre)\bload\s*\(', stripped) and not re.search(r'^\s*func\b', stripped):
+                    # skip if inside a comment-like? masked already
+                    _add_problem(problems, rel, lineno, "gd-prefer-preload", "load",
+                                 "use preload() for class-scope resources; load() is runtime lookup", "perf")
+
+            # 4. hotpath prefer int vectors (narrow heuristic)
+            # flag Vector2/Vector3 in contexts with grid/cell/tile/map/floor/round variable names
+            if re.search(r'\bVector[23]\s*\(', stripped):
+                if re.search(r'\b(?:grid|cell|tile|map|coord|coords|index|idx|chunk|block)\w*\b', stripped, re.I):
+                    _add_problem(problems, rel, lineno, "gd-hotpath-prefer-int-vectors", "Vector",
+                                 "prefer Vector2i/Vector3i for grid/cell integer math (30-40% faster)", "perf")
+
+            # 5. generic Array for numeric buffers (narrow heuristic)
+            m = re.match(r'^(?:@export\s+)?(?:var|const)\s+([A-Za-z_]\w*)\s*:\s*Array\b(?!\[)', stripped)
+            if m:
+                name = m.group(1)
+                if re.search(r'(?:buffer|points|vertices|values|numbers|floats|ints|indices|data|samples|coords|positions)\b', name, re.I):
+                    _add_problem(problems, rel, lineno, "gd-hotpath-prefer-packed-array", name,
+                                 "prefer a Packed*Array for numeric buffers to avoid Variant boxing", "perf")
+
+    return problems
 
 def _gdscript_untyped(root, files):
     problems = []
@@ -1661,70 +2897,144 @@ def _gdscript_naming(root, files):
         src = _read_text(p)
         masked = _mask_python_like(src)
         lines = masked.splitlines()
-        # determine top-level (indent 0) vs inside func
+
+        # file name: snake_case
+        stem = p.stem
+        if stem and not re.fullmatch(r'[a-z][a-z0-9_]*|[a-z][a-z0-9_]*[a-z0-9]', stem):
+            # allow common Godot names? keep conservative: only flag obvious non-snake_case
+            if re.search(r'[A-Z]', stem) or re.search(r'-', stem):
+                _add_problem(problems, rel, 1, "naming", p.name,
+                             "GDScript file name must be snake_case (e.g. yaml_parser.gd)", "naming")
+
         func_indent = None
-        for i, line in enumerate(lines, 1):
-            raw = line
+        for i, raw in enumerate(lines, 1):
             stripped = raw.strip()
             if not stripped:
                 continue
             indent = len(raw) - len(raw.lstrip(' \t'))
-            mfunc = re.match(r'^(\s*(?:static\s+)?)func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', stripped)
-            if indent == 0:
-                func_indent = None
-            if mfunc and indent == 0 or (mfunc and func_indent is None):
-                # top-level func
-                params = mfunc.group(3)
-                for param in _split_params(params):
-                    param=param.strip()
-                    if not param: continue
-                    pm = re.match(r'^(?:\.\.\.)?([A-Za-z_]\w*)', param)
-                    if pm:
-                        pname=pm.group(1)
-                        if not _is_camel(pname):
-                            _add_problem(problems, rel, i, "naming", pname, "local variable/parameter must be camelCase starting with a lowercase letter", "naming")
-                func_indent = indent
+
+            # class_name: PascalCase
+            m = re.match(r'^class_name\s+([A-Za-z_]\w*)\b', stripped)
+            if m:
+                name = m.group(1)
+                if not _is_pascal(name):
+                    _add_problem(problems, rel, i, "naming", name, "class_name must be PascalCase", "naming")
                 continue
-            # detect end of function by dedent
-            if func_indent is not None and indent <= func_indent and not stripped.startswith('#'):
-                # new top-level block
-                if mfunc:
-                    pass
+
+            # enum name and members
+            m = re.match(r'^enum\s+([A-Za-z_]\w*)\s*\{?(.*)$', stripped)
+            if m:
+                ename = m.group(1)
+                if not _is_pascal(ename):
+                    _add_problem(problems, rel, i, "naming", ename, "enum name must be PascalCase", "naming")
+                # members on same line
+                rest = m.group(2)
+                # collect until closing brace
+                enum_text = rest
+                if '{' in stripped and '}' not in stripped:
+                    for j in range(i, min(i+20, len(lines))):
+                        enum_text += " " + lines[j].strip()
+                        if '}' in lines[j]:
+                            break
+                for mm in re.finditer(r'\b([A-Za-z_]\w*)\b\s*(?==|,|})', enum_text):
+                    member = mm.group(1)
+                    if member == ename:
+                        continue
+                    if member and not _is_const_name(member):
+                        _add_problem(problems, rel, i, "naming", member, "enum member must be CONSTANT_CASE", "naming")
+                continue
+
+            # signal: snake_case (past tense heuristic conservative - only enforce snake_case)
+            m = re.match(r'^signal\s+([A-Za-z_]\w*)\b', stripped)
+            if m:
+                name = m.group(1)
+                if not re.fullmatch(r'[a-z_][a-z0-9_]*', name) or re.search(r'[A-Z]', name):
+                    _add_problem(problems, rel, i, "naming", name, "signal name must be snake_case", "naming")
+                continue
+
+            # function
+            mfunc = re.match(r'^(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', stripped)
+            if mfunc:
+                fname = mfunc.group(1)
+                # allow built-in callbacks like _ready, _process, _physics_process, _init
+                if fname.startswith('_'):
+                    check_name = fname[1:] if len(fname) > 1 else fname
+                    if check_name and not re.fullmatch(r'[a-z_][a-z0-9_]*', fname):
+                        _add_problem(problems, rel, i, "naming", fname, "function name must be snake_case", "naming")
                 else:
+                    if not re.fullmatch(r'[a-z][a-z0-9_]*', fname):
+                        _add_problem(problems, rel, i, "naming", fname, "function name must be snake_case", "naming")
+                # params: snake_case
+                for param in _split_params(mfunc.group(2)):
+                    param = param.strip()
+                    if not param:
+                        continue
+                    # skip typed defaults noise
+                    pm = re.match(r'^(?:\.\.\.)?\s*([A-Za-z_]\w*)', param)
+                    if not pm:
+                        continue
+                    pname = pm.group(1)
+                    if pname in {"self"}:
+                        continue
+                    if pname.startswith('_'):
+                        ok = re.fullmatch(r'_[a-z0-9_]*', pname) is not None
+                    else:
+                        ok = re.fullmatch(r'[a-z][a-z0-9_]*', pname) is not None
+                    if not ok:
+                        _add_problem(problems, rel, i, "naming", pname, "parameter name must be snake_case", "naming")
+                if indent == 0:
+                    func_indent = 0
+                elif func_indent is None:
+                    func_indent = indent
+                continue
+
+            # track leaving top-level func by indent
+            if func_indent is not None and indent <= func_indent and not stripped.startswith(('var ', 'const ', 'func ', 'signal ', '@', '#')):
+                # a top-level-ish line; rough heuristic
+                if indent == 0:
                     func_indent = None
+
             # top-level const/var
-            m = re.match(r'^(?:@(?:[A-Za-z_]\w*(?:\([^)]*\))?)\s+)*(?:static\s+)?(const|var)\s+([A-Za-z_]\w*)\b', stripped)
-            if m and (func_indent is None or indent == 0):
-                kind, name = m.group(1), m.group(2)
-                if kind == 'const':
+            m = re.match(r'^(?:@(?:export|onready|export_range|export_group|export_subgroup|export_color_no_alpha|export_multiline|export_node_path|export_flags|export_enum|export_file|export_dir|export_global_file|export_global_dir|export_placeholder|export_exp_easing)(?:\([^)]*\))?\s+)*(?:static\s+)?(const|var)\s+([A-Za-z_]\w*)\b', stripped)
+            if m and indent == 0:
+                decl, name = m.group(1), m.group(2)
+                if decl == 'const':
                     if not _is_const_name(name):
-                        _add_problem(problems, rel, i, "naming", name, "constant name must be ALL_CAPS", "naming")
+                        _add_problem(problems, rel, i, "naming", name, "constant name must be CONSTANT_CASE", "naming")
                 else:
-                    # global var at top-level: PascalCase, not all caps unless constant
-                    if _is_const_name(name):
-                        _add_problem(problems, rel, i, "naming", name, "global variable must not be ALL_CAPS unless it is a constant", "naming")
-                    elif not _is_pascal(name):
-                        _add_problem(problems, rel, i, "naming", name, "global variable must start with a capital letter (PascalCase)", "naming")
+                    if name.startswith('_'):
+                        if not re.fullmatch(r'_[a-z][a-z0-9_]*|_[a-z0-9_]*', name):
+                            _add_problem(problems, rel, i, "naming", name, "private member name must be _snake_case", "naming")
+                    else:
+                        if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+                            _add_problem(problems, rel, i, "naming", name, "variable name must be snake_case", "naming")
                 continue
-            # local var inside func
-            if func_indent is not None and indent > func_indent:
+
+            # local var/const inside func
+            if func_indent is not None and indent > 0:
                 m = re.match(r'^(?:var|const)\s+([A-Za-z_]\w*)\b', stripped)
                 if m:
                     name = m.group(1)
-                    # local/const inside func: prompt says local rule for locals; constants? treat const as constant naming
-                    # but "constant = GDScript const..." says const names ALL_CAPS
                     if stripped.startswith('const '):
                         if not _is_const_name(name):
-                            _add_problem(problems, rel, i, "naming", name, "constant name must be ALL_CAPS", "naming")
+                            _add_problem(problems, rel, i, "naming", name, "constant name must be CONSTANT_CASE", "naming")
                     else:
-                        if not _is_camel(name):
-                            _add_problem(problems, rel, i, "naming", name, "local variable must be camelCase starting with a lowercase letter", "naming")
-                # for loop var
+                        if name.startswith('_'):
+                            if not re.fullmatch(r'_[a-z][a-z0-9_]*|_[a-z0-9_]*', name):
+                                _add_problem(problems, rel, i, "naming", name, "variable name must be snake_case", "naming")
+                        else:
+                            if not re.fullmatch(r'[a-z][a-z0-9_]*', name):
+                                _add_problem(problems, rel, i, "naming", name, "variable name must be snake_case", "naming")
+                    continue
                 m = re.match(r'^for\s+([A-Za-z_]\w*)\b', stripped)
                 if m:
-                    name=m.group(1)
-                    if not _is_camel(name):
-                        _add_problem(problems, rel, i, "naming", name, "local variable must be camelCase starting with a lowercase letter", "naming")
+                    name = m.group(1)
+                    if not re.fullmatch(r'[a-z][a-z0-9_]*|_[a-z][a-z0-9_]*', name):
+                        _add_problem(problems, rel, i, "naming", name, "loop variable name must be snake_case", "naming")
+                    continue
+
+        # Node name PascalCase - where detectable in scene-like assignments? conservative: skip (hard to detect reliably in .gd)
+
     return problems
 
 def _c_like_naming(root, files, kind):
@@ -3503,6 +4813,169 @@ def baseline_snapshot(root):
         pass
     return snap
 
+def _tautological_assertions(root, files):
+    problems = []
+    seen = set()
+    def _seen_add(rel, line, kind, name):
+        k=(rel,line,kind,name)
+        if k in seen: return True
+        seen.add(k); return False
+    for p in files:
+        rel = _rel(root, p)
+        if not _is_test_file(rel):
+            continue
+        src = _read_text(p)
+        suf = p.suffix.lower()
+        if suf == ".py":
+            # richer static test-quality checks (hollow/no-assertion/sleep). Dedupe with legacy checks below.
+            try:
+                from glance import test_quality as _tq
+                for tp in _tq.analyze_python_test(rel, src):
+                    key=(tp.get('file'), tp.get('line'), tp.get('kind'), tp.get('name'))
+                    if key in seen: continue
+                    seen.add(key)
+                    problems.append(tp)
+            except Exception:
+                pass
+            try:
+                tree = ast.parse(src)
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    test = node.test
+                    # assert True / assert False (tautological pass)
+                    if isinstance(test, ast.Constant) and test.value is True:
+                        if not _seen_add(rel, node.lineno, "tautological-assertion", "assert"):
+                            _add_problem(problems, rel, node.lineno, "tautological-assertion", "assert",
+                                         "assertion is always true and proves nothing", "tests")
+                    # assert X == X / assert X is X
+                    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+                        left = test.left
+                        right = test.comparators[0]
+                        op = test.ops[0]
+                        if isinstance(op, (ast.Eq, ast.Is)):
+                            if isinstance(left, ast.Constant) and isinstance(right, ast.Constant) and left.value == right.value:
+                                if not _seen_add(rel, node.lineno, "tautological-assertion", "assert"):
+                                    _add_problem(problems, rel, node.lineno, "tautological-assertion", "assert",
+                                                 "assertion compares a constant to itself and proves nothing", "tests")
+                            elif isinstance(left, ast.Name) and isinstance(right, ast.Name) and left.id == right.id:
+                                if not _seen_add(rel, node.lineno, "tautological-assertion", "assert"):
+                                    _add_problem(problems, rel, node.lineno, "tautological-assertion", "assert",
+                                                 "assertion compares a name to itself and proves nothing", "tests")
+                elif isinstance(node, ast.Call):
+                    f = node.func
+                    fname = None
+                    if isinstance(f, ast.Attribute):
+                        fname = f.attr
+                    elif isinstance(f, ast.Name):
+                        fname = f.id
+                    if fname in ("assertTrue", "assert_"):
+                        if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is True:
+                            if not _seen_add(rel, node.lineno, "tautological-assertion", fname):
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                             "assertion is always true and proves nothing", "tests")
+                    if fname == "assertFalse":
+                        if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value is False:
+                            if not _seen_add(rel, node.lineno, "tautological-assertion", fname):
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                             "assertion is always false in a tautological way and proves nothing", "tests")
+                    if fname in ("assertEqual", "assertEquals", "assertIs"):
+                        if len(node.args) >= 2:
+                            a, b = node.args[0], node.args[1]
+                            if isinstance(a, ast.Constant) and isinstance(b, ast.Constant) and a.value == b.value:
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                             "assertion compares a constant to itself and proves nothing", "tests")
+                            elif isinstance(a, ast.Name) and isinstance(b, ast.Name) and a.id == b.id:
+                                _add_problem(problems, rel, node.lineno, "tautological-assertion", fname,
+                                             "assertion compares a name to itself and proves nothing", "tests")
+        elif suf in (".js", ".mjs", ".ts", ".tsx"):
+            lines = src.splitlines()
+            for i, line in enumerate(lines, 1):
+                s = line.strip()
+                # expect(true).toBe(true) / expect(false).toBe(false) / expect(1).toBe(1)
+                m = re.search(r'\bexpect\s*\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:[^"\\])*"|\'(?:[^\'\\])*\')\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:[^"\\])*"|\'(?:[^\'\\])*\')\s*\)', s)
+                if m and m.group(1) == m.group(2):
+                    _add_problem(problems, rel, i, "tautological-assertion", "expect",
+                                 "assertion compares a constant to itself and proves nothing", "tests")
+                # expect(x).toBe(x)
+                m2 = re.search(r'\bexpect\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\.(?:toBe|toEqual|toStrictEqual)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)', s)
+                if m2 and m2.group(1) == m2.group(2):
+                    _add_problem(problems, rel, i, "tautological-assertion", "expect",
+                                 "assertion compares a name to itself and proves nothing", "tests")
+                # assert(true) / assert.ok(true)
+                m3 = re.search(r'\bassert(?:\.ok)?\s*\(\s*true\s*[\),]', s)
+                if m3:
+                    _add_problem(problems, rel, i, "tautological-assertion", "assert",
+                                 "assertion is always true and proves nothing", "tests")
+        elif suf == ".rs":
+            for i, line in enumerate(src.splitlines(), 1):
+                s = line.strip()
+                if re.search(r'\bassert!\s*\(\s*true\s*\)', s):
+                    _add_problem(problems, rel, i, "tautological-assertion", "assert",
+                                 "assertion is always true and proves nothing", "tests")
+                m = re.search(r'\bassert_eq!\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)', s)
+                if m and m.group(1).strip() == m.group(2).strip():
+                    _add_problem(problems, rel, i, "tautological-assertion", "assert_eq",
+                                 "assertion compares a value to itself and proves nothing", "tests")
+    return problems
+
+def _count_assertions_text(path, text):
+    """Count test assertions in source text (heuristic, low false positive)."""
+    suf = pathlib.Path(path).suffix.lower()
+    if not text:
+        return 0
+    if suf == ".py":
+        try:
+            tree = ast.parse(text)
+        except Exception:
+            # fallback: count 'assert ' lines
+            return sum(1 for ln in text.splitlines() if ln.lstrip().startswith("assert ") or ln.lstrip().startswith("assert("))
+        n = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                n += 1
+            elif isinstance(node, ast.Call):
+                f = node.func
+                name = None
+                if isinstance(f, ast.Attribute) and f.attr.startswith("assert"):
+                    name = f.attr
+                elif isinstance(f, ast.Name) and f.id.startswith("assert"):
+                    name = f.id
+                if name:
+                    n += 1
+        return n
+    # JS/TS/Jest/Vitest/Mocha
+    if suf in (".js", ".mjs", ".ts", ".tsx"):
+        pats = [
+            r'\bexpect\s*\(',
+            r'\bassert\s*[\.\(]',
+            r'\bassert(?:Equal|NotEqual|StrictEqual|NotStrictEqual|DeepEqual|NotDeepEqual|True|False|Throws|Rejects|Match|Ok|Fail)\s*\(',
+        ]
+        return sum(len(re.findall(p, text)) for p in pats)
+    # Rust
+    if suf == ".rs":
+        return len(re.findall(r'\bassert(?:_eq|_ne|_matches)?!\s*\(', text))
+    # Go
+    if suf == ".go":
+        return len(re.findall(r'\b(?:t|b)\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|\bassert\.', text))
+    # generic fallback
+    return len(re.findall(r'\bassert\b', text))
+
+def assertion_delta(old_source, new_source, path):
+    """Return problems when test assertion count drops to 0 from >0."""
+    problems = []
+    try:
+        rel = str(path)
+    except Exception:
+        rel = "<unknown>"
+    old_n = _count_assertions_text(rel, old_source or "")
+    new_n = _count_assertions_text(rel, new_source or "")
+    if old_n > 0 and new_n == 0:
+        problems.append({"file": rel, "line": 1, "kind": "deleted-test-assertions", "name": "<assertions>",
+                         "what": f"test assertions dropped from {old_n} to 0; do not delete or gut tests", "tool": "ast-assertions"})
+    return problems
+
 def baseline_problems(root, baseline):
     problems=[]
     if not isinstance(baseline, dict):
@@ -3693,6 +5166,64 @@ def _py_in_lock(node, parents):
             return cur
     return None
 
+def _py_security(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        try:
+            tree = ast.parse(src)
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            # bare except
+            if isinstance(node, ast.Try):
+                for h in node.handlers:
+                    if h.type is None:
+                        _add_problem(problems, rel, h.lineno, "bare-except", "except",
+                                     "bare except catches everything; catch a specific exception", "error")
+            if isinstance(node, ast.Call):
+                f = node.func
+                # eval/exec
+                if isinstance(f, ast.Name) and f.id in {"eval", "exec"}:
+                    _add_problem(problems, rel, node.lineno, "unsafe-eval", f.id,
+                                 f"{f.id}() executes arbitrary code; avoid or use a safe alternative", "security")
+                # os.system
+                if isinstance(f, ast.Attribute) and f.attr == "system" and isinstance(f.value, ast.Name) and f.value.id == "os":
+                    _add_problem(problems, rel, node.lineno, "shell-injection", "os.system",
+                                 "os.system() invokes a shell; use subprocess with a list and shell=False", "security")
+                # subprocess with shell=True
+                if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "subprocess":
+                    if f.attr in {"run", "call", "check_call", "check_output", "Popen"}:
+                        for kw in node.keywords:
+                            if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                                _add_problem(problems, rel, node.lineno, "shell-injection", f.attr,
+                                             "shell=True enables shell injection; pass args as a list with shell=False", "security")
+                # unsafe deserialize
+                if isinstance(f, ast.Attribute) and f.attr in {"load", "loads"} and isinstance(f.value, ast.Name):
+                    if f.value.id in {"pickle", "marshal", "dill", "shelve"}:
+                        _add_problem(problems, rel, node.lineno, "unsafe-deserialize", f"{f.value.id}.{f.attr}",
+                                     f"{f.value.id}.{f.attr}() can execute arbitrary code on untrusted data", "security")
+                # yaml.load without SafeLoader
+                if isinstance(f, ast.Attribute) and f.attr == "load" and isinstance(f.value, ast.Name) and f.value.id == "yaml":
+                    safe = False
+                    for kw in node.keywords:
+                        if kw.arg == "Loader":
+                            if isinstance(kw.value, ast.Attribute) and kw.value.attr in {"SafeLoader", "CSafeLoader"}:
+                                safe = True
+                            if isinstance(kw.value, ast.Name) and kw.value.id in {"SafeLoader", "CSafeLoader"}:
+                                safe = True
+                    if len(node.args) >= 2:
+                        a2 = node.args[1]
+                        if isinstance(a2, ast.Attribute) and a2.attr in {"SafeLoader", "CSafeLoader"}:
+                            safe = True
+                        if isinstance(a2, ast.Name) and a2.id in {"SafeLoader", "CSafeLoader"}:
+                            safe = True
+                    if not safe:
+                        _add_problem(problems, rel, node.lineno, "unsafe-deserialize", "yaml.load",
+                                     "yaml.load() without SafeLoader can execute arbitrary objects; use safe_load()", "security")
+    return problems
+
 def _py_round4(root, files):
     problems = []
     for p in files:
@@ -3771,6 +5302,63 @@ def _py_round4(root, files):
                     if empty:
                         _add_problem(problems, rel, h.lineno, "empty-catch", "except",
                                      "handle the error: log it, re-raise, or return explicitly", "control")
+
+        # log-and-swallow / silent-fallback
+        def _py_is_log_call(expr):
+            if not isinstance(expr, ast.Call):
+                return False
+            f = expr.func
+            if isinstance(f, ast.Name) and f.id in {"print"}:
+                return True
+            if isinstance(f, ast.Attribute) and f.attr in {"debug", "info", "warning", "warn", "error", "exception", "critical", "log", "trace", "print_exc", "print_exception", "print_stack"}:
+                return True
+            return False
+        def _py_is_bare_fallback_return(stmt):
+            if not isinstance(stmt, ast.Return):
+                return False
+            v = stmt.value
+            if v is None:
+                return True
+            if isinstance(v, ast.Constant) and v.value in (None, False, True, 0, "", 0.0):
+                return True
+            if isinstance(v, (ast.List, ast.Dict, ast.Set)) and len(v.elts if hasattr(v, "elts") else v.keys) == 0:
+                return True
+            if isinstance(v, ast.Tuple) and len(v.elts) == 0:
+                return True
+            # negative zero / simple numeric literals
+            if isinstance(v, ast.UnaryOp) and isinstance(v.op, (ast.UAdd, ast.USub)) and isinstance(v.operand, ast.Constant) and isinstance(v.operand.value, (int, float)):
+                return True
+            return False
+        def _py_name_used_in(node, name):
+            if not name:
+                return False
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name) and n.id == name:
+                    return True
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == name:
+                    return True
+            return False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                for h in node.handlers:
+                    body = h.body
+                    if not body:
+                        continue
+                    # skip empty-catch (already reported)
+                    if len(body) == 1 and isinstance(body[0], ast.Pass):
+                        continue
+                    if len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+                        continue
+                    # log-and-swallow: body is only log/print expr calls
+                    if all(isinstance(s, ast.Expr) and _py_is_log_call(s.value) for s in body):
+                        _add_problem(problems, rel, h.lineno, "log-and-swallow", "except",
+                                     "catch only logs the error; re-raise or return an explicit failure", "control")
+                        continue
+                    # silent-fallback: single bare literal return, caught name unused
+                    if len(body) == 1 and _py_is_bare_fallback_return(body[0]):
+                        if not _py_name_used_in(body[0], h.name):
+                            _add_problem(problems, rel, h.lineno, "silent-fallback", "except",
+                                         "catch returns a bare fallback and hides the error; re-raise or handle explicitly", "control")
 
         # mutable-default
         for node in ast.walk(tree):
@@ -4493,23 +6081,50 @@ def _c_like_round4(root, files, kind):
         for idx, line in enumerate(mlines):
             s = line.strip()
             # catch (...) { } or catch { }
-            m = re.match(r'^(?:}?\s*)?(?:catch|except)\b[^{]*\{(.*)$', s)
+            m = re.search(r'\b(?:catch|except)\b[^{]*\{(.*)$', s)
             if m:
                 # find block end
                 bend = block_end.get(idx)
-                # if on same line
+                body_lines = None
                 if bend == idx:
                     # empty body on same line: catch (...) { }
                     inner = s[s.find('{')+1:s.rfind('}')].strip()
                     if inner == '':
                         _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                    else:
+                        body_lines = [inner]
                 elif bend is not None:
                     body_lines = [mlines[k].strip() for k in range(idx+1, bend) if mlines[k].strip()]
                     if len(body_lines) == 0:
                         _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                        body_lines = None
                     elif len(body_lines) == 1 and body_lines[0] in {"pass", "Pass", "PASS"}:
                         _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                        body_lines = None
                     # comments were masked out, so "only comment" becomes empty; handled
+                if body_lines:
+                    def _is_log_stmt(stmt):
+                        stmt = stmt.rstrip(';').strip()
+                        return bool(re.match(r'^(?:console\.(?:log|error|warn|info|debug|trace)|(?:\w+\.)*(?:log|logger|logging)\.(?:log|error|warn|warning|info|debug|trace|exception|critical|fatal)|(?:log|logger|logging)\.(?:log|error|warn|warning|info|debug|trace|exception|critical|fatal)|print(?:ln|f|_r)?|printf|eprintln!|println!|dbg!|System\.(?:out|err)\.print(?:ln)?|e\.printStackTrace\(\)|traceback\.print_exc\(\))\s*\(', stmt))
+                    def _is_bare_fallback_return_stmt(stmt):
+                        stmt = stmt.strip()
+                        return bool(re.match(r'^return\s+(?:null|None|nil|undefined|false|true|0|0\.0|""|\'\'|``|\[\]|\{\}|\(\)|void\s+0)\s*;?$', stmt))
+                    # extract catch param name if any
+                    mname = re.search(r'\((?:[^()]*(?:\s+|\*))?([A-Za-z_]\w*)\s*(?::[^()]*)?\)\s*\{', s)
+                    if not mname:
+                        mname = re.search(r'\bcatch\s+([A-Za-z_]\w*)\s*\{', s)
+                    catch_name = mname.group(1) if mname else None
+                    has_control = any(re.search(r'\b(?:throw|raise|return|rethrow)\b|console\.(?:log|error)\?\?$', b) for b in body_lines)
+                    # log-and-swallow
+                    if (not has_control) and all(_is_log_stmt(b) for b in body_lines):
+                        _add_problem(problems, rel, idx+1, "log-and-swallow", "catch",
+                                     "catch only logs the error; re-raise or return an explicit failure", "control")
+                    # silent-fallback: single return of bare literal, catch name unused
+                    elif len(body_lines) == 1 and _is_bare_fallback_return_stmt(body_lines[0]):
+                        b = body_lines[0]
+                        if not (catch_name and re.search(r'\b' + re.escape(catch_name) + r'\b', b)):
+                            _add_problem(problems, rel, idx+1, "silent-fallback", "catch",
+                                         "catch returns a bare fallback and hides the error; re-raise or handle explicitly", "control")
 
         # sleep-in-lock
         # detect lock scopes heuristically
@@ -4725,7 +6340,8 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     skipped = []
     py_files, js_files, sh_files, nix_files = [], [], [], []
     gd_files, ts_files, rs_files, go_files, cs_files, kt_files, sw_files = [], [], [], [], [], [], []
-    c_files, cpp_files, java_files, php_files, pl_files, lua_files, bat_files, f90_files = [], [], [], [], [], [], [], []
+    c_files, cpp_files, java_files, php_files, pl_files, lua_files, bat_files, f90_files, html_files = [], [], [], [], [], [], [], [], []
+    systemd_files = []
     for p in _iter_files(root, paths=paths):
         kind = _file_kind(p)
         if kind == "python":
@@ -4758,6 +6374,10 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
             pl_files.append(p)
         elif kind == "lua":
             lua_files.append(p)
+        elif kind == "html":
+            html_files.append(p)
+        elif kind == "systemd":
+            systemd_files.append(p)
         elif kind == "batch":
             bat_files.append(p)
         elif kind == "fortran":
@@ -4794,6 +6414,9 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     # Shell
     sh_probs, sh_skip = _shell_syntax(root, sh_files)
     problems.extend(sh_probs); skipped.extend(sh_skip)
+    problems.extend(_shell_guardrails(root, sh_files))
+    if systemd_files:
+        problems.extend(_systemd_check(root, systemd_files))
 
     # Nix
     nx_probs, nx_skip = _nix_syntax(root, nix_files)
@@ -4805,6 +6428,7 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
             nix_ok.append(p)
     dn_probs, dn_skip = _nix_deadnix(root, nix_ok)
     problems.extend(dn_probs); skipped.extend(dn_skip)
+    problems.extend(_nix_style(root, nix_files))
 
 
     # Round 2: types / naming / goto / length / layout
@@ -4877,11 +6501,21 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     mll = max_line_length
     if not isinstance(mll, int) or isinstance(mll, bool) or mll < 40 or mll > 500:
         mll = 120
-    all_text_files = py_files + js_files + ts_files + gd_files + rs_files + go_files + cs_files + kt_files + sw_files + c_files + cpp_files + java_files + php_files + pl_files + lua_files + bat_files + f90_files + sh_files + nix_files
+    all_text_files = py_files + js_files + ts_files + gd_files + rs_files + go_files + cs_files + kt_files + sw_files + c_files + cpp_files + java_files + php_files + pl_files + lua_files + bat_files + f90_files + sh_files + nix_files + html_files
 
     # round 4
     problems.extend(_py_round4(root, py_ok))
+    problems.extend(_py_security(root, py_ok))
     problems.extend(_gd_round4(root, gd_files))
+    problems.extend(_gdscript_perf(root, gd_files))
+    problems.extend(_gdscript_guardrails(root, gd_files))
+    problems.extend(_godot_scene_project_guardrails(root))
+    if lua_files:
+        problems.extend(_lua_check(root, lua_files))
+    if html_files:
+        problems.extend(_html_check(root, html_files))
+    if js_files or ts_files:
+        problems.extend(_js_ts_check(root, js_files + ts_files))
     for kind_name, flist in (("js", js_files), ("ts", ts_files), ("rust", rs_files), ("go", go_files), ("csharp", cs_files), ("kotlin", kt_files), ("swift", sw_files), ("c", c_files), ("cpp", cpp_files), ("java", java_files), ("php", php_files)):
         if flist:
             problems.extend(_c_like_round4(root, flist, kind_name))
@@ -4901,6 +6535,9 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
 
     # round 3: complexity
     problems.extend(_complexity_rules(root, files_by_kind, max_complexity, max_nesting, max_tiny_classes))
+
+    # tautological assertions (test files)
+    problems.extend(_tautological_assertions(root, py_files + js_files + ts_files + rs_files))
 
     # round 3: allow-list problems + global-state allow filtering
     problems.extend(allow_problems)

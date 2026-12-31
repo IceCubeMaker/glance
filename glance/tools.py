@@ -1687,6 +1687,100 @@ def t_finish_task(ctx, a):
                 results.append({"name": "coverage", "ok": False, "output": msg + "\nwrite unit tests for them"})
             for note in cov.get("skipped") or []:
                 results.append({"name": "coverage", "ok": True, "output": "skipped: " + note})
+            # mutation gate (configured or auto-detected) — surviving mutants = structured feedback
+            try:
+                from glance import mutation as _mutation
+                mg = _mutation.mutation_gate(root, project)
+            except Exception as e:
+                mg = {"ok": True, "skipped": [f"mutation gate error: {e}"], "problems": [], "feedback": []}
+            for note in mg.get("skipped") or []:
+                results.append({"name": "mutation", "ok": True, "output": "skipped: " + note})
+            if not mg.get("ok", True):
+                lines = []
+                for prob in mg.get("problems") or []:
+                    lines.append(prob.get("what") or str(prob))
+                for fb in mg.get("feedback") or []:
+                    loc = f"{fb.get('file','')}:{fb.get('line','')}" if fb.get('file') else "(unknown)"
+                    lines.append(f"surviving-mutant {loc} {fb.get('mutator','')}: {fb.get('message','')}".strip())
+                    if fb.get('hint'):
+                        lines.append(f"  hint: {fb['hint']}")
+                results.append({"name": "mutation", "ok": False, "output": "\n".join(lines)[:4000] or "mutation gate failed"})
+            # runtime UI geometry gate (configured). Deterministic: bounding boxes / overflow / clipping.
+            ui_checks = project.get("ui_checks") or []
+            if isinstance(ui_checks, dict):
+                ui_checks = [ui_checks]
+            for chk in ui_checks:
+                if not isinstance(chk, dict):
+                    continue
+                url = chk.get("url")
+                if not isinstance(url, str) or not url:
+                    continue
+                try:
+                    from glance import ui_layout as _ui_layout
+                    ur = _ui_layout.playwright_scan(url, viewports=chk.get("viewports"), settle_ms=int(chk.get("settle_ms", 500)), timeout=int(chk.get("timeout", 120)))
+                except Exception as e:
+                    ur = {"ok": True, "skipped": [f"ui layout gate error: {e}"], "findings": []}
+                for note in ur.get("skipped") or []:
+                    results.append({"name": "ui-layout", "ok": True, "output": "skipped: " + note})
+                if ur.get("skipped"):
+                    continue
+                if not ur.get("ok", True):
+                    from glance import ui_layout as _ui_layout
+                    results.append({"name": "ui-layout", "ok": False, "output": _ui_layout.format_findings(ur)})
+            # CVD/colorblind guard (configured semantic pairs). Deterministic.
+            cvd_pairs = project.get("cvd_pairs") or project.get("color_pairs") or []
+            if isinstance(cvd_pairs, list) and cvd_pairs:
+                try:
+                    from glance import colorblind as _cvd
+                    cr = _cvd.check_pairs(cvd_pairs, threshold=float(project.get("cvd_threshold", 25.0)), lightness_threshold=float(project.get("cvd_lightness_threshold", 5.0)))
+                except Exception as e:
+                    cr = {"ok": True, "problems": [], "skipped": [str(e)]}
+                if not cr.get("ok", True):
+                    lines = []
+                    for p in (cr.get("problems") or [])[:40]:
+                        lines.append(f"[{p.get('kind')}] {p.get('name')}: {p.get('what')}")
+                    results.append({"name": "cvd", "ok": False, "output": "\n".join(lines)[:4000]})
+            # External visual/runtime guards (boxcheck/renderlint/gdviz/spriteproof/etc.) via config.
+            visual_checks = project.get("visual_checks") or []
+            if isinstance(visual_checks, dict):
+                visual_checks = [visual_checks]
+            for chk in visual_checks:
+                if not isinstance(chk, dict):
+                    continue
+                try:
+                    from glance import visual_checks as _visual
+                    vr = _visual.run_visual_check(chk, cwd=str(root))
+                except Exception as e:
+                    vr = {"ok": True, "skipped": [f"visual check error: {e}"], "name": chk.get("name","visual-check")}
+                for note in vr.get("skipped") or []:
+                    results.append({"name": vr.get("name","visual-check"), "ok": True, "output": "skipped: " + note})
+                if vr.get("skipped"):
+                    continue
+                if not vr.get("ok", True):
+                    from glance import visual_checks as _visual
+                    results.append({"name": vr.get("name","visual-check"), "ok": False, "output": _visual.format_visual_result(vr)})
+            # Audio/SFX static checks (configured WAV files or globs).
+            audio_checks = project.get("audio_checks") or []
+            if isinstance(audio_checks, dict):
+                audio_checks = [audio_checks]
+            for chk in audio_checks:
+                if not isinstance(chk, dict):
+                    continue
+                path = chk.get("path")
+                if not isinstance(path, str) or not path:
+                    continue
+                try:
+                    from glance import audio as _audio
+                    ar = _audio.analyze_audio_file(root / path, loop=bool(chk.get("loop")), max_leading_silence_ms=float(chk.get("max_leading_silence_ms", 10.0)))
+                except Exception as e:
+                    ar = {"ok": True, "skipped": [f"audio check error: {e}"], "problems": []}
+                for note in ar.get("skipped") or []:
+                    results.append({"name": "audio", "ok": True, "output": "skipped: " + note})
+                if ar.get("skipped"):
+                    continue
+                if not ar.get("ok", True):
+                    lines = [f"[{p.get('kind')}] {p.get('file')}: {p.get('what')}" for p in (ar.get("problems") or [])[:40]]
+                    results.append({"name": "audio", "ok": False, "output": "\n".join(lines)[:4000]})
         return results
 
     sid = ctx.session.id

@@ -243,9 +243,11 @@ class Loops:
     """The same call with the same result again and again in one round: from the 3rd time the model is told to
     change course (small models repeat a failing step forever)."""
     AT = 3
+    STOP = 5
 
     def __init__(self):
         self.last, self.count = None, 0
+        self.err_last, self.err_count = None, 0
 
     def see(self, name, args, result):
         key = hashlib.sha1(json.dumps([name, args, result], sort_keys=True, default=str).encode()).hexdigest()
@@ -253,8 +255,74 @@ class Loops:
         self.last = key
         return self.count >= self.AT
 
+    def see_error(self, name, err_text):
+        sig = hashlib.sha1(json.dumps([name, extract_error_signature(err_text)], sort_keys=True, default=str).encode()).hexdigest()
+        self.err_count = self.err_count + 1 if sig == self.err_last else 1
+        self.err_last = sig
+        return self.err_count >= self.STOP
+
     @staticmethod
     def note(n):
         return ("\n\n[glance] You made this exact call %d times in a row and got the same result each time. Repeating it "
                 "will not change anything: read the result above, then do something different (another tool, other "
                 "arguments, or another part of the task)." % n)
+
+
+def extract_error_signature(text):
+    """Stable signature for the primary error (for early-stop)."""
+    e = extract_error(text)
+    if not e:
+        return str(text)[:200]
+    return "|".join(str(e.get(k, "")) for k in ("kind", "file", "line", "message"))[:300]
+
+
+def extract_error(text, max_lines=12):
+    """Extract a structured primary error from compiler/test/lint output.
+
+    Returns dict(kind,message,file,line,hint) or None.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    if not lines:
+        return None
+    # Python traceback / pytest
+    m = re.search(r'File "([^"]+)", line (\d+).*?\n([A-Za-z_][\w\.]*(?:Error|Exception):[^\n]*)', text, re.S)
+    if m:
+        return {"kind": m.group(3).split(":",1)[0], "file": m.group(1), "line": int(m.group(2)), "message": m.group(3).strip(), "hint": ""}
+    # generic file:line: message
+    m = re.search(r'(?m)^([^\s:][^:]*?):(\d+)(?::\d+)?:\s*(.+)$', text)
+    if m:
+        msg = m.group(3).strip()
+        kind = msg.split(":",1)[0] if ":" in msg else "error"
+        hint = ""
+        for l in lines:
+            if l.lower().startswith("hint:") or "help:" in l.lower():
+                hint = l.strip(); break
+        return {"kind": kind.strip()[:80], "file": m.group(1), "line": int(m.group(2)), "message": msg[:300], "hint": hint[:200]}
+    # rust-style error[E...]
+    m = re.search(r'(?m)^error(?:\[(E\d+)\])?:\s*(.+)$', text)
+    if m:
+        line = None
+        file = ""
+        lm = re.search(r'(?m)^\s*--> ([^:]+):(\d+):\d+', text)
+        if lm:
+            file, line = lm.group(1), int(lm.group(2))
+        return {"kind": m.group(1) or "error", "file": file, "line": line, "message": m.group(2).strip()[:300], "hint": ""}
+    # fallback: first error-like line
+    for l in lines[:max_lines]:
+        if re.search(r'\b(error|failed|exception|traceback)\b', l, re.I):
+            return {"kind": "error", "file": "", "line": None, "message": l[:300], "hint": ""}
+    return None
+
+
+def format_error(err):
+    if not err:
+        return ""
+    parts = ["[glance] structured error:"]
+    for k in ("kind","file","line","message","hint"):
+        v = err.get(k)
+        if v not in (None, "", []):
+            parts.append(f"{k}: {v}")
+    return "\n".join(parts)
+

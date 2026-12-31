@@ -327,6 +327,16 @@ class OpenAIProvider:
     def __init__(self, p):
         self.p = p
         self.name, self.model = p["name"], p["model"]
+        self._context_info = None
+
+    def context_info(self):
+        if self._context_info is None:
+            try:
+                from glance.context_cap import resolve_context_window
+                self._context_info = resolve_context_window(self.p, base_url=self.p.get("base_url"))
+            except Exception:
+                self._context_info = {"window": 32768, "cap": 28672, "source": "fallback"}
+        return self._context_info
 
     def _post(self, body):
         # Cloudflare in front of some endpoints rejects Python's default User-Agent (error 1010)
