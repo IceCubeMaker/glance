@@ -175,9 +175,10 @@ def fetch_models(name):
         return list(p.get("models", []))
     base = (p.get("base_url") or "").rstrip("/")
     key = _key(p, name)
-    headers = {"Accept": "application/json"}
+    base_headers = {"Accept": "application/json"}
+    auth_headers = dict(base_headers)
     if key:
-        headers["Authorization"] = "Bearer " + key
+        auth_headers["Authorization"] = "Bearer " + key
     urls = []
     if base.endswith("/v1"):
         urls.append(base + "/models")
@@ -189,12 +190,17 @@ def fetch_models(name):
     seen = set()
     out = []
     for url in urls:
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as r:
-                raw = r.read().decode("utf-8", "replace")
-            data = json.loads(raw)
-        except Exception:
+        data = None
+        for hdrs in ([base_headers, auth_headers] if key else [base_headers]):
+            try:
+                req = urllib.request.Request(url, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    raw = r.read().decode("utf-8", "replace")
+                data = json.loads(raw)
+                break
+            except Exception:
+                continue
+        if data is None:
             continue
         items = []
         if isinstance(data, dict) and isinstance(data.get("data"), list):
