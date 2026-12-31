@@ -1068,13 +1068,13 @@ def org_brief(sid):
     return "\n".join(lines)
 
 
-def duplicate(sid):
+def duplicate(agent_id):
     """A new idle agent copying root/provider/model/identity/title (+ " copy"), models and gates; no tasks, no history."""
-    s = events.get(sid)
+    s = events.get(agent_id)
     if s is None or s.meta.get("closed"):
         raise ValueError("this agent was deleted")
     meta = s.meta
-    title = (meta.get("title") or sid) + " copy"
+    title = (meta.get("title") or agent_id) + " copy"
     ns = start(
         meta.get("root"),
         meta.get("provider"),
@@ -1088,7 +1088,7 @@ def duplicate(sid):
     if meta.get("gates"):
         ns.meta["gates"] = list(meta["gates"])
     ns.save_meta()
-    org_agent = org.load()["agents"].get(sid)
+    org_agent = org.load()["agents"].get(agent_id)
     if org_agent:
         org.add_agent(
             ns.id,

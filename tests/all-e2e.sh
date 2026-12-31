@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 stop() { pid=$(ss -ltnpH 'sport = :47797' | grep -o 'pid=[0-9]*' | cut -d= -f2 | head -1); [ -n "$pid" ] && kill $pid; sleep 0.5; }
 mkdir -p /tmp/glance-all
 echo '{"testbox": {"label": "Test box", "api": "openai", "base_url": "http://127.0.0.1:9/v1", "models": ["tb-1", "tb-2", "tb-3"]}}' > /tmp/glance-all/test-providers.json
-serve() { stop; rm -rf /tmp/glance-all/state; GLANCE_PROVIDERS_FILE=/tmp/glance-all/test-providers.json GLANCE_STATE=/tmp/glance-all/state GLANCE_PASTA=$P/bin/pasta setsid python3 -m glance.server --port 47797 "$@" > /tmp/glance-all/server.log 2>&1 < /dev/null & sleep 1.5; }
+serve() { stop; rm -rf /tmp/glance-all/state; GLANCE_PROVIDERS_FILE=/tmp/glance-all/test-providers.json GLANCE_STATE=/tmp/glance-all/state setsid python3 -m glance.server --port 47797 "$@" > /tmp/glance-all/server.log 2>&1 < /dev/null & sleep 1.5; }
 CAP=${GLANCE_CAP:-/etc/nixos/scripts/capped-run.sh}   # a RAM cap wrapper if you have one; else commands run as they are
 cap() { if [ -x "$CAP" ]; then "$CAP" -m 1400M -- "$@"; else "$@"; fi; }
 run() { cap nix-shell -p 'python3.withPackages(p:[p.websocket-client])' --run "$*" 2>&1 | grep -E 'FAIL|ALL PASS|failed|capped|Error'; }
@@ -23,6 +23,7 @@ echo "== install";run python3 tests/e2e_install.py http://127.0.0.1:47797 /tmp/g
 echo "== preview"; serve; run python3 tests/e2e_preview.py http://127.0.0.1:47797 /tmp/glance-all/preview
 echo "== models"; run python3 tests/e2e_models.py http://127.0.0.1:47797 /tmp/glance-all/models
 echo "== tasks"; serve; run python3 tests/e2e_tasks.py http://127.0.0.1:47797 /tmp/glance-all/tasks testbox tb-1
+echo "== org"; serve; run python3 tests/e2e_org.py http://127.0.0.1:47797 /tmp/glance-all/org
 echo "== ui glitches"; serve; run python3 tests/e2e_ui_glitches.py http://127.0.0.1:47797 /tmp/glance-all/glitches
 echo "== thought"; serve --replay fixtures/think.jsonl --instant; run python3 tests/e2e_thought.py http://127.0.0.1:47797 /tmp/glance-all/thought
 echo "== live"; serve; rm -rf /tmp/glance-all/scratch && mkdir -p /tmp/glance-all/scratch && git -C /tmp/glance-all/scratch init -q && echo s > /tmp/glance-all/scratch/README.md
