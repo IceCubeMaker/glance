@@ -309,17 +309,13 @@ class Agent:
                     or "per day" in str(e)
                     or (e.retry_after or 0) > 90
                 )
-<<<<<<< HEAD
                 sig = (type(e).__name__, str(e)[:200], bool(e.retry), bool(daily))
                 if sig == last_err_sig:
                     same_err += 1
                 else:
                     same_err = 1
                     last_err_sig = sig
-                if e.retry and not daily and retries < 4 and same_err < 3:
-=======
-                if e.retry and not daily and retries < 4 and not r.falls_on:
->>>>>>> origin/main
+                if e.retry and not daily and retries < 4 and same_err < 3 and not r.falls_on:
                     retries += 1
                     wait = min(e.retry_after or 5 * 2**retries, 90)
                     r.session.emit(
@@ -376,17 +372,13 @@ class Agent:
                         text, err = tools.run(ctx, call["name"], call["args"])
                     except Exception as e:
                         text, err = "harness error: %s: %s" % (type(e).__name__, e), True
-<<<<<<< HEAD
-                    text = repair.fit(text, getattr(r.provider, "context", 64000))
+                    text = repair.fit(text, r.context_limit())
                     if err:
                         se = repair.extract_error(text)
                         if se:
                             text = repair.format_error(se) + "\n\n" + text
                         if loops.see_error(call["name"], text):
                             text += "\n\n[glance] The same error signature repeated %d times. Stop retrying the same fix; change approach, inspect the real cause, or escalate." % loops.err_count
-=======
-                    text = repair.fit(text, r.context_limit())
->>>>>>> origin/main
                     if loops.see(call["name"], call["args"], text):   # (the bare result: notes differ between calls)
                         if loops.count == repair.Loops.AT:
                             r.session.emit("loop", agent=self.id, detail="the same %s call %d times in a row" % (call["name"], loops.count))
