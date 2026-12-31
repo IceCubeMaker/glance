@@ -30,18 +30,33 @@ def law_names(text: str) -> list[str]:
         stripped = line.lstrip()
         # Only top-level (no leading whitespace)
         if line == stripped and stripped.startswith("law "):
-            name = stripped[4:].strip().rstrip(":")
+            name = stripped[4:].rstrip(":").strip()
             names.append(name)
     return names
 
 
 def signatures(text: str) -> dict[str, str]:
-    """Return dict name -> header line (stripped) for top-level def NAME(...)...: lines."""
+    """Return dict name -> header line (normalised) for top-level def NAME(...)...: lines,
+    even when the header spans several lines."""
+    lines = text.splitlines()
     result = {}
-    for line in text.splitlines():
-        m = re.match(r"def\s+([A-Za-z_][\w.]*)\s*\(", line)   # top-level only: no indent
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"def\s+([A-Za-z_][\w.]*)\s*\(", line)  # top-level only: no indent
         if m:
-            result[m.group(1)] = line.strip()
+            name = m.group(1)
+            joined, depth = "", 0
+            while i < len(lines):   # the header ends at the ":" that closes all brackets
+                joined += "\n" + lines[i]
+                depth += sum({"(": 1, ")": -1, "[": 1, "]": -1, "{": 1, "}": -1}.get(ch, 0) for ch in lines[i])
+                i += 1
+                if depth <= 0 and joined.rstrip().endswith(":"):
+                    break
+            header = re.sub(r"\s+", " ", joined.strip())
+            result[name] = re.sub(r"\s*([()\[\]{},])\s*", r"\1", header)   # layout never counts as a change
+        else:
+            i += 1
     return result
 
 
@@ -106,7 +121,7 @@ def _split_laws(text: str) -> list[tuple[str, str]]:
         line = lines[i]
         stripped = line.lstrip()
         if stripped.startswith("law ") and line == stripped:
-            name = stripped[4:].strip().rstrip(":")
+            name = stripped[4:].rstrip(":").strip()
             block_lines = [line]
             i += 1
             # Collect lines until we hit the next top-level line.
@@ -140,6 +155,52 @@ def author_ok(output: str, code: int) -> bool:
 def proofs_ok(output: str, code: int) -> bool:
     """True if code == 0 and 'ALL PROOFS CHECK' in output."""
     return code == 0 and "ALL PROOFS CHECK" in output
+
+
+def laws_intact(ws: pathlib.Path, project_root: pathlib.Path) -> list[str]:
+    """Return [] if project_root/"LAWS.bend" has exactly the same bytes as
+    ws/"LAWS.bend"; otherwise a one-item list saying so
+    (also when the project file is missing or is a symlink)."""
+    ws_laws = ws / "LAWS.bend"
+    project_laws = project_root / "LAWS.bend"
+    try:
+        ws_bytes = ws_laws.read_bytes()
+    except FileNotFoundError:
+        return ["LAWS.bend in the project differs from the law author's copy"]
+    if project_laws.is_symlink():
+        return ["LAWS.bend in the project differs from the law author's copy"]
+    if not project_laws.exists():
+        return ["LAWS.bend in the project differs from the law author's copy"]
+    try:
+        project_bytes = project_laws.read_bytes()
+    except (FileNotFoundError, OSError):
+        return ["LAWS.bend in the project differs from the law author's copy"]
+    if ws_bytes == project_bytes:
+        return []
+    return ["LAWS.bend in the project differs from the law author's copy"]
+
+
+def gate(
+    ws: pathlib.Path, project_root: pathlib.Path, output: str, code: int
+) -> list[str]:
+    """Return all problems (empty list = task may finish):
+    - "proofs do not check" if not proofs_ok(output, code)
+    - everything from laws_intact(ws, project_root)
+    - everything from contract_violations((ws/"api.bend").read_text(),
+      (project_root/"api.bend").read_text()),
+      or "api.bend missing in the project" if that file does not exist."""
+    problems = []
+    if not proofs_ok(output, code):
+        problems.append("proofs do not check")
+    problems.extend(laws_intact(ws, project_root))
+    api_path = project_root / "api.bend"
+    if not api_path.exists():
+        problems.append("api.bend missing in the project")
+    else:
+        problems.extend(
+            contract_violations((ws / "api.bend").read_text(), api_path.read_text())
+        )
+    return problems
 
 
 def workspace(task_id: str) -> pathlib.Path:

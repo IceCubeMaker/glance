@@ -15,8 +15,10 @@ glance uses it as a gate where one agent writes the laws and a different agent w
    a law already in the project is refused; adding laws is fine.
 3. **Builder** fills in `api.bend`, adds helpers anywhere, and writes `PROOF.bend`. It has `LAWS.bend`
    read-only (`bendlaws.builder_grants`; the deeper grant wins and the sandbox applies it to Bash too).
-4. **Gate**: `bend PROOF.bend --check-only` must pass (`bendlaws.proofs_ok`) and the contract's signatures
-   must be unchanged in the real `api.bend` (`bendlaws.contract_violations`), or the task is not done.
+4. **Gate** (`bendlaws.gate`): `bend PROOF.bend --check-only` must pass, the project's `LAWS.bend` must be
+   byte-identical to the law author's copy (`bendlaws.laws_intact`; catches a swapped import or a shadowing
+   def, not only changed laws), and the contract's signatures must be unchanged in the real `api.bend`
+   (`bendlaws.contract_violations`; headers over several lines count in full), or the task is not done.
 
 Nothing flows from code to laws:
 

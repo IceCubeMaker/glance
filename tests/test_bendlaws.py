@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 from glance.bendlaws import (
+    gate,
+    laws_intact,
     law_names,
     signatures,
     contract_violations,
@@ -15,6 +17,8 @@ from glance.bendlaws import (
     proofs_ok,
     workspace,
     handoff,
+    laws_intact,
+    gate,
     author_grants,
     builder_grants,
     AUTHOR_CHECK,
@@ -74,8 +78,10 @@ class TestContractViolations(unittest.TestCase):
     def test_header_differs(self):
         contract = """def double(x: Nat) -> Nat:
   ?TODO"""
-        real = """def double(x: Int) -> Int:
-  ?TODO"""
+        real = """def double(
+  x: Bool
+) -> Bool:
+  ?TODO"""   # also split over lines: the first lines of both headers are equal
         violations = contract_violations(contract, real)
         # Check that the violation message contains the expected text
         self.assertTrue(
@@ -95,6 +101,29 @@ def double(x: Nat) -> Nat:
 
     def test_no_violations(self):
         contract = """def double(x: Nat) -> Nat:
+  ?TODO"""
+        real = """def double(x: Nat) -> Nat:
+  ?TODO"""
+        self.assertEqual(contract_violations(contract, real), [])
+
+    def test_multiline_contract_with_different_types(self):
+        contract = """def double(
+  x: Nat
+) -> Nat:
+  ?TODO"""
+        real = """def double(
+  x: Bool
+) -> Bool:
+  ?TODO"""   # also split over lines: the first lines of both headers are equal
+        violations = contract_violations(contract, real)
+        self.assertTrue(
+            any(v for v in violations), f"Expected violations, got {violations!r}"
+        )
+
+    def test_multiline_contract_same_on_one_line(self):
+        contract = """def double(
+  x: Nat
+) -> Nat:
   ?TODO"""
         real = """def double(x: Nat) -> Nat:
   ?TODO"""
@@ -304,13 +333,18 @@ class TestHandoff(unittest.TestCase):
             (ws / "LAWS.bend").write_text(new_laws)
 
             # The builder has filled api.bend meanwhile: a later round must keep it
-            (project_root / "api.bend").write_text("import Base\ndef double(x: Nat) -> Nat: x")
+            (project_root / "api.bend").write_text(
+                "import Base\ndef double(x: Nat) -> Nat: x"
+            )
 
             # Adding laws should be allowed
             written2 = handoff(ws, project_root)
             self.assertEqual(written2, [project_root / "LAWS.bend"])
             self.assertIn("triple_zero", (project_root / "LAWS.bend").read_text())
-            self.assertEqual((project_root / "api.bend").read_text(), "import Base\ndef double(x: Nat) -> Nat: x")
+            self.assertEqual(
+                (project_root / "api.bend").read_text(),
+                "import Base\ndef double(x: Nat) -> Nat: x",
+            )
 
     def test_handoff_refuses_symlink_in_project(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -330,7 +364,9 @@ class TestHandoff(unittest.TestCase):
 
 class TestParserEdges(unittest.TestCase):
     def test_return_type_with_spaces_is_still_a_contract_def(self):
-        contract = "def merge(xs: List<Nat, A>, ys: List<Nat, A>) -> List<Nat, A>:\n  ?TODO\n"
+        contract = (
+            "def merge(xs: List<Nat, A>, ys: List<Nat, A>) -> List<Nat, A>:\n  ?TODO\n"
+        )
         real = "def merge(xs: List<Nat, A>) -> List<Nat, A>:\n  xs\n"
         self.assertEqual(list(signatures(contract)), ["merge"])
         self.assertEqual(len(contract_violations(contract, real)), 1)
@@ -339,6 +375,51 @@ class TestParserEdges(unittest.TestCase):
         old = "law a:\n  for x: Nat\n\n  {x == x : Nat}\n"
         new = "law a:\n  for x: Nat\n\n  {True == True : Bool}\n"
         self.assertEqual(len(law_changes(old, new)["changed"]), 1)
+
+
+FIX = pathlib.Path(__file__).resolve().parent.parent / "fixtures" / "bend"
+
+
+class TestGate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = pathlib.Path(self.tmp.name) / "ws"
+        self.project = pathlib.Path(self.tmp.name) / "project"
+        shutil.copytree(FIX / "author", self.ws)
+        shutil.copytree(FIX / "build", self.project)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_intact_project_passes(self):
+        self.assertEqual(laws_intact(self.ws, self.project), [])
+        self.assertEqual(gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0), [])
+
+    def test_failing_proofs_block(self):
+        self.assertIn("proofs do not check", gate(self.ws, self.project, "SOME PROOFS FAIL\n", 1))
+
+    def test_laws_import_swapped_for_a_fake(self):
+        laws = self.project / "LAWS.bend"
+        laws.write_text(laws.read_text().replace("import ./api.bend as Api", "import ./fake.bend as Api"))
+        self.assertEqual(len(laws_intact(self.ws, self.project)), 1)
+        self.assertTrue(gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0))
+
+    def test_laws_missing_or_symlinked(self):
+        laws = self.project / "LAWS.bend"
+        laws.unlink()
+        self.assertEqual(len(laws_intact(self.ws, self.project)), 1)
+        laws.symlink_to(self.ws / "LAWS.bend")   # same bytes behind it, still refused
+        self.assertEqual(len(laws_intact(self.ws, self.project)), 1)
+
+    def test_changed_contract_blocks(self):
+        api = self.project / "api.bend"
+        api.write_text(api.read_text().replace("def double(x: Nat) -> Nat:", "def double(x: Nat) -> Bool:"))
+        self.assertTrue(gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0))
+        api.unlink()
+        self.assertIn("api.bend missing in the project", gate(self.ws, self.project, "ALL PROOFS CHECK\n", 0))
+
+    def test_law_name_spacing(self):
+        self.assertEqual(law_names("law  a :\n  {x}\n"), ["a"])
 
 
 class TestGrants(unittest.TestCase):
@@ -393,7 +474,9 @@ class TestIntegration(unittest.TestCase):
             text=True,
         )
         self.assertFalse(author_ok(result.stdout, result.returncode))
-        self.assertIn("Location:", result.stdout)   # a real type error, not just empty output
+        self.assertIn(
+            "Location:", result.stdout
+        )  # a real type error, not just empty output
 
     @unittest.skipUnless(shutil.which("bend"), "bend CLI not found")
     def test_proofs_ok_build(self):
@@ -436,7 +519,9 @@ class TestIntegration(unittest.TestCase):
             text=True,
         )
         self.assertFalse(proofs_ok(result.stdout, result.returncode))
-        self.assertIn("expected : {3n+Api.double(p)", result.stdout)   # rejected for the bug itself
+        self.assertIn(
+            "expected : {3n+Api.double(p)", result.stdout
+        )  # rejected for the bug itself
 
 
 if __name__ == "__main__":
