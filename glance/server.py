@@ -1027,6 +1027,7 @@ def overview():
             run and (run.busy, run.waiting_user),
             bool(s.meta.get("no_questions")),
             json.dumps(s.meta.get("schedules")),
+            json.dumps(s.meta.get("models")),
             int(time.time() / 2)
             if s.events and s.events[-1].get("kind") != "done"
             else 0,

@@ -21,7 +21,7 @@ try:
     p.wait("document.getElementById('newdlg').open", 3)
     p.type("#newform [name=title]", "Glance Developer")
     p.type("#newform [name=identity]", "Your goal is to develop glance.")
-    p.js("(() => { const f = document.getElementById('newform'); f.provider.value = %s; f.provider.dispatchEvent(new Event('change')); f.model.value=%s; f.model.dispatchEvent(new Event('change')); })()" % (json.dumps(PROVIDER), json.dumps(MODEL)))
+    p.js("(() => { const rows = () => document.querySelectorAll('#new-models .mrow'); while (rows().length > 1) rows()[rows().length - 1].querySelector('[data-mv=del]').click(); let s = rows()[0].querySelector('.mprov'); s.value = %s; s.dispatchEvent(new Event('change')); s = rows()[0].querySelector('.mmodel'); const m = %s, listed = [...s.options].some(o => o.value === m); s.value = listed ? m : '__other__'; s.dispatchEvent(new Event('change')); if (!listed) { const i = rows()[0].querySelector('.mother'); i.value = m; i.dispatchEvent(new Event('change')); } })()" % (json.dumps(PROVIDER), json.dumps(MODEL)))   # the first row of the model list
     p.click("#go"); p.wait("!!document.querySelector('#agent-list li.sel')", 10)
     sid = p.js("document.querySelector('#agent-list li.sel').dataset.id")
     ta = "#agent-panel .add-task textarea"
