@@ -144,3 +144,14 @@ Task panel (add box, Add/Enter, Work on tasks never silently dead, draft kept ac
 tests/all-e2e.sh) or a real one, e.g. claude-code opus (the turn is stopped at once):
 
     python3 tests/e2e_tasks.py http://127.0.0.1:PORT /tmp/glance-test/tasks [PROVIDER MODEL]
+
+## Bend laws (glance/bendlaws.py)
+
+```sh
+B=$(nix build .#bend --no-link --print-out-paths)/bin
+PATH=$B:$PATH python3 -m unittest tests.test_bendlaws tests.test_classify   # 4 integration tests run the real bend
+```
+Without `bend` on PATH the integration tests skip silently, so check the output says no skips. bend reports on
+stderr. The fixtures in `fixtures/bend/` are a law author round (`author/`), an ill-typed law (`author-bad/`) and a
+proven build (`build/`); the tests also prove that a wrong implementation, a changed contract signature and an
+edited `LAWS.bend` are refused by `bendlaws.gate`.
