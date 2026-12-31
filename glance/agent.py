@@ -66,33 +66,92 @@ ORG_TOOLS = (
     "message",
     "create_task",
     "my_seat",
+    "approve",
+    "reject",
+    "request_change",
+    "suggest_description",
+    "submit_draft",
 )
+
+# Base tools visible in the normal agent harness (non-org tool surface).
+_BASE_TOOLS = ("read", "glob", "grep", "write", "edit", "bash", "fetch",
+               "spawn_subagent", "ask_user", "request_access", "look")
 
 
 def org_hidden(sid):
-    """Tool names hidden from this org agent: ORG_TOOLS unless seated, then by the seat role's permissions."""
+    """Tool names hidden from this org agent: group rules plus role permissions."""
     agent = org.load()["agents"].get(sid)
     if not agent:
         return ORG_TOOLS
     seat = org.seat_of(sid)
     if not seat:
         return tuple(t for t in ORG_TOOLS if t != "my_seat")
-    role = org.role_of(sid)
-    perms = set(role.get("permissions", [])) if role else set()
-    hidden = []
+    role = org.role_of(sid) or {}
+    perms = set(role.get("permissions", []))
+    group = role.get("group")
+
+    # If no group (legacy), fall back to permission-based behavior.
+    if not group:
+        hidden = []
+        if "run" not in perms:
+            hidden.append("bash")
+        if "web" not in perms:
+            hidden.append("fetch")
+        if "spawn" not in perms:
+            hidden.append("spawn_subagent")
+        if "ask_user" not in perms:
+            hidden += ["ask_user", "request_access"]
+        if "write" not in perms:
+            hidden += ["write", "edit"]
+        if "assign" not in perms:
+            hidden.append("create_task")
+        # hide new org-only tools by default for legacy roles
+        hidden += ["approve", "reject", "request_change", "suggest_description", "submit_draft"]
+        return tuple(hidden)
+
+    # Group allowlists (spec sections 2/5/6/7). Permission still narrows.
+    allow = set()
+    if group == "planning":
+        allow = {"create_task", "my_seat"}
+    elif group == "alignment":
+        allow = {"read", "glob", "grep", "bash", "approve", "reject", "my_seat", "message",
+                 "request_change", "suggest_description"}
+        # read/glob/grep/dead_code - dead_code is not a tool but a bash concept? no, keep normal.
+    elif group == "spec":
+        allow = {"read", "glob", "grep", "write", "edit", "bash", "fetch",
+                 "spawn_subagent", "ask_user", "request_access", "look",
+                 "accept_task", "release_task", "finish_task", "message", "my_seat",
+                 "request_change", "suggest_description"}
+    elif group == "code":
+        allow = {"read", "glob", "grep", "write", "edit", "bash", "fetch",
+                 "spawn_subagent", "ask_user", "request_access", "look",
+                 "accept_task", "release_task", "finish_task", "message", "my_seat",
+                 "request_change", "suggest_description"}
+    elif group == "docs":
+        allow = {"read", "glob", "grep", "write", "edit",
+                 "accept_task", "release_task", "finish_task", "message", "my_seat",
+                 "request_change", "suggest_description"}
+    else:
+        allow = set(_BASE_TOOLS) | {"my_seat"}
+
+    # Permission narrows within the group allowlist.
     if "run" not in perms:
-        hidden.append("bash")
+        allow.discard("bash")
     if "web" not in perms:
-        hidden.append("fetch")
+        allow.discard("fetch")
     if "spawn" not in perms:
-        hidden.append("spawn_subagent")
+        allow.discard("spawn_subagent")
     if "ask_user" not in perms:
-        hidden += ["ask_user", "request_access"]
+        allow.discard("ask_user")
+        allow.discard("request_access")
     if "write" not in perms:
-        hidden += ["write", "edit"]
+        allow.discard("write")
+        allow.discard("edit")
     if "assign" not in perms:
-        hidden.append("create_task")
-    return tuple(hidden)
+        allow.discard("create_task")
+
+    all_tools = set(_BASE_TOOLS) | set(ORG_TOOLS)
+    return tuple(sorted(all_tools - allow))
 
 
 def org_stint(sid):
@@ -273,6 +332,9 @@ class Agent:
                 hidden = tuple(hidden) + ("give_task",)
             sid = self.runner.session.id if self.kind == "main" else self.id
             hidden = tuple(hidden) + org_hidden(sid)
+            if self.kind == "main" and r.session.meta.get("draft_project"):
+                allow = {"read", "glob", "grep", "submit_draft"}
+                hidden = tuple(s["name"] for s in tools.SPECS if s["name"] not in allow)
             specs = [s for s in tools.SPECS if s["name"] not in hidden]
             if r.stopping:
                 return "stopped by the user", "stopped"
@@ -1052,10 +1114,14 @@ def apply_seat(sid):
         root = project.get("root") if project else None
         if root:
             r.session.meta["root"] = root
+        grants = org.access_for(sid)
+        # legacy roles with no group: keep old root-wide grant behavior
+        role = org.role_of(sid) or {}
+        if not grants and not role.get("group"):
             perms = org.permissions_of(sid)
-            if "write" in perms:
+            if root and "write" in perms:
                 grants = [{"path": root, "mode": "rw"}]
-            elif "read" in perms:
+            elif root and "read" in perms:
                 grants = [{"path": root, "mode": "ro"}]
     set_grants(sid, grants)
     r.brief_version += 1
@@ -1063,37 +1129,45 @@ def apply_seat(sid):
 
 def org_brief(sid):
     """Text appended to brief_text for an org agent: seat, permissions, desk, tasks, how to work."""
-    agent = org.load()["agents"].get(sid)
-    if not agent:
+    agent_rec = org.load()["agents"].get(sid)
+    if not agent_rec:
         return ""
     seat = org.seat_of(sid)
     if not seat:
         return "[glance] You are not seated at a desk."
-    role = org.role_of(sid)
+    role = org.role_of(sid) or {}
     project = org.project_of(sid)
     desk = org.load()["desks"].get(seat["desk"]) if seat.get("desk") else None
+    group = role.get("group")
+
+    if group == "planning":
+        lines = []
+        if project:
+            lines.append("[glance] Project description:\n%s" % (project.get("description") or "(empty)"))
+        roles = []
+        for r in org.load().get("roles", {}).values():
+            roles.append("%s (%s): %s" % (r.get("name", ""), r.get("group", ""), r.get("description", "")))
+        if roles:
+            lines.append("[glance] Roles overview:\n- " + "\n- ".join(sorted(roles)))
+        lines.append("[glance] You are planning. You see only the description and roles overview. Create tasks for roles by name.")
+        return "\n".join(lines)
+
     lines = []
     if role:
         lines.append(
-            "[glance] Your seat: %s — %s" % (role["name"], role.get("description", ""))
+            "[glance] Your seat: %s — %s" % (role.get("name", ""), role.get("description", ""))
         )
     if desk:
-        lines.append("[glance] Desk: %s" % desk["name"])
+        lines.append("[glance] Desk: %s" % desk.get("name", ""))
     if project:
         lines.append(
             "[glance] Project: %s — %s (root: %s)"
             % (
-                project["name"],
+                project.get("name", ""),
                 project.get("description", ""),
-                project.get("root") or "",
+                project.get("root") or "(not set)",
             )
         )
-        tests = project.get("tests") or []
-        if tests:
-            lines.append(
-                "[glance] Its tests: %s"
-                % "; ".join("%s: %s" % (t["name"], t["command"]) for t in tests)
-            )
     perms = org.permissions_of(sid)
     if perms:
         lines.append(
@@ -1102,6 +1176,14 @@ def org_brief(sid):
                 org.PERMISSION_TEXT.get(p, p) for p in org.PERMISSIONS if p in perms
             )
         )
+    group_rules = {
+        "alignment": "alignment: approve/reject tasks and results; bash only the project check command; no code/docs writes.",
+        "spec": "spec: write laws/tests only; bash only test-kind commands; no code/docs writes.",
+        "code": "code: implement code to satisfy approved tasks and checks; no laws/tests/docs writes.",
+        "docs": "docs: write Markdown docs only; read code/tests/laws.",
+    }
+    if group in group_rules:
+        lines.append("[glance] Group rules: %s" % group_rules[group])
     mates = org.desk_mates(sid)
     if mates:
         lines.append(
@@ -1123,11 +1205,11 @@ def org_brief(sid):
                     for x in failing
                 )
             )
-    if role and project:
-        opens = org.open_tasks(role["id"], project["id"])
+    else:
+        opens = org.open_tasks(sid)
         if opens:
             lines.append(
-                "[glance] Open tasks of your role in this project: %s"
+                "[glance] Open tasks for your role: %s"
                 % "; ".join("%s %s" % (t["id"], t.get("title", "")) for t in opens[:20])
             )
     lines.append(
@@ -1200,10 +1282,25 @@ def dispatch():
             if seat:
                 role = org.role_of(sid)
                 project = org.project_of(sid)
-                if role and project and org.open_tasks(role["id"], project["id"]):
-                    _nudge(r, sid, "open:" + role["id"],
-                        "[glance] Your role has open tasks: accept one with accept_task and work on it.")
-                    continue
+                if role and project:
+                    group = role.get("group")
+                    if group == "planning":
+                        desc = (project.get("description") or "").strip()
+                        tasks = [t for t in org.load().get("tasks", {}).values() if t.get("project") == project["id"]]
+                        if desc and not tasks:
+                            _nudge(r, sid, "plan:" + project["id"],
+                                "[glance] Project has a description but no tasks yet. Create tasks for roles by name.")
+                            continue
+                        # after a request is approved: wake planning to turn it into tasks
+                        approved_reqs = [t for t in tasks if t.get("kind") == "request" and t.get("state") == "done"]
+                        if desc and approved_reqs:
+                            _nudge(r, sid, "planreq:" + approved_reqs[-1]["id"],
+                                "[glance] An approved request needs planning. Create tasks for roles by name.")
+                            continue
+                    if org.open_tasks(role["id"], project["id"]):
+                        _nudge(r, sid, "open:" + role["id"],
+                            "[glance] Your role has open tasks: accept one with accept_task and work on it.")
+                        continue
             res = org.auto_switch(sid)
             if res:
                 apply_seat(sid)

@@ -277,29 +277,34 @@ class OrgAgent(unittest.TestCase):
         s = self._session("alice")
         rw_role = self.org.create_role("rw", "", ("read", "write"), group="code")
         ro_role = self.org.create_role("ro", "", ("read",), group="code")
-        none_role = self.org.create_role("none", "", (), group="code")
+        plan_role = self.org.create_role("planner", "", ("read", "assign"), group="planning")
         rw_seat = self.org.create_seat(self.desk["id"], rw_role["id"])
         ro_seat = self.org.create_seat(self.desk["id"], ro_role["id"])
-        none_seat = self.org.create_seat(self.desk["id"], none_role["id"])
-        self.org.add_agent(s.id, roles=[rw_role["id"], ro_role["id"], none_role["id"]])
+        plan_desk = self.org.create_desk(self.proj["id"], "planning", group="planning")
+        plan_seat = self.org.create_seat(plan_desk["id"], plan_role["id"])
+        self.org.add_agent(s.id, roles=[rw_role["id"], ro_role["id"]])
         runner = self._runner(s, Scripted([]))
+        def norm(gs):
+            return sorted([(g["path"], g["mode"]) for g in gs])
         self.org.sit(s.id, rw_seat["id"])
         self.agent.apply_seat(s.id)
-        self.assertEqual(
-            runner.session.meta["grants"], [{"path": str(self.root), "mode": "rw"}]
-        )
+        self.assertEqual(norm(runner.session.meta["grants"]), norm(self.org.access_for(s.id)))
+        self.assertTrue(any(g["mode"] == "rw" for g in runner.session.meta["grants"]))
         self.org.sit(s.id, ro_seat["id"])
         self.agent.apply_seat(s.id)
-        self.assertEqual(
-            runner.session.meta["grants"], [{"path": str(self.root), "mode": "ro"}]
-        )
-        self.org.sit(s.id, none_seat["id"])
-        self.agent.apply_seat(s.id)
-        self.assertEqual(runner.session.meta["grants"], [])
+        # code group access is determined by group/layers (access_for), not role write perm
+        self.assertEqual(norm(runner.session.meta["grants"]), norm(self.org.access_for(s.id)))
+        # planning group gets no file grants at all
+        s2 = self._session("planner")
+        self.org.add_agent(s2.id, roles=[plan_role["id"]])
+        runner2 = self._runner(s2, Scripted([]))
+        self.org.sit(s2.id, plan_seat["id"])
+        self.agent.apply_seat(s2.id)
+        self.assertEqual(runner2.session.meta["grants"], [])
         self.org.stand(s.id)
         self.agent.apply_seat(s.id)
         self.assertEqual(runner.session.meta["grants"], [])
-        runner.stop()
+        runner.stop(); runner2.stop()
 
     # --- dispatch ---
 

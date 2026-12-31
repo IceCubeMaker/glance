@@ -111,6 +111,37 @@ SPECS = [
         "your role - your current brief at the organisation. Takes no arguments.",
         "parameters": _obj({}, []),
     },
+    {
+        "name": "approve",
+        "description": "Approve a proposed task or a review-pending result. Give the task id.",
+        "parameters": _obj({"task": S}, ["task"]),
+    },
+    {
+        "name": "reject",
+        "description": "Reject a proposed task or a review-pending result with reasons. "
+        "Each reason is {quote, why}. When rejecting a spec-group task, every quote must be an exact "
+        "substring of the current project description.",
+        "parameters": _obj(
+            {"task": S,
+             "reasons": {"type": "array", "items": _obj({"quote": S, "why": S}, ["quote", "why"])}},
+            ["task", "reasons"]),
+    },
+    {
+        "name": "request_change",
+        "description": "Ask another project to change. Creates a proposed request in the target project "
+        "and a request task for its alignment role. Give project id and text.",
+        "parameters": _obj({"project": S, "text": S}, ["project", "text"]),
+    },
+    {
+        "name": "suggest_description",
+        "description": "Suggest a change to the current project description. Give text and why.",
+        "parameters": _obj({"text": S, "why": S}, ["text", "why"]),
+    },
+    {
+        "name": "submit_draft",
+        "description": "Submit a drafted project description (used by draft-description runs).",
+        "parameters": _obj({"text": S}, ["text"]),
+    },
 ]
 # seeing images and screens through Mirage (a small local vision model, modules/ai/mirage-vision.nix), when installed
 if shutil.which("mirage-look"):
@@ -241,6 +272,11 @@ def run(ctx, name, args):
     if name not in SPEC_NAMES:
         return repair.unknown_tool(name, SPEC_NAMES), True
     spec = next(s for s in SPECS if s["name"] == name)
+    hidden = agent.org_hidden(ctx.session.id) if getattr(ctx, "session", None) else ()
+    if name in hidden:
+        # draft-description one-off sessions: no org record, only submit_draft allowed
+        if not (name == "submit_draft" and getattr(ctx, "session", None) and ctx.session.meta.get("draft_project")):
+            return "tool not available: %s" % name, True
     if not isinstance(args, dict) or "_invalid_json" in args:
         got = args.get("_invalid_json") if isinstance(args, dict) else args
         return ("the arguments were not valid JSON (got: %s). Send one JSON object: %s, for example %s"
@@ -1012,6 +1048,20 @@ def t_bash(ctx, a):
     cmd = a.get("command")
     if not isinstance(cmd, str) or not cmd.strip():
         raise ToolError("command is required")
+    # group rules (org)
+    agent_rec = org.load().get("agents", {}).get(ctx.session.id)
+    if agent_rec:
+        role = org.role_of(ctx.session.id) or {}
+        group = role.get("group")
+        if group == "alignment":
+            proj = org.project_of(ctx.session.id) or {}
+            check = str((proj.get("check") or "./check")).strip()
+            if cmd.strip() != check:
+                return "alignment agents may only run the project check command: %s" % check, True
+        elif group == "spec":
+            kind0 = classify_tool("bash", a)[0]
+            if kind0 != "test":
+                return "spec agents may only run test commands", True
     rule, which = command_rule(ctx.session.meta, cmd)
     if rule == "deny":
         return command_refusal(which), True
@@ -1488,3 +1538,59 @@ def t_create_task(ctx, a):
 
 def t_my_seat(ctx, a):
     return agent.org_brief(ctx.session.id), False
+
+
+def t_approve(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    r = _org(lambda: org.approve_task(task, by=ctx.session.id))
+    return "approved %s" % r.get("task", {}).get("id", task), False
+
+
+def t_reject(ctx, a):
+    task = a.get("task")
+    reasons = a.get("reasons")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    if not isinstance(reasons, list):
+        raise ToolError("reasons is required")
+    r = _org(lambda: org.reject_task(task, reasons, by=ctx.session.id))
+    return "rejected %s" % r.get("task", {}).get("id", task), False
+
+
+def t_request_change(ctx, a):
+    project = a.get("project")
+    text = a.get("text")
+    if not isinstance(project, str) or not project.strip():
+        raise ToolError("project is required")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text is required")
+    r = _org(lambda: org.request_change(ctx.session.id, project, text))
+    tid = (r.get("request_task") or {}).get("id", "")
+    return "change requested in %s%s" % (project, (": " + tid) if tid else ""), False
+
+
+def t_suggest_description(ctx, a):
+    text = a.get("text")
+    why = a.get("why")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text is required")
+    if not isinstance(why, str) or not why.strip():
+        raise ToolError("why is required")
+    project = org.project_of(ctx.session.id)
+    if not project:
+        raise ToolError("not seated in a project")
+    sug = _org(lambda: org.suggest_description(project["id"], ctx.session.id, text, why))
+    return "suggestion %s recorded" % sug.get("id"), False
+
+
+def t_submit_draft(ctx, a):
+    text = a.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text is required")
+    project_id = ctx.session.meta.get("draft_project")
+    if not project_id:
+        raise ToolError("not a draft session")
+    draft = _org(lambda: org.add_draft(project_id, text))
+    return "draft %s submitted" % draft.get("id"), False

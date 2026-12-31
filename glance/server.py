@@ -766,6 +766,50 @@ class Handler(BaseHTTPRequestHandler):
                 s = agent.events.get(aid)
                 if s is None or s.meta.get("closed"):
                     return self.send(400, {"error": "no such session: %s" % aid})
+            if op == "draft_description":
+                from glance import providers as prov
+                pid = (args or {}).get("project_id")
+                project = (org.load().get("projects") or {}).get(pid)
+                if not project or not (project.get("root") or "").strip():
+                    return self.send(400, {"error": "no such project or project root not set"})
+                root = project["root"]
+                provider = (args or {}).get("provider") or "openai"
+                model = (args or {}).get("model") or "gpt-4.1-mini"
+                entries = prov.clean_entries([{"provider": provider, "model": model}])
+                chain = prov.chain(entries)
+                s = events.create({"root": root, "provider": entries[0]["provider"], "model": entries[0]["model"], "models": entries, "title": "draft description"})
+                s.meta["alone"] = True
+                s.meta["draft_project"] = pid
+                s.meta["grants"] = [{"path": root, "mode": "ro"}]
+                s.save_meta()
+                r = agent.runner_class(chain)(s, chain[0], root, chain=chain)
+                agent.runners[s.id] = r
+                prompt = (
+                    "Read this project and write a goals-style description covering every existing feature. "
+                    "Be concrete and complete. When ready, call submit_draft with the full description text."
+                )
+                def run_draft(sid=s.id):
+                    rr = agent.runners.get(sid)
+                    try:
+                        if rr:
+                            rr.say(prompt)
+                            # wait for completion
+                            for _ in range(600):
+                                if not rr.busy:
+                                    break
+                                time.sleep(0.1)
+                    finally:
+                        try:
+                            agent.close(sid)
+                        except Exception:
+                            pass
+                        try:
+                            agent.runners.pop(sid, None)
+                            shutil.rmtree(events.SESSIONS / sid, ignore_errors=True)
+                        except Exception:
+                            pass
+                threading.Thread(target=run_draft, daemon=True).start()
+                return self.send(200, {"ok": True, "session": s.id, "project": pid})
             whitelist = {
                 "create_role": org.create_role,
                 "update_role": org.update_role,
@@ -775,6 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                 "delete_project": org.delete_project,
                 "create_desk": org.create_desk,
                 "rename_desk": org.rename_desk,
+                "update_desk": org.update_desk,
                 "delete_desk": org.delete_desk,
                 "create_seat": org.create_seat,
                 "delete_seat": org.delete_seat,
@@ -790,6 +835,12 @@ class Handler(BaseHTTPRequestHandler):
                 "update_task": org.update_task,
                 "delete_task": org.delete_task,
                 "run_project_tests": org.run_project_tests,
+                "approve_task": org.approve_task,
+                "reject_task": org.reject_task,
+                "request_change": org.request_change,
+                "suggest_description": org.suggest_description,
+                "decide_suggestion": org.decide_suggestion,
+                "answer": org.answer,
                 "duplicate": agent.duplicate,
             }
             if op in ("create_project", "update_project") and args.get("root"):

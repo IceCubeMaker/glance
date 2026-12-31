@@ -558,8 +558,27 @@ class ClaudeCodeRunner(agent.Runner):
         if ag == "main":
             seat = org.seat_of(self.session.id)
             if seat:
-                role = org.role_of(self.session.id)
-                perms = set(role.get("permissions", [])) if role else set()
+                role = org.role_of(self.session.id) or {}
+                perms = set(role.get("permissions", []))
+                group = role.get("group")
+                if group == "planning":
+                    return "tool %s is not available for the planning group" % name
+                if group == "alignment":
+                    if name not in ("Read", "Glob", "Grep", "Bash"):
+                        return "tool %s is not available for the alignment group" % name
+                    if name == "Bash":
+                        cmd = str(args.get("command") or "")
+                        proj = org.project_of(self.session.id) or {}
+                        check = str((proj.get("check") or "./check")).strip()
+                        if cmd.strip() != check:
+                            return "alignment agents may only run the project check command: %s" % check
+                if group == "docs":
+                    if name not in ("Read", "Glob", "Grep", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+                        return "tool %s is not available for the docs group" % name
+                if group == "spec" and name == "Bash":
+                    kind0 = tools.classify_tool("bash", {"command": args.get("command") or ""})[0]
+                    if kind0 != "test":
+                        return "spec agents may only run test commands"
                 if name == "Bash" and "run" not in perms:
                     return (
                         "you may not run commands: your seat role has no run permission"

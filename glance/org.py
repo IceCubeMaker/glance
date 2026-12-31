@@ -2353,75 +2353,105 @@ def access_for(agent_id: str) -> list[dict[str, str]]:
         if not root or not os.path.isdir(root):
             return []
         root_n = _norm_path(root)
-        # determine mode per layer for group (section 2/3)
-        # planning: no files at all
-        # alignment: read laws+tests+code, no docs, no write (except approvals handled elsewhere; data says read)
-        # spec: read+write laws/tests, no code/docs
-        # code: read laws+tests, write code, no docs
-        # docs: read laws/tests/code, read+write docs
+
         layer_mode = {
             "planning": {"laws": "none", "tests": "none", "code": "none", "docs": "none"},
             "alignment": {"laws": "ro", "tests": "ro", "code": "ro", "docs": "none"},
             "spec": {"laws": "rw", "tests": "rw", "code": "none", "docs": "none"},
             "code": {"laws": "ro", "tests": "ro", "code": "rw", "docs": "none"},
             "docs": {"laws": "ro", "tests": "ro", "code": "ro", "docs": "rw"},
-        }.get(group, {"laws": "none", "tests": "none", "code": "none", "docs": "none"})
+        }.get(group)
+        if layer_mode is None:
+            return []
+        if group == "planning":
+            return []
 
-        # Precompute other-project roots inside this root for masking
-        other_roots = []
+        base = layer_mode["code"]  # default for unclassified files
+        grants = [{"path": root_n, "mode": base}]
+
+        # explicit layer dir/file overrides
+        layers = project.get("layers") or _default_layers()
+        for layer, mode in layer_mode.items():
+            if mode == base:
+                continue
+            for pat in (layers.get(layer) or []):
+                if any(ch in pat for ch in "*?["):
+                    continue
+                p = pat
+                if not os.path.isabs(p):
+                    p = os.path.join(root_n, p)
+                p = _norm_path(p)
+                grants.append({"path": p, "mode": mode})
+
+        # per-file grants for existing files (makes lookup precise)
+        for dirpath, dirnames, filenames in os.walk(root_n):
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                # skip files owned by another (nested) project
+                skip = False
+                for other in _org["projects"].values():
+                    if other["id"] == project["id"]:
+                        continue
+                    _normalize_project(other)
+                    oroot = (other.get("root") or "").strip()
+                    if not oroot:
+                        continue
+                    oroot_n = _norm_path(oroot)
+                    if _is_under(root_n, oroot_n) and oroot_n != root_n and _is_under(full, oroot_n):
+                        skip = True
+                        break
+                if skip:
+                    continue
+                layer = layer_of(project["id"], full)
+                mode = layer_mode[layer]
+                if mode != base:
+                    grants.append({"path": full, "mode": mode})
+                else:
+                    # include explicit path for clarity/compat
+                    grants.append({"path": full, "mode": mode})
+
+        # mask other projects inside this root
         for other in _org["projects"].values():
             if other["id"] == project["id"]:
                 continue
+            _normalize_project(other)
             oroot = (other.get("root") or "").strip()
             if not oroot:
                 continue
             oroot_n = _norm_path(oroot)
-            if oroot_n == root_n:
-                # same-root handled by ownership; but mask nothing here (paths disambiguate)
-                continue
-            if _is_under(root_n, oroot_n):
-                other_roots.append(oroot_n)
+            if _is_under(root_n, oroot_n) and oroot_n != root_n:
+                grants.append({"path": oroot_n, "mode": "none"})
 
-        files = _scan_project_files(root_n, limit=2000)
-        result = []
-        for f in files:
-            # mask files belonging to nested other projects
-            masked = False
-            for oroot in other_roots:
-                if _is_under(oroot, f) or f == oroot:
-                    masked = True
-                    break
-            if masked:
-                result.append({"path": f, "mode": "none"})
+        # dedupe (skip non-existent paths; check_grant requires existence)
+        out = []
+        seen = set()
+        for g in grants:
+            k = (g["path"], g["mode"])
+            if k in seen:
                 continue
-            # ownership check for same-root projects with paths
-            try:
-                owner = file_owner(f)
-            except OrgError:
-                # claimed by two projects -> no access
-                result.append({"path": f, "mode": "none"})
+            if not os.path.exists(g["path"]):
                 continue
-            if owner != project["id"]:
-                result.append({"path": f, "mode": "none"})
-                continue
-            layer = layer_of(project["id"], f)
-            mode = layer_mode.get(layer, "none")
-            result.append({"path": f, "mode": mode})
-        return result
+            seen.add(k)
+            out.append(g)
+        return out
 
 
-def request_change(from_agent_id: str, target_project_id: str, text: str) -> dict[str, Any]:
+def request_change(from_agent_id: str | None, target_project_id: str, text: str) -> dict[str, Any]:
     """Cross-project request (spec section 6). Planning agents may not request."""
     text = (text or "").strip()
     if not text or len(text) > 4000:
         raise OrgError("request text must be 1..4000 characters")
     with LOCK:
         load()
-        agent = _org["agents"].get(from_agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {from_agent_id}")
-        if agent.get("group") == "planning":
-            raise OrgError("planning agents cannot request changes")
+        by = from_agent_id or "user"
+        if from_agent_id and from_agent_id != "user":
+            agent = _org["agents"].get(from_agent_id)
+            if not agent:
+                raise OrgError(f"no such agent: {from_agent_id}")
+            if agent.get("group") == "planning":
+                raise OrgError("planning agents cannot request changes")
         project = _org["projects"].get(target_project_id)
         if not project:
             raise OrgError(f"no such project: {target_project_id}")
@@ -2435,9 +2465,9 @@ def request_change(from_agent_id: str, target_project_id: str, text: str) -> dic
             target_project_id, align_role,
             f"Request: {text[:80]}",
             text,
-            kind="request", state="proposed", by=from_agent_id,
+            kind="request", state="proposed", by=by,
         )
-        task["from_agent"] = from_agent_id
+        task["from_agent"] = by
         _org["tasks"][task["id"]] = task
         _ensure_approval_task(task)
         save()
