@@ -1,0 +1,4 @@
+force-exclude = true
+
+[format]
+exclude = ["*"]
