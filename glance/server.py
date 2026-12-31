@@ -231,6 +231,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(
                 200, f.read_bytes(), TYPES.get(f.suffix, "application/octet-stream")
             )
+        if path == "/api/describe":
+            from glance import deadcode as dc
+            p = q.get("path") or "."
+            pp = pathlib.Path(p)
+            if pp.is_dir():
+                files = [fp for fp in dc._iter_files(pp) if fp.suffix.lower() not in {".md", ".markdown"}]
+                files = sorted(files)[:300]
+                items = []
+                for fp in files:
+                    status, text, _ = dc.parse_file_header(fp)
+                    items.append({"path": str(fp), "status": status, "text": text})
+                return self.send(200, {"items": items})
+            else:
+                status, text, _ = dc.parse_file_header(pp)
+                return self.send(200, {"path": str(pp), "status": status, "text": text})
         if path == "/api/theme":
             return self.send(200, theme())
         if path == "/api/sessions":

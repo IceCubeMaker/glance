@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from glance import events
 
-PERMISSIONS = ("read", "write", "run", "web", "spawn", "ask_user", "assign")
+PERMISSIONS = ("read", "write", "run", "web", "spawn", "ask_user", "assign", "docs")
 
 PERMISSION_TEXT = {
     "read": "read project files",
@@ -28,6 +28,7 @@ PERMISSION_TEXT = {
     "spawn": "spawn subagents",
     "ask_user": "ask the user questions",
     "assign": "create tasks for any role in the project",
+    "docs": "read and write the documentation (Markdown)",
 }
 
 

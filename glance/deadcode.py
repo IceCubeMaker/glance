@@ -830,6 +830,84 @@ def _nix_deadnix(root, files):
 
 # ---------------- round 2: untyped / naming / goto / length / layout ----------------
 
+
+def header_comment_token(path):
+    suf = pathlib.Path(path).suffix.lower()
+    if suf in {".py", ".gd", ".sh", ".nix", ".toml"}:
+        return "#"
+    if suf in {".js", ".mjs", ".ts", ".tsx", ".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".hh", ".hxx", ".java", ".cs", ".kt", ".swift", ".go", ".rs", ".php"}:
+        return "//"
+    if suf in {".lua", ".sql", ".hs"}:
+        return "--"
+    # shebang-based shell
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(256)
+        if first.startswith(b"#!") and (b"bash" in first or b"/sh" in first or b"env sh" in first):
+            return "#"
+    except OSError:
+        pass
+    return None
+
+def parse_file_header(path):
+    """Return (status, text_or_reason, lines_consumed).
+    status: 'ok' | 'missing' | 'malformed'
+    For ok, text_or_reason is joined header text (without token prefix).
+    """
+    token = header_comment_token(path)
+    if token is None:
+        return ("missing", "no description", 0)
+    try:
+        lines = pathlib.Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return ("missing", "no description", 0)
+    i = 0
+    # skip shebang, encoding, SPDX
+    if i < len(lines) and lines[i].startswith("#!"):
+        i += 1
+    if i < len(lines) and re.match(r'^[ \t\f]*#.*coding[:=][ \t]*([-_.a-zA-Z0-9]+)', lines[i]):
+        i += 1
+    if i < len(lines) and re.search(r'SPDX-License-Identifier:', lines[i]):
+        i += 1
+    # collect header comment lines
+    header = []
+    j = i
+    while j < len(lines):
+        line = lines[j]
+        if line.startswith(token + " ") or line == token:
+            header.append(line)
+            j += 1
+            if len(header) > 3:
+                break
+            continue
+        break
+    if not header:
+        return ("missing", "no description", 0)
+    if len(header) > 3:
+        return ("malformed", "header must be 1-3 line comments", 0)
+    # validate first line
+    first = header[0][len(token):].lstrip(" ") if header[0].startswith(token) else header[0]
+    # format: "File: <one sentence ending with '.', max 100 chars>"
+    if not first.startswith("File: "):
+        return ("malformed", 'first line must start with "%s File: "' % token, 0)
+    sentence = first[len("File: "):]
+    if not sentence.endswith("."):
+        return ("malformed", "first line must end with '.'", 0)
+    if len(first) > 100:
+        return ("malformed", "first line must be at most 100 chars", 0)
+    # detail lines: "<token> <text>" (already matched)
+    for h in header[1:]:
+        rest = h[len(token):]
+        if not rest.startswith(" "):
+            return ("malformed", "detail lines must start with '%s '" % token, 0)
+    texts = []
+    for h in header:
+        t = h[len(token):]
+        if t.startswith(" "):
+            t = t[1:]
+        texts.append(t.strip())
+    return ("ok", " ".join([t for t in texts if t]), j - i)
+
 def _read_text(path):
     try:
         return pathlib.Path(path).read_text(errors="replace")
@@ -3461,6 +3539,1184 @@ def baseline_problems(root, baseline):
         if new_sup > 0:
             problems.append({"file":rel,"line":1,"kind":"suppression","name":"suppression","what":f"suppression comments added in new/changed file vs baseline (0 -> {new_sup}); do not add suppressions","tool":"baseline"})
     return problems
+
+# ---------------- round 4 ----------------
+
+_HUNGARIAN_RE = re.compile(r'^(str|int|bool|b|i|f|arr|obj)[A-Z]')
+
+def _is_hungarian(name):
+    return bool(_HUNGARIAN_RE.match(name or ""))
+
+def _py_type_name(ann):
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        return ann.value
+    if isinstance(ann, ast.Name):
+        return ann.id
+    if isinstance(ann, ast.Attribute):
+        return ann.attr
+    if isinstance(ann, ast.Subscript):
+        return _py_type_name(ann.value)
+    return None
+
+def _py_is_float_type(ann):
+    n = _py_type_name(ann)
+    return n in {"float"}
+
+def _py_is_int_type(ann):
+    n = _py_type_name(ann)
+    return n in {"int"}
+
+def _py_is_str_type(ann):
+    n = _py_type_name(ann)
+    return n in {"str"}
+
+def _py_ann_or_literal_type(node, env):
+    # returns 'float','int','str' or None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return "bool"
+        if isinstance(node.value, int):
+            return "int"
+        if isinstance(node.value, float):
+            return "float"
+        if isinstance(node.value, str):
+            return "str"
+        return None
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.Call):
+        # int()/float()/str() constructors
+        if isinstance(node.func, ast.Name) and node.func.id in {"int","float","str"}:
+            return node.func.id
+    return None
+
+def _py_collect_typed_env(tree):
+    env = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            t = _py_type_name(node.annotation)
+            if t in {"int","float","str","bool"}:
+                env[node.target.id] = t
+        if isinstance(node, ast.FunctionDef) or isinstance(node, ast.AsyncFunctionDef):
+            for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                t = _py_type_name(arg.annotation)
+                if arg.arg and t in {"int","float","str","bool"}:
+                    env[arg.arg] = t
+            if node.args.vararg and node.args.vararg.annotation:
+                t = _py_type_name(node.args.vararg.annotation)
+                if t in {"int","float","str","bool"}:
+                    env[node.args.vararg.arg] = t
+            if node.args.kwarg and node.args.kwarg.annotation:
+                t = _py_type_name(node.args.kwarg.annotation)
+                if t in {"int","float","str","bool"}:
+                    env[node.args.kwarg.arg] = t
+    # also infer from simple literal assignments
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            t = _py_ann_or_literal_type(node.value, env)
+            if t:
+                env.setdefault(node.targets[0].id, t)
+    return env
+
+def _py_body_ends_exit(body):
+    if not body:
+        return False
+    last = body[-1]
+    if isinstance(last, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+        return True
+    # if/else where both branches exit
+    if isinstance(last, ast.If):
+        if last.orelse and _py_body_ends_exit(last.body) and _py_body_ends_exit(last.orelse):
+            return True
+    return False
+
+def _py_has_call(node):
+    return any(isinstance(n, ast.Call) for n in ast.walk(node))
+
+def _py_is_sleep_call(node):
+    # time.sleep, asyncio.sleep, sleep, etc.
+    if not isinstance(node, ast.Call):
+        return False
+    f = node.func
+    if isinstance(f, ast.Name) and f.id == "sleep":
+        return True
+    if isinstance(f, ast.Attribute) and f.attr == "sleep":
+        return True
+    if isinstance(f, ast.Attribute) and f.attr == "delay_msec":
+        return True
+    return False
+
+def _py_lock_context_name(node):
+    # with <x> as y:  or with lock:
+    if not isinstance(node, ast.With) and not isinstance(node, ast.AsyncWith):
+        return None
+    for item in node.items:
+        ctx = item.context_expr
+        # name contains lock/rlock/semaphore/condition/mutex
+        name = ""
+        if isinstance(ctx, ast.Name):
+            name = ctx.id
+        elif isinstance(ctx, ast.Attribute):
+            name = ctx.attr
+        elif isinstance(ctx, ast.Call):
+            if isinstance(ctx.func, ast.Name):
+                name = ctx.func.id
+            elif isinstance(ctx.func, ast.Attribute):
+                name = ctx.func.attr
+        low = name.lower()
+        if any(k in low for k in ("lock", "mutex", "semaphore", "condition", "rlock")):
+            return name or "lock"
+    return None
+
+def _py_parent_map(tree):
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    return parents
+
+def _py_in_loop(node, parents):
+    cur = node
+    while cur in parents:
+        cur = parents[cur]
+        if isinstance(cur, (ast.For, ast.AsyncFor, ast.While)):
+            return cur
+    return None
+
+def _py_in_lock(node, parents):
+    cur = node
+    while cur in parents:
+        cur = parents[cur]
+        if isinstance(cur, (ast.With, ast.AsyncWith)) and _py_lock_context_name(cur):
+            return cur
+    return None
+
+def _py_round4(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        try:
+            tree = ast.parse(src)
+        except Exception:
+            continue
+        env = _py_collect_typed_env(tree)
+        parents = _py_parent_map(tree)
+
+        # hungarian: params and assigned names
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+                    if arg.arg in {"self","cls"}:
+                        continue
+                    if _is_hungarian(arg.arg):
+                        _add_problem(problems, rel, getattr(arg, "lineno", node.lineno), "hungarian", arg.arg,
+                                     "do not encode the type in the name; rename it to say what it holds", "naming")
+                if node.args.vararg and _is_hungarian(node.args.vararg.arg):
+                    _add_problem(problems, rel, node.lineno, "hungarian", node.args.vararg.arg,
+                                 "do not encode the type in the name; rename it to say what it holds", "naming")
+                if node.args.kwarg and _is_hungarian(node.args.kwarg.arg):
+                    _add_problem(problems, rel, node.lineno, "hungarian", node.args.kwarg.arg,
+                                 "do not encode the type in the name; rename it to say what it holds", "naming")
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                if _is_hungarian(node.id):
+                    _add_problem(problems, rel, getattr(node, "lineno", 1), "hungarian", node.id,
+                                 "do not encode the type in the name; rename it to say what it holds", "naming")
+
+        # else-after-exit
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If) and node.orelse:
+                # if body ends with exit and there is an else/elif
+                if _py_body_ends_exit(node.body):
+                    # report on the else/elif line
+                    oline = getattr(node.orelse[0], "lineno", node.lineno)
+                    _add_problem(problems, rel, oline, "else-after-exit", "else",
+                                 "drop the else: the branch already exits", "control")
+
+        # no-default-arm (match)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Match):
+                has_default = False
+                for case in node.cases:
+                    pat = case.pattern
+                    if isinstance(pat, ast.MatchAs) and pat.pattern is None:
+                        has_default = True
+                    if isinstance(pat, ast.MatchAs) and isinstance(pat.pattern, ast.MatchOr):
+                        pass
+                    # wildcard '_' is MatchAs(name='_' pattern=None) in some versions
+                    if isinstance(pat, ast.MatchAs) and pat.name == '_' and pat.pattern is None:
+                        has_default = True
+                    # Python 3.10 ast: wildcard is MatchAs(pattern=None, name=None) or MatchAs(name='_')
+                    if getattr(pat, 'pattern', 'x') is None and (getattr(pat, 'name', None) in (None, '_')):
+                        has_default = True
+                if not has_default:
+                    _add_problem(problems, rel, node.lineno, "no-default-arm", "match",
+                                 "add a default arm", "control")
+
+        # empty-catch
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try):
+                for h in node.handlers:
+                    body = h.body
+                    empty = False
+                    if len(body) == 0:
+                        empty = True
+                    elif len(body) == 1 and isinstance(body[0], ast.Pass):
+                        empty = True
+                    elif len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+                        # docstring-like, still empty
+                        empty = True
+                    if empty:
+                        _add_problem(problems, rel, h.lineno, "empty-catch", "except",
+                                     "handle the error: log it, re-raise, or return explicitly", "control")
+
+        # mutable-default
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defaults = list(node.args.defaults) + list(node.args.kw_defaults)
+                for d in defaults:
+                    if d is None:
+                        continue
+                    bad = False
+                    if isinstance(d, (ast.List, ast.Dict, ast.Set)):
+                        bad = True
+                    if isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id in {"list","dict","set","bytearray"}:
+                        bad = True
+                    if bad:
+                        _add_problem(problems, rel, d.lineno, "mutable-default", node.name,
+                                     "do not use a mutable default argument; default to None and create it inside the function", "api")
+
+        # sleep-in-lock
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _py_is_sleep_call(node):
+                if _py_in_lock(node, parents):
+                    _add_problem(problems, rel, node.lineno, "sleep-in-lock", "sleep",
+                                 "do not sleep while holding a lock", "concurrency")
+
+        # string-concat-loop
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) and isinstance(node.target, ast.Name):
+                loop = _py_in_loop(node, parents)
+                if loop and env.get(node.target.id) == "str":
+                    _add_problem(problems, rel, node.lineno, "string-concat-loop", node.target.id,
+                                 "collect parts in a list and join", "perf")
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                loop = _py_in_loop(node, parents)
+                if loop and isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.Add):
+                    name = node.targets[0].id
+                    # s = s + ...
+                    left = node.value.left
+                    right = node.value.right
+                    if isinstance(left, ast.Name) and left.id == name and env.get(name) == "str":
+                        _add_problem(problems, rel, node.lineno, "string-concat-loop", name,
+                                     "collect parts in a list and join", "perf")
+                    if isinstance(right, ast.Name) and right.id == name and env.get(name) == "str":
+                        _add_problem(problems, rel, node.lineno, "string-concat-loop", name,
+                                     "collect parts in a list and join", "perf")
+
+        # call-in-loop-condition (while condition)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.While):
+                if _py_has_call(node.test):
+                    _add_problem(problems, rel, node.lineno, "call-in-loop-condition", "while",
+                                 "compute it before the loop / at the end of the body", "control")
+            # for x in f() is exempt per spec
+
+        # float-equality
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                left = node.left
+                right = node.comparators[0]
+                lt = _py_ann_or_literal_type(left, env)
+                rt = _py_ann_or_literal_type(right, env)
+                # float literal operand or float-typed variable
+                is_float = (lt == "float" or rt == "float")
+                if is_float:
+                    _add_problem(problems, rel, node.lineno, "float-equality", "==",
+                                 "compare with a tolerance", "numeric")
+
+        # implicit-int-division
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                lt = _py_ann_or_literal_type(node.left, env)
+                rt = _py_ann_or_literal_type(node.right, env)
+                if lt == "int" and rt == "int":
+                    _add_problem(problems, rel, node.lineno, "implicit-int-division", "/",
+                                 "use // for integer division (or make the float intent explicit)", "numeric")
+
+        # chained-compare-call
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare) and len(node.ops) >= 2:
+                operands = [node.left] + list(node.comparators)
+                if any(_py_has_call(op) for op in operands):
+                    _add_problem(problems, rel, node.lineno, "chained-compare-call", "compare",
+                                 "do not chain comparisons when an operand is a call; split them and store the call result", "control")
+
+        # infinite-loop
+        for node in ast.walk(tree):
+            if isinstance(node, ast.While):
+                is_true = isinstance(node.test, ast.Constant) and node.test.value is True
+                if is_true:
+                    if not _py_loop_has_exit(node.body):
+                        _add_problem(problems, rel, node.lineno, "infinite-loop", "while",
+                                     "this loop never exits; add a break, return, or a real condition", "control")
+
+        # recursion-base-case
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = node.name
+                if _py_calls_name(node.body, name):
+                    if not _py_has_base_case(node.body, name):
+                        _add_problem(problems, rel, node.lineno, "recursion-base-case", name,
+                                     "add a base case", "control")
+    # dedupe
+    seen = set()
+    out = []
+    for p in problems:
+        k = (p["file"], p["line"], p["kind"], p["name"], p.get("what"))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(p)
+    return out
+
+def _py_loop_has_exit(body):
+    # break/return/raise/exit call anywhere in body, but NOT inside nested loops' breaks
+    for node in body:
+        if _py_node_has_exit(node, in_loop=False):
+            return True
+    return False
+
+def _py_node_has_exit(node, in_loop):
+    # in_loop means we are inside a nested loop relative to the loop being checked
+    if isinstance(node, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(node, ast.Break) and not in_loop:
+        return True
+    if isinstance(node, ast.Continue) and not in_loop:
+        # continue is an exit of the current iteration but not of the loop; don't count as loop exit
+        pass
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        f = node.value.func
+        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+        if name in {"exit", "quit", "sys.exit", "os._exit"}:
+            return True
+    if isinstance(node, ast.Call):
+        f = node.func
+        name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+        if name in {"exit", "quit", "_exit"}:
+            return True
+    # don't descend into nested loops for break
+    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+        # check body for returns/raises/exits (but breaks inside this nested loop don't count for outer)
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (list,)):
+                continue
+        # walk children manually
+        for field, value in ast.iter_fields(node):
+            if field in ("body", "orelse", "finalbody"):
+                for item in (value if isinstance(value, list) else [value]):
+                    if isinstance(item, ast.AST) and _py_node_has_exit(item, in_loop=True):
+                        return True
+            else:
+                if isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, ast.AST) and _py_node_has_exit(item, in_loop=True):
+                            return True
+                elif isinstance(value, ast.AST) and _py_node_has_exit(value, in_loop=True):
+                    return True
+        return False
+    for field, value in ast.iter_fields(node):
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, ast.AST) and _py_node_has_exit(item, in_loop=in_loop):
+                    return True
+        elif isinstance(value, ast.AST):
+            if _py_node_has_exit(value, in_loop=in_loop):
+                return True
+    return False
+
+def _py_calls_name(stmts, name):
+    for s in stmts:
+        for node in ast.walk(s):
+            if isinstance(node, ast.Call):
+                f = node.func
+                if isinstance(f, ast.Name) and f.id == name:
+                    return True
+    return False
+
+def _py_has_base_case(body, name):
+    # an if whose body returns without calling name
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.If):
+            # check if body returns without calling name
+            if _py_body_returns_without_call(node.body, name):
+                return True
+            # also check orelse? not necessary
+    return False
+
+def _py_body_returns_without_call(body, name):
+    # must contain a return and that return path must not call name
+    has_return = False
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.Return):
+            has_return = True
+            if _py_calls_name([node.value] if node.value else [], name):
+                return False
+    if not has_return:
+        # could be raise as base case? spec says "an if whose body returns..."
+        return False
+    # also ensure no call to name anywhere in body
+    if _py_calls_name(body, name):
+        return False
+    return True
+
+def _gd_type_from_line(line):
+    # ": Type =" or ": Type" 
+    m = re.search(r':\s*([A-Za-z_]\w*)\b', line)
+    if m:
+        return m.group(1)
+    return None
+
+def _gd_collect_types(src):
+    env = {}
+    for line in src.splitlines():
+        # var name: Type
+        m = re.match(r'\s*(?:@export\S*\s+)?(?:var|const)\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)', line)
+        if m:
+            env[m.group(1)] = m.group(2)
+        # var name := "str" / 1 / 1.0
+        m = re.match(r'\s*(?:@export\S*\s+)?(?:var|const)\s+([A-Za-z_]\w*)\s*:?=\s*(.+)$', line)
+        if m:
+            name, val = m.group(1), m.group(2).strip()
+            if val.startswith('"') or val.startswith("'"):
+                env.setdefault(name, "String")
+            elif re.match(r'-?\d+\.\d+', val):
+                env.setdefault(name, "float")
+            elif re.match(r'-?\d+\b', val):
+                env.setdefault(name, "int")
+            elif val in {"true","false"}:
+                env.setdefault(name, "bool")
+        # typed params in func
+        m = re.match(r'\s*func\s+[A-Za-z_]\w*\s*\(([^)]*)\)', line)
+        if m:
+            for part in m.group(1).split(','):
+                pm = re.match(r'\s*([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)', part)
+                if pm:
+                    env[pm.group(1)] = pm.group(2)
+    return env
+
+def _gd_round4(root, files):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_python_like(src)
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+        env = _gd_collect_types(src)
+
+        # hungarian
+        for i, line in enumerate(lines, 1):
+            m = re.match(r'\s*(?:@export\S*\s+)?(?:var|const)\s+([A-Za-z_]\w*)\b', line)
+            if m and _is_hungarian(m.group(1)):
+                _add_problem(problems, rel, i, "hungarian", m.group(1), "do not encode the type in the name; rename it to say what it holds", "naming")
+            m = re.match(r'\s*func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)', line)
+            if m:
+                for part in m.group(2).split(','):
+                    pm = re.match(r'\s*(?:\.\.\.)?\s*([A-Za-z_]\w*)', part.strip())
+                    if pm and _is_hungarian(pm.group(1)):
+                        _add_problem(problems, rel, i, "hungarian", pm.group(1), "do not encode the type in the name; rename it to say what it holds", "naming")
+            # for loop var
+            m = re.match(r'\s*for\s+([A-Za-z_]\w*)\b', line)
+            if m and _is_hungarian(m.group(1)):
+                _add_problem(problems, rel, i, "hungarian", m.group(1), "do not encode the type in the name; rename it to say what it holds", "naming")
+
+        # else-after-exit (simple indentation-based)
+        # find if blocks
+        def indent_of(s):
+            return len(s) - len(s.lstrip('\t '))
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            m = re.match(r'^(\s*)(if|elif)\b.*:\s*(#.*)?$', line)
+            if m:
+                base = len(m.group(1))
+                # find body end
+                j = i + 1
+                body_lines = []
+                while j < len(lines):
+                    s = lines[j]
+                    if s.strip() == '':
+                        j += 1; continue
+                    ind = indent_of(s)
+                    if ind <= base:
+                        break
+                    body_lines.append(s.strip())
+                    j += 1
+                # check if body ends with exit
+                ends_exit = False
+                if body_lines:
+                    last = body_lines[-1]
+                    if re.match(r'^(return\b|break\b|continue\b)', last):
+                        ends_exit = True
+                # check next sibling
+                k = j
+                while k < len(lines) and lines[k].strip() == '':
+                    k += 1
+                if ends_exit and k < len(lines):
+                    s2 = lines[k]
+                    ind2 = indent_of(s2)
+                    if ind2 == base and re.match(r'^\s*(else|elif)\b', s2):
+                        _add_problem(problems, rel, k+1, "else-after-exit", "else",
+                                     "drop the else: the branch already exits", "control")
+            i += 1
+
+        # no-default-arm (match)
+        i = 0
+        while i < len(lines):
+            m = re.match(r'^(\s*)match\b.*:\s*$', lines[i])
+            if m:
+                base = len(m.group(1))
+                j = i + 1
+                has_default = False
+                while j < len(lines):
+                    s = lines[j]
+                    if s.strip() == '':
+                        j += 1; continue
+                    ind = indent_of(s)
+                    if ind <= base:
+                        break
+                    # pattern line at base+tab/spaces
+                    if re.match(r'^\s*_:\s*$', s) or re.match(r'^\s*var\s+[A-Za-z_]\w*\s*:\s*$', s):
+                        has_default = True
+                    # GDScript wildcard "_" 
+                    if re.match(r'^\s*_\s*:\s*$', s):
+                        has_default = True
+                    j += 1
+                if not has_default:
+                    _add_problem(problems, rel, i+1, "no-default-arm", "match", "add a default arm", "control")
+                i = j
+                continue
+            i += 1
+
+        # empty-catch - GDScript has no try/catch generally; skip
+
+        # mutable-default
+        for i, line in enumerate(lines, 1):
+            m = re.match(r'\s*func\s+[A-Za-z_]\w*\s*\(([^)]*)\)', line)
+            if not m:
+                continue
+            for part in m.group(1).split(','):
+                pm = re.match(r'\s*[A-Za-z_]\w*\s*(?::\s*[^=,]+)?\s*=\s*(.+)$', part.strip())
+                if pm:
+                    dv = pm.group(1).strip()
+                    if dv in {"[]", "{}", "Array()", "Dictionary()"} or dv.startswith("[") or dv.startswith("{"):
+                        if dv.startswith("[") or dv.startswith("{") or dv in {"Array()", "Dictionary()"}:
+                            _add_problem(problems, rel, i, "mutable-default", m.group(0).split('(')[0].replace('func','').strip(),
+                                         "do not use a mutable default argument; default to null and create it inside the function", "api")
+
+        # sleep-in-lock (mutex.lock() ... unlock() span)
+        lock_depth = 0
+        lock_line = 0
+        for i, line in enumerate(mlines, 1):
+            s = line.strip()
+            if re.search(r'\bmutex\.lock\s*\(|\.lock\s*\(', s) and not re.search(r'\bunlock\s*\(', s):
+                lock_depth += 1
+                lock_line = i
+            if lock_depth > 0 and re.search(r'\b(OS\.delay_msec|OS\.delay_usec|await\s+get_tree\(\)\.create_timer)\s*\(|\bsleep\s*\(', s):
+                _add_problem(problems, rel, i, "sleep-in-lock", "sleep", "do not sleep while holding a lock", "concurrency")
+            if re.search(r'\.unlock\s*\(', s) and lock_depth > 0:
+                lock_depth -= 1
+
+        # string-concat-loop
+        for i, line in enumerate(mlines, 1):
+            # detect loops
+            pass
+        # simple: track loop indentation stack
+        loop_stack = []
+        for i, line in enumerate(lines, 1):
+            s = line.rstrip('\n')
+            if not s.strip():
+                continue
+            ind = indent_of(s)
+            while loop_stack and ind <= loop_stack[-1][0]:
+                loop_stack.pop()
+            m = re.match(r'^(\s*)(for|while)\b', s)
+            if m:
+                loop_stack.append((len(m.group(1)), i))
+            if loop_stack:
+                # check concat
+                m2 = re.match(r'\s*([A-Za-z_]\w*)\s*\+=\s*(.+)$', s)
+                if m2 and env.get(m2.group(1)) == "String":
+                    _add_problem(problems, rel, i, "string-concat-loop", m2.group(1), "collect parts in a list and join", "perf")
+                m2 = re.match(r'\s*([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\+\s*(.+)$', s)
+                if m2 and m2.group(1) == m2.group(2) and env.get(m2.group(1)) == "String":
+                    _add_problem(problems, rel, i, "string-concat-loop", m2.group(1), "collect parts in a list and join", "perf")
+
+        # call-in-loop-condition (while)
+        for i, line in enumerate(lines, 1):
+            m = re.match(r'\s*while\s+(.+):\s*$', line)
+            if m:
+                cond = m.group(1)
+                # has a call? look for name(
+                if re.search(r'[A-Za-z_]\w*\s*\(', cond) and cond.strip() not in ("true", "false"):
+                    # ignore simple bool literals
+                    _add_problem(problems, rel, i, "call-in-loop-condition", "while", "compute it before the loop / at the end of the body", "control")
+
+        # float-equality
+        for i, line in enumerate(mlines, 1):
+            # find == or !=
+            for m in re.finditer(r'([A-Za-z_]\w*|\d+\.\d+)\s*(==|!=)\s*([A-Za-z_]\w*|\d+\.\d+)', line):
+                left, op, right = m.group(1), m.group(2), m.group(3)
+                def is_float_tok(tok):
+                    if re.match(r'\d+\.\d+$', tok): return True
+                    return env.get(tok) == "float"
+                if is_float_tok(left) or is_float_tok(right):
+                    _add_problem(problems, rel, i, "float-equality", op, "compare with a tolerance", "numeric")
+
+        # implicit-int-division
+        for i, line in enumerate(mlines, 1):
+            # look for / but not //, not /*
+            # naive: token around /
+            for m in re.finditer(r'([A-Za-z_]\w*|\d+)\s*/(?!/)\s*([A-Za-z_]\w*|\d+)', line):
+                left, right = m.group(1), m.group(2)
+                def is_int_tok(tok):
+                    if re.fullmatch(r'\d+', tok): return True
+                    return env.get(tok) in {"int"}
+                if is_int_tok(left) and is_int_tok(right):
+                    _add_problem(problems, rel, i, "implicit-int-division", "/", "use // for integer division (or make the float intent explicit)", "numeric")
+
+        # chained-compare-call - rare in GDScript; skip
+
+        # infinite-loop
+        i = 0
+        while i < len(lines):
+            m = re.match(r'^(\s*)while\s+(true|True)\s*:\s*$', lines[i])
+            if m:
+                base = len(m.group(1))
+                j = i + 1
+                has_exit = False
+                nested = 0
+                while j < len(lines):
+                    s = lines[j]
+                    if s.strip() == '':
+                        j += 1; continue
+                    ind = indent_of(s)
+                    if ind <= base:
+                        break
+                    # nested loop
+                    if re.match(r'^\s*(for|while)\b', s):
+                        # track nesting? simple: any break at base+1 level counts only for inner loops
+                        pass
+                    # break/return at this loop's direct level (ind == base + indent unit roughly) 
+                    # Simplify: any break/return/continue in body counts, but breaks inside nested loops don't count for outer.
+                    # We'll approximate: look for return/continue at any depth; look for break only at depth 1.
+                    if re.match(r'^\s*return\b', s) or re.match(r'^\s*continue\b', s):
+                        has_exit = True
+                    if re.match(r'^\s*break\b', s):
+                        # count only if not inside a nested loop
+                        # determine if inside nested loop by checking if there's a for/while between i and j at higher indent than base but lower than this line
+                        inner = False
+                        for k in range(i+1, j):
+                            sk = lines[k]
+                            if not sk.strip(): continue
+                            ik = indent_of(sk)
+                            if base < ik < indent_of(s) and re.match(r'^\s*(for|while)\b', sk):
+                                inner = True
+                        if not inner:
+                            has_exit = True
+                    j += 1
+                if not has_exit:
+                    _add_problem(problems, rel, i+1, "infinite-loop", "while", "this loop never exits; add a break, return, or a real condition", "control")
+                i = j
+                continue
+            i += 1
+
+        # recursion-base-case
+        func_re = re.compile(r'^(\s*)func\s+([A-Za-z_]\w*)\s*\(([^)]*)\)')
+        i = 0
+        while i < len(lines):
+            m = func_re.match(lines[i])
+            if not m:
+                i += 1; continue
+            base = len(m.group(1))
+            name = m.group(2)
+            j = i + 1
+            body = []
+            while j < len(lines):
+                s = lines[j]
+                if s.strip() == '':
+                    body.append(s); j += 1; continue
+                ind = indent_of(s)
+                if ind <= base and not s.lstrip().startswith('#'):
+                    break
+                body.append(s)
+                j += 1
+            body_text = "\n".join(body)
+            # direct self-call?
+            if re.search(r'\b' + re.escape(name) + r'\s*\(', body_text):
+                # has base case? an if whose body returns without calling name
+                has_base = False
+                k = 0
+                while k < len(body):
+                    bm = re.match(r'^(\s*)if\b', body[k])
+                    if bm:
+                        bbase = len(bm.group(1))
+                        kk = k + 1
+                        if_body = []
+                        while kk < len(body):
+                            s = body[kk]
+                            if s.strip() == '':
+                                kk += 1; continue
+                            if indent_of(s) <= bbase:
+                                break
+                            if_body.append(s)
+                            kk += 1
+                        if_text = "\n".join(if_body)
+                        if re.search(r'^\s*return\b', if_text, re.MULTILINE) and not re.search(r'\b' + re.escape(name) + r'\s*\(', if_text):
+                            has_base = True
+                            break
+                    k += 1
+                if not has_base:
+                    _add_problem(problems, rel, i+1, "recursion-base-case", name, "add a base case", "control")
+            i = j
+    # dedupe
+    seen=set(); out=[]
+    for p in problems:
+        k=(p['file'],p['line'],p['kind'],p['name'],p.get('what'))
+        if k in seen: continue
+        seen.add(k); out.append(p)
+    return out
+
+_C_FLOAT_TYPES = {"float","double","Float","Double","f32","f64","real","decimal","Decimal"}
+_C_INT_TYPES = {"int","long","short","byte","Int","Long","Short","Byte","i8","i16","i32","i64","i128","isize","u8","u16","u32","u64","u128","usize","integer","Integer","uint","ulong","ushort"}
+
+def _c_collect_types(masked, kind):
+    env = {}
+    # C/C++/Java/C#/TS style: Type name = ... or Type name;
+    for line in masked.splitlines():
+        # TS/JS: const name: Type = ... / let name: Type
+        m = re.findall(r'\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)', line)
+        for name, typ in m:
+            env[name] = typ
+        # C-style: int x = / float y = / double z
+        m = re.findall(r'\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*(?=[=;,)])', line)
+        for typ, name in m:
+            if typ in _C_FLOAT_TYPES or typ in _C_INT_TYPES or typ in {"string","String","str","bool","boolean","char"}:
+                env.setdefault(name, typ)
+        # Go: var name int / name := int literal? handled by literal
+        m = re.findall(r'\bvar\s+([A-Za-z_]\w*)\s+([A-Za-z_]\w*)', line)
+        for name, typ in m:
+            env[name] = typ
+        # Rust: let name: Type =
+        m = re.findall(r'\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)', line)
+        for name, typ in m:
+            env[name] = typ
+        # literals
+        m = re.findall(r'\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*(?::\s*[A-Za-z_]\w*)?\s*=\s*([^\n;]+)', line)
+        for name, val in m:
+            val = val.strip()
+            if name in env: continue
+            if re.match(r'^-?\d+\.\d+(?:f32|f64|f)?$', val):
+                env[name] = "float"
+            elif re.match(r'^-?\d+$', val):
+                env[name] = "int"
+            elif val.startswith('"') or val.startswith("'") or val.startswith('`'):
+                env[name] = "string"
+    return env
+
+def _c_is_float(env, tok):
+    if re.match(r'^-?\d+\.\d+(?:f32|f64|f)?$', tok): return True
+    t = env.get(tok)
+    return t in _C_FLOAT_TYPES
+
+def _c_is_int(env, tok):
+    if re.fullmatch(r'-?\d+', tok): return True
+    t = env.get(tok)
+    return t in _C_INT_TYPES
+
+def _c_is_string(env, tok):
+    t = env.get(tok)
+    return t in {"string","String","str","char*","const char*"}
+
+def _c_like_round4(root, files, kind):
+    problems = []
+    for p in files:
+        rel = _rel(root, p)
+        src = _read_text(p)
+        masked = _mask_c_like(src)
+        lines = src.splitlines()
+        mlines = masked.splitlines()
+        env = _c_collect_types(src, kind)
+
+        # hungarian (variables/params)
+        for i, line in enumerate(mlines, 1):
+            # declarations: type name, let/const/var name
+            for m in re.finditer(r'\b(?:let|const|var|val|mut)\s+([A-Za-z_]\w*)\b', line):
+                name = m.group(1)
+                if _is_hungarian(name):
+                    _add_problem(problems, rel, i, "hungarian", name, "do not encode the type in the name; rename it to say what it holds", "naming")
+            # function params
+            for fm in re.finditer(r'\b(?:function|fn|func|fun)?\s*[A-Za-z_]\w*\s*\(([^)]*)\)', line):
+                params = fm.group(1)
+                for part in _split_params(params):
+                    part = part.strip()
+                    if not part: continue
+                    # TS: name: type, C: type name, Rust: name: type, Go: name type
+                    # try name: type
+                    pm = re.match(r'(?:\.\.\.)?\s*([A-Za-z_]\w*)\s*:', part)
+                    if not pm:
+                        # C/Java: type name
+                        pm2 = re.match(r'.*\b([A-Za-z_]\w*)\s*$', part)
+                        if pm2:
+                            cand = pm2.group(1)
+                            # avoid type names
+                            if cand not in _C_INT_TYPES and cand not in _C_FLOAT_TYPES and cand not in {"void","String","string","bool","boolean"}:
+                                pm = pm2
+                    if pm:
+                        name = pm.group(1)
+                        if name not in {"self","this"} and _is_hungarian(name):
+                            _add_problem(problems, rel, i, "hungarian", name, "do not encode the type in the name; rename it to say what it holds", "naming")
+            # C-style declarations type name = ;
+            for m in re.finditer(r'\b(?:int|long|short|byte|float|double|char|bool|boolean|string|String|auto|var|let|val)\s+([A-Za-z_]\w*)\b', line):
+                name = m.group(1)
+                if _is_hungarian(name):
+                    _add_problem(problems, rel, i, "hungarian", name, "do not encode the type in the name; rename it to say what it holds", "naming")
+
+        # else-after-exit and empty-catch and infinite-loop and no-default-arm and sleep-in-lock and string-concat-loop
+        # call-in-loop-condition and float-equality and implicit-int-division and recursion-base-case
+        # We'll do line/brace based heuristics.
+        text = masked
+        # else-after-exit: look for "if (...) { ... return/throw/break/continue; } else"
+        # Simple heuristic: find blocks where last statement is exit and followed by else
+        # Use a simple scanner
+        def scan_blocks():
+            # returns list of (start_line_idx, end_line_idx, header) for brace blocks
+            stack = []
+            blocks = []
+            for idx, line in enumerate(mlines):
+                i2 = 0
+                while i2 < len(line):
+                    ch = line[i2]
+                    if ch == '{':
+                        stack.append(idx)
+                    elif ch == '}' and stack:
+                        start = stack.pop()
+                        blocks.append((start, idx))
+                    i2 += 1
+            return blocks
+        blocks = scan_blocks()
+
+        # Build a map from line index of "{" to block end
+        block_end = {}
+        stack = []
+        for idx, line in enumerate(mlines):
+            for ch in line:
+                if ch == '{':
+                    stack.append(idx)
+                elif ch == '}' and stack:
+                    start = stack.pop()
+                    block_end[start] = idx
+
+        # else-after-exit
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            if re.match(r'^if\b', s) and '{' in s:
+                # find block end
+                # find the { on this line
+                bstart = idx
+                bend = block_end.get(bstart)
+                if bend is None:
+                    continue
+                # check last statement in block
+                body_lines = [mlines[k].strip() for k in range(bstart+1, bend) if mlines[k].strip()]
+                if not body_lines:
+                    continue
+                last = body_lines[-1]
+                if re.match(r'^(return\b|throw\b|break\b|continue\b)', last):
+                    # look for else after bend
+                    tail = mlines[bend].strip()
+                    # could be "} else {" or "}" then next line "else"
+                    has_else = False
+                    else_line = bend
+                    if re.match(r'^\}\s*(else\b|elif\b)', tail):
+                        has_else = True
+                        else_line = bend
+                    elif bend + 1 < len(mlines) and re.match(r'^(else\b|elif\b)', mlines[bend+1].strip()):
+                        has_else = True
+                        else_line = bend + 1
+                    if has_else:
+                        _add_problem(problems, rel, else_line+1, "else-after-exit", "else",
+                                     "drop the else: the branch already exits", "control")
+
+        # no-default-arm (switch/match/when)
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            if kind == "rust" and re.match(r'^(?:let\s+.*=\s*)?match\b', s):
+                bend = block_end.get(idx)
+                if bend is None:
+                    # maybe { on next line
+                    for k in range(idx, min(idx+2, len(mlines))):
+                        if '{' in mlines[k]:
+                            bend = block_end.get(k); break
+                if bend is not None:
+                    block_text = "\n".join(mlines[idx:bend+1])
+                    if not re.search(r'=>\s*\{', block_text):
+                        pass
+                    if not re.search(r'\b_\s*=>', block_text):
+                        _add_problem(problems, rel, idx+1, "no-default-arm", "match", "add a default arm", "control")
+            elif kind in ("kotlin","swift") and re.match(r'^(?:.*=\s*)?when\b', s):
+                bend = block_end.get(idx)
+                if bend is None:
+                    for k in range(idx, min(idx+2, len(mlines))):
+                        if '{' in mlines[k]:
+                            bend = block_end.get(k); break
+                if bend is not None:
+                    block_text = "\n".join(mlines[idx:bend+1])
+                    if not re.search(r'\belse\s*->', block_text):
+                        _add_problem(problems, rel, idx+1, "no-default-arm", "when", "add a default arm", "control")
+            elif re.match(r'^switch\b', s):
+                bend = block_end.get(idx)
+                if bend is None:
+                    for k in range(idx, min(idx+2, len(mlines))):
+                        if '{' in mlines[k]:
+                            bend = block_end.get(k); break
+                if bend is not None:
+                    block_text = "\n".join(mlines[idx:bend+1])
+                    if not re.search(r'\bdefault\s*:', block_text):
+                        _add_problem(problems, rel, idx+1, "no-default-arm", "switch", "add a default arm", "control")
+
+        # empty-catch
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            # catch (...) { } or catch { }
+            m = re.match(r'^(?:}?\s*)?(?:catch|except)\b[^{]*\{(.*)$', s)
+            if m:
+                # find block end
+                bend = block_end.get(idx)
+                # if on same line
+                if bend == idx:
+                    # empty body on same line: catch (...) { }
+                    inner = s[s.find('{')+1:s.rfind('}')].strip()
+                    if inner == '':
+                        _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                elif bend is not None:
+                    body_lines = [mlines[k].strip() for k in range(idx+1, bend) if mlines[k].strip()]
+                    if len(body_lines) == 0:
+                        _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                    elif len(body_lines) == 1 and body_lines[0] in {"pass", "Pass", "PASS"}:
+                        _add_problem(problems, rel, idx+1, "empty-catch", "catch", "handle the error: log it, re-raise, or return explicitly", "control")
+                    # comments were masked out, so "only comment" becomes empty; handled
+
+        # sleep-in-lock
+        # detect lock scopes heuristically
+        lock_stack = []
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            # synchronized / lock(...) {
+            if re.match(r'^(synchronized\b|lock\s*\()', s) and '{' in s:
+                lock_stack.append(('brace', idx))
+            # C++ lock_guard/unique_lock
+            if re.search(r'\b(std::lock_guard|std::unique_lock|lock_guard|unique_lock)\s*<', s):
+                # scope-based until end of block - approximate by brace depth
+                lock_stack.append(('brace_scope', idx))
+            # mutex.lock() / mutex.lock()
+            if re.search(r'\b\w+\.lock\s*\(\s*\)', s) and not re.search(r'unlock', s):
+                lock_stack.append(('manual', idx))
+            # sleep call
+            if lock_stack and re.search(r'\b(Thread\.sleep|sleep|usleep|nanosleep|Sleep|std::this_thread::sleep_for|asyncio\.sleep|delay)\s*\(', s):
+                _add_problem(problems, rel, idx+1, "sleep-in-lock", "sleep", "do not sleep while holding a lock", "concurrency")
+            # unlock
+            if re.search(r'\b\w+\.unlock\s*\(\s*\)', s):
+                if lock_stack and lock_stack[-1][0] == 'manual':
+                    lock_stack.pop()
+            # closing brace pops brace locks (rough)
+            if '}' in s and lock_stack and lock_stack[-1][0] in ('brace','brace_scope'):
+                # pop one per closing brace heuristically
+                lock_stack.pop()
+
+        # string-concat-loop
+        # detect loop bodies by brace blocks whose header is for/while/do
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            if re.match(r'^(for|while|do)\b', s):
+                bend = block_end.get(idx)
+                if bend is None:
+                    for k in range(idx, min(idx+2, len(mlines))):
+                        if '{' in mlines[k]:
+                            bend = block_end.get(k); break
+                if bend is None:
+                    continue
+                for k in range(idx+1, bend):
+                    sl = mlines[k].strip()
+                    m = re.match(r'([A-Za-z_]\w*)\s*\+=\s*(.+);?$', sl)
+                    if m and _c_is_string(env, m.group(1)):
+                        _add_problem(problems, rel, k+1, "string-concat-loop", m.group(1), "collect parts in a list and join", "perf")
+                    m = re.match(r'([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\+\s*(.+);?$', sl)
+                    if m and m.group(1) == m.group(2) and _c_is_string(env, m.group(1)):
+                        _add_problem(problems, rel, k+1, "string-concat-loop", m.group(1), "collect parts in a list and join", "perf")
+
+        # call-in-loop-condition
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            m = re.match(r'^while\s*\((.+)\)\s*\{?', s)
+            if m:
+                cond = m.group(1)
+                if re.search(r'[A-Za-z_]\w*\s*\(', cond) and cond.strip() not in ("true","false","1","0"):
+                    _add_problem(problems, rel, idx+1, "call-in-loop-condition", "while", "compute it before the loop / at the end of the body", "control")
+            m = re.match(r'^for\s*\(([^;]*);([^;]*);([^)]*)\)\s*\{?', s)
+            if m:
+                cond = m.group(2)
+                if re.search(r'[A-Za-z_]\w*\s*\(', cond):
+                    _add_problem(problems, rel, idx+1, "call-in-loop-condition", "for", "compute it before the loop / at the end of the body", "control")
+            # do-while: check while(...) after } 
+            m = re.match(r'^\}?\s*while\s*\((.+)\)\s*;?\s*$', s)
+            if m and idx > 0:
+                # was this a do-while? look back for do
+                # rough: if previous non-empty contains '}' of a do block
+                cond = m.group(1)
+                # check if there's a do before
+                has_do = False
+                # scan back a bit
+                for k in range(idx-1, max(-1, idx-20), -1):
+                    if re.match(r'^\s*do\b', mlines[k].strip()):
+                        has_do = True; break
+                if has_do and re.search(r'[A-Za-z_]\w*\s*\(', cond) and cond.strip() not in ("true","false","1","0"):
+                    _add_problem(problems, rel, idx+1, "call-in-loop-condition", "do-while", "compute it before the loop / at the end of the body", "control")
+
+        # float-equality
+        for idx, line in enumerate(mlines):
+            for m in re.finditer(r'([A-Za-z_]\w*|\d+\.\d+(?:f)?)\s*(==|!=|===|!==)\s*([A-Za-z_]\w*|\d+\.\d+(?:f)?)', line):
+                left, op, right = m.group(1), m.group(2), m.group(3)
+                if _c_is_float(env, left) or _c_is_float(env, right):
+                    _add_problem(problems, rel, idx+1, "float-equality", op, "compare with a tolerance", "numeric")
+
+        # implicit-int-division
+        for idx, line in enumerate(mlines):
+            # skip comment-like markers already masked; avoid // and /*
+            for m in re.finditer(r'(?<!/)([A-Za-z_]\w*|\d+)\s*/(?![/*=])\s*([A-Za-z_]\w*|\d+)', line):
+                left, right = m.group(1), m.group(2)
+                if _c_is_int(env, left) and _c_is_int(env, right):
+                    # allow explicit JS/TS/Java forms
+                    prefix = line[:m.start()]
+                    if kind in ("js","ts","tsx") and re.search(r'(Math\.trunc|Math\.floor|Math\.floorDiv)\s*\(\s*$', prefix):
+                        continue
+                    if kind == "java" and re.search(r'(Math\.floorDiv)\s*\(\s*$', prefix):
+                        continue
+                    if kind in ("python","gdscript"):
+                        msg = "use // for integer division (or make the float intent explicit)"
+                    elif kind in ("js","ts","tsx"):
+                        msg = "use Math.trunc(a/b) or Math.floor(a/b) to make integer division explicit"
+                    elif kind in ("java",):
+                        msg = "make integer division intent explicit (e.g. Math.floorDiv(a,b))"
+                    elif kind in ("c","cpp"):
+                        msg = "make integer division intent explicit (e.g. a / b with integer types is truncating; cast or use a named helper)"
+                    elif kind in ("csharp",):
+                        msg = "make integer division intent explicit"
+                    elif kind in ("go",):
+                        msg = "make integer division intent explicit"
+                    elif kind in ("rust",):
+                        msg = "make integer division intent explicit"
+                    else:
+                        msg = "make integer division intent explicit"
+                    _add_problem(problems, rel, idx+1, "implicit-int-division", "/", msg, "numeric")
+
+        # chained-compare-call (mostly Python; C-like doesn't chain compares but JS has no; skip)
+
+        # infinite-loop
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            is_inf = False
+            if re.match(r'^while\s*\(\s*(true|1)\s*\)\s*\{?', s, re.IGNORECASE):
+                is_inf = True
+            if re.match(r'^for\s*\(\s*;\s*;\s*\)\s*\{?', s):
+                is_inf = True
+            if kind == "rust" and re.match(r'^loop\s*\{?', s):
+                is_inf = True
+            if is_inf:
+                bend = block_end.get(idx)
+                if bend is None:
+                    for k in range(idx, min(idx+2, len(mlines))):
+                        if '{' in mlines[k]:
+                            bend = block_end.get(k); break
+                if bend is not None:
+                    has_exit = False
+                    # scan body but skip breaks inside nested loops
+                    nested_loop_depth = 0
+                    for k in range(idx+1, bend):
+                        sl = mlines[k].strip()
+                        # nested loop start?
+                        if re.match(r'^(for|while|do|loop)\b', sl) and ('{' in sl):
+                            nested_loop_depth += 1
+                        # count closes roughly
+                        # detect exit
+                        if re.match(r'^(return\b|throw\b)', sl):
+                            has_exit = True
+                        if re.search(r'\b(exit|process\.exit|System\.exit|os\.Exit)\s*\(', sl):
+                            has_exit = True
+                        if re.match(r'^break\b', sl) and nested_loop_depth == 0:
+                            has_exit = True
+                        # end of nested loop
+                        if '}' in sl and nested_loop_depth > 0:
+                            nested_loop_depth -= 1
+                    if not has_exit:
+                        _add_problem(problems, rel, idx+1, "infinite-loop", "loop", "this loop never exits; add a break, return, or a real condition", "control")
+
+        # recursion-base-case
+        # find function definitions and check for direct self call
+        func_patterns = [
+            r'\bfunction\s+([A-Za-z_]\w*)\s*\(',
+            r'\b(?:fn|func|fun)\s+([A-Za-z_]\w*)\s*\(',
+            r'\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{',  # C/Java/C# method
+        ]
+        seen_funcs = set()
+        for idx, line in enumerate(mlines):
+            s = line.strip()
+            name = None
+            for pat in func_patterns:
+                m = re.search(pat, s)
+                if m:
+                    cand = m.group(1)
+                    if cand not in ('if','for','while','switch','catch','return','function','else'):
+                        name = cand
+                        break
+            if not name or name in seen_funcs:
+                continue
+            # must have a brace block
+            bend = block_end.get(idx)
+            if bend is None:
+                for k in range(idx, min(idx+2, len(mlines))):
+                    if '{' in mlines[k]:
+                        bend = block_end.get(k); break
+            if bend is None:
+                continue
+            seen_funcs.add((name, idx))
+            body_text = "\n".join(mlines[idx+1:bend])
+            if re.search(r'\b' + re.escape(name) + r'\s*\(', body_text):
+                # has base case? an if whose body returns without calling name
+                has_base = False
+                for k in range(idx+1, bend):
+                    sl = mlines[k].strip()
+                    if re.match(r'^if\b', sl):
+                        ibend = block_end.get(k)
+                        if ibend is None or ibend > bend:
+                            continue
+                        if_text = "\n".join(mlines[k+1:ibend])
+                        if re.search(r'\breturn\b', if_text) and not re.search(r'\b' + re.escape(name) + r'\s*\(', if_text):
+                            has_base = True
+                            break
+                if not has_base:
+                    _add_problem(problems, rel, idx+1, "recursion-base-case", name, "add a base case", "control")
+    # dedupe
+    seen=set(); out=[]
+    for p in problems:
+        k=(p['file'],p['line'],p['kind'],p['name'],p.get('what'))
+        if k in seen: continue
+        seen.add(k); out.append(p)
+    return out
 def check(root, paths=None, max_function_lines=None, max_complexity=None, max_nesting=None, max_tiny_classes=None, max_line_length=None, baseline=None):
     root = pathlib.Path(root)
     keep = _load_keep(root)
@@ -3622,6 +4878,14 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     if not isinstance(mll, int) or isinstance(mll, bool) or mll < 40 or mll > 500:
         mll = 120
     all_text_files = py_files + js_files + ts_files + gd_files + rs_files + go_files + cs_files + kt_files + sw_files + c_files + cpp_files + java_files + php_files + pl_files + lua_files + bat_files + f90_files + sh_files + nix_files
+
+    # round 4
+    problems.extend(_py_round4(root, py_ok))
+    problems.extend(_gd_round4(root, gd_files))
+    for kind_name, flist in (("js", js_files), ("ts", ts_files), ("rust", rs_files), ("go", go_files), ("csharp", cs_files), ("kotlin", kt_files), ("swift", sw_files), ("c", c_files), ("cpp", cpp_files), ("java", java_files), ("php", php_files)):
+        if flist:
+            problems.extend(_c_like_round4(root, flist, kind_name))
+
     problems.extend(_line_rules(root, all_text_files, mll))
 
     # round 3: python rules

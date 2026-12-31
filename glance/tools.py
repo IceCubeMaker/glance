@@ -25,6 +25,19 @@ from glance.rounds import ALONE
 
 MAX_RESULT = 30_000        # characters of tool output sent back to the model
 MAX_EVENT_OUTPUT = 4_000   # characters of output kept in the event log
+
+def _is_markdown(path):
+    return pathlib.Path(str(path)).suffix.lower() in {".md", ".markdown"}
+
+def _md_ok(ctx):
+    try:
+        return "docs" in org.permissions_of(ctx.agent)
+    except Exception:
+        return False
+
+_MD_READ_REFUSAL = "Markdown files are the user's; agents do not read them"
+_MD_WRITE_REFUSAL = "Markdown files are the user's; agents do not write them"
+
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "result"}
 
 
@@ -36,6 +49,8 @@ S = {"type": "string"}
 SPECS = [
     {"name": "read", "description": "Read a text file (numbered lines). Use offset/limit for big files.",
      "parameters": _obj({"path": S, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, ["path"])},
+    {"name": "describe", "description": "Show the 1-3 line header description of a file or every source file under a folder. Markdown files are skipped.",
+     "parameters": _obj({"path": S, "paths": {"type": "array", "items": S}}, [])},
     {"name": "glob", "description": "List files matching a glob pattern such as '**/*.py', under path (default: the working directory).",
      "parameters": _obj({"pattern": S, "path": S}, ["pattern"])},
     {"name": "grep", "description": "Search file contents with a regular expression. Returns path:line:text.",
@@ -312,9 +327,82 @@ def _paired(ctx, name, args, fn, detail=None):
 
 
 # ---------- explore ----------
+
+def _describe_one(ctx, path):
+    p = pathlib.Path(path)
+    # markdown skipped
+    if p.suffix.lower() in {".md", ".markdown"}:
+        return None
+    try:
+        rp = p.resolve()
+    except OSError:
+        rp = p
+    if not ctx.can_read(rp):
+        return "%s: no access" % ctx.rel(rp)
+    if not p.is_file():
+        return "%s: no access" % ctx.rel(rp)
+    status, text, _ = deadcode.parse_file_header(p)
+    rel = ctx.rel(rp)
+    if status == "ok":
+        return "%s: %s" % (rel, text)
+    if status == "malformed":
+        return "%s: (malformed header: %s)" % (rel, text)
+    return "%s: (no description)" % rel
+
+def t_describe(ctx, a):
+    def go():
+        paths = a.get("paths")
+        path = a.get("path")
+        targets = []
+        if isinstance(paths, list):
+            for it in paths:
+                if isinstance(it, str) and it.strip():
+                    targets.append(it)
+        elif isinstance(path, str) and path.strip():
+            targets.append(path)
+        if not targets:
+            raise ToolError("path or paths is required")
+        out = []
+        more = 0
+        for raw in targets:
+            try:
+                p = ctx.path(raw)
+            except ToolError:
+                out.append("%s: no access" % raw)
+                continue
+            if p.is_dir():
+                files = []
+                for fp in deadcode._iter_files(p):
+                    if fp.suffix.lower() in {".md", ".markdown"}:
+                        continue
+                    files.append(fp)
+                files = sorted(files, key=lambda x: str(x))
+                cap = 300
+                extra = 0
+                if len(files) > cap:
+                    extra = len(files) - cap
+                    files = files[:cap]
+                for fp in files:
+                    line = _describe_one(ctx, fp)
+                    if line is not None:
+                        out.append(line)
+                if extra:
+                    out.append("... and %d more files" % extra)
+            else:
+                line = _describe_one(ctx, p)
+                if line is None:
+                    # markdown skipped silently? but prompt says "describe skips Markdown"
+                    out.append("%s: (no description)" % raw)
+                else:
+                    out.append(line)
+        return "\n".join(out) if out else "(no files)", False, {"count": len(out)}
+    return _paired(ctx, "describe", a, go)
+
 def t_read(ctx, a):
     def go():
         p = ctx.path(a.get("path"))
+        if _is_markdown(p) and not _md_ok(ctx):
+            raise ToolError(_MD_READ_REFUSAL)
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
         data = p.read_bytes()
@@ -354,8 +442,13 @@ def t_glob(ctx, a):
     def go():
         base = ctx.path(a.get("path") or ".")
         pat = a.get("pattern") or "*"
-        hits = [ctx.rel(p) for p in _walk(base, ctx)
-                if fnmatch.fnmatch(str(p.relative_to(base)), pat) or fnmatch.fnmatch(p.name, pat)]
+        allow_md = _md_ok(ctx)
+        hits = []
+        for p in _walk(base, ctx):
+            if not allow_md and _is_markdown(p):
+                continue
+            if fnmatch.fnmatch(str(p.relative_to(base)), pat) or fnmatch.fnmatch(p.name, pat):
+                hits.append(ctx.rel(p))
         out = "\n".join(hits[:500]) + ("\n… %d more" % (len(hits) - 500) if len(hits) > 500 else "")
         return out or "no files match", False, {"count": len(hits)}
     return _paired(ctx, "glob", a, go, detail="glob: %s" % a.get("pattern"))
@@ -365,17 +458,31 @@ def t_grep(ctx, a):
     def go():
         pat = a.get("pattern") or ""
         base = ctx.path(a.get("path") or ".")
+        allow_md = _md_ok(ctx)
+        if base.is_file() and _is_markdown(base) and not allow_md:
+            raise ToolError(_MD_READ_REFUSAL)
         if shutil.which("rg"):
-            r = subprocess.run(["rg", "-n", "--no-heading", "--max-columns", "300", "-e", pat, str(base)],
-                               capture_output=True, text=True, timeout=60)
+            cmd = ["rg", "-n", "--no-heading", "--max-columns", "300"]
+            if not allow_md:
+                cmd += ["--glob", "!*.md", "--glob", "!*.markdown"]
+            cmd += ["-e", pat, str(base)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if r.returncode == 2:
                 raise ToolError(r.stderr.strip() or "rg failed")
             keep = []
             for line in r.stdout.splitlines():
                 fpath = line.split(":", 1)[0]
-                if ctx.can_read(pathlib.Path(fpath).resolve()):
+                try:
+                    rp = pathlib.Path(fpath).resolve()
+                except OSError:
+                    rp = pathlib.Path(fpath)
+                if not allow_md and _is_markdown(rp):
+                    continue
+                if ctx.can_read(rp):
                     keep.append(line)
-            out = "\n".join(keep).replace(str(ctx.root) + "/", "")
+            out = "\n".join(keep[:500]).replace(str(ctx.root) + "/", "")
+            if len(keep) > 500:
+                out += "\n… %d more matches" % (len(keep) - 500)
         else:
             try:
                 rx = re.compile(pat)
@@ -384,18 +491,21 @@ def t_grep(ctx, a):
             rows = []
             files = [base] if base.is_file() else _walk(base, ctx)
             for p in files:
+                if not allow_md and _is_markdown(p):
+                    continue
                 try:
                     for i, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
                         if rx.search(line):
                             rows.append("%s:%d:%s" % (ctx.rel(p), i, line[:300]))
+                            if len(rows) >= 500:
+                                break
                 except OSError:
-                    pass
-                if len(rows) > 2000:
+                    continue
+                if len(rows) >= 500:
                     break
             out = "\n".join(rows)
-        n = out.count("\n") + (1 if out else 0)
-        return clip(out or "no matches", MAX_RESULT), False, {"matches": n}
-    return _paired(ctx, "grep", a, go, detail="grep: %s" % a.get("pattern"))
+        return out or "no matches", False, None
+    return _paired(ctx, "grep", a, go, detail="grep: %s" % (a.get("pattern") or "")[:60])
 
 
 # ---------- write ----------
@@ -409,6 +519,8 @@ def _diff(old, new, name):
 def t_write(ctx, a):
     def go():
         p = ctx.path(a.get("path"), write=True)
+        if _is_markdown(p) and not _md_ok(ctx):
+            raise ToolError(_MD_WRITE_REFUSAL)
         if p.name == ".glance-keep":
             raise ToolError(deadcode.keep_write_refusal())
         if p.name == ".glance-allow":
@@ -434,6 +546,8 @@ def t_write(ctx, a):
 def t_edit(ctx, a):
     def go():
         p = ctx.path(a.get("path"), write=True)
+        if _is_markdown(p) and not _md_ok(ctx):
+            raise ToolError(_MD_WRITE_REFUSAL)
         if p.name == ".glance-keep":
             raise ToolError(deadcode.keep_write_refusal())
         if p.name == ".glance-allow":
@@ -1113,10 +1227,26 @@ def t_dead_code(ctx, a):
         return deadcode.format(res), False, {"problems": len(res.get("problems") or []), "skipped": len(res.get("skipped") or [])}
     return _paired(ctx, "dead_code", a, go)
 
+def _bash_writes_markdown(cmd):
+    s = cmd or ""
+    if not re.search(r'\.md(?:arkdown)?\b', s):
+        return False
+    if re.search(r'[>&]+\s*\S*\.md(?:arkdown)?\b', s):
+        return True
+    if re.search(r'\btee\b[^\n|;]*\.md(?:arkdown)?\b', s):
+        return True
+    if re.search(r'\bsed\b[^\n|;]*-i[^\n|;]*\.md(?:arkdown)?\b', s):
+        return True
+    if re.search(r'\b(?:mv|cp|touch|install|dd)\b[^\n|;]*\.md(?:arkdown)?\b', s):
+        return True
+    return False
+
 def t_bash(ctx, a):
     cmd = a.get("command")
     if not isinstance(cmd, str) or not cmd.strip():
         raise ToolError("command is required")
+    if not _md_ok(ctx) and _bash_writes_markdown(cmd):
+        raise ToolError(_MD_WRITE_REFUSAL)
     rule, which = command_rule(ctx.session.meta, cmd)
     if rule == "deny":
         return command_refusal(which), True

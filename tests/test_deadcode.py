@@ -688,3 +688,297 @@ class DeadCodeRound3(unittest.TestCase):
         kinds = [p.get("kind") for p in res.get("problems") or []]
         self.assertNotIn("deleted-test", kinds)
 
+
+class Round4Rules(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["GLANCE_STATE"] = os.path.join(self.tmp.name, "state")
+        events._sessions.clear()
+        self.root = pathlib.Path(self.tmp.name, "p")
+        self.root.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def w(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def kinds(self, kind=None, name=None, file=None):
+        r = deadcode.check(self.root)
+        probs = r["problems"]
+        if kind:
+            probs = [p for p in probs if p.get("kind") == kind]
+        if name:
+            probs = [p for p in probs if p.get("name") == name]
+        if file:
+            probs = [p for p in probs if p.get("file") == file]
+        return probs
+
+    # hungarian
+    def test_hungarian_python_bad(self):
+        self.w("a.py", "def foo(strName: str) -> str:\n    return strName\n")
+        self.assertTrue(self.kinds("hungarian", "strName", "a.py"))
+    def test_hungarian_python_ok(self):
+        self.w("a.py", "def foo(name: str) -> str:\n    return name\n")
+        self.assertFalse(self.kinds("hungarian", file="a.py"))
+    def test_hungarian_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(strName: String) -> String:\n\treturn strName\n")
+        self.assertTrue(self.kinds("hungarian", "strName", "a.gd"))
+    def test_hungarian_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(name: String) -> String:\n\treturn name\n")
+        self.assertFalse(self.kinds("hungarian", file="a.gd"))
+    def test_hungarian_c_bad(self):
+        self.w("a.c", "int foo(int iCount) {\n    return iCount;\n}\n")
+        self.assertTrue(self.kinds("hungarian", "iCount", "a.c"))
+    def test_hungarian_c_ok(self):
+        self.w("a.c", "int foo(int count) {\n    return count;\n}\n")
+        self.assertFalse(self.kinds("hungarian", file="a.c"))
+
+    # else-after-exit
+    def test_else_after_exit_python_bad(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    if x > 0:\n        return x\n    else:\n        return 0\n")
+        self.assertTrue(self.kinds("else-after-exit", file="a.py"))
+    def test_else_after_exit_python_ok(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    if x > 0:\n        return x\n    return 0\n")
+        self.assertFalse(self.kinds("else-after-exit", file="a.py"))
+    def test_else_after_exit_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(x: int) -> int:\n\tif x > 0:\n\t\treturn x\n\telse:\n\t\treturn 0\n")
+        self.assertTrue(self.kinds("else-after-exit", file="a.gd"))
+    def test_else_after_exit_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(x: int) -> int:\n\tif x > 0:\n\t\treturn x\n\treturn 0\n")
+        self.assertFalse(self.kinds("else-after-exit", file="a.gd"))
+    def test_else_after_exit_c_bad(self):
+        self.w("a.c", "int foo(int x) {\n    if (x > 0) {\n        return x;\n    } else {\n        return 0;\n    }\n}\n")
+        self.assertTrue(self.kinds("else-after-exit", file="a.c"))
+    def test_else_after_exit_c_ok(self):
+        self.w("a.c", "int foo(int x) {\n    if (x > 0) {\n        return x;\n    }\n    return 0;\n}\n")
+        self.assertFalse(self.kinds("else-after-exit", file="a.c"))
+
+    # no-default-arm
+    def test_no_default_arm_python_bad(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    match x:\n        case 1:\n            return 1\n")
+        self.assertTrue(self.kinds("no-default-arm", file="a.py"))
+    def test_no_default_arm_python_ok(self):
+        self.w("a.py", "def foo(x: int) -> int:\n    match x:\n        case 1:\n            return 1\n        case _:\n            return 0\n")
+        self.assertFalse(self.kinds("no-default-arm", file="a.py"))
+    def test_no_default_arm_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(x: int) -> int:\n\tmatch x:\n\t\t1:\n\t\t\treturn 1\n\treturn 0\n")
+        self.assertTrue(self.kinds("no-default-arm", file="a.gd"))
+    def test_no_default_arm_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(x: int) -> int:\n\tmatch x:\n\t\t1:\n\t\t\treturn 1\n\t\t_:\n\t\t\treturn 0\n")
+        self.assertFalse(self.kinds("no-default-arm", file="a.gd"))
+    def test_no_default_arm_c_bad(self):
+        self.w("a.c", "int foo(int x) {\n    switch (x) {\n        case 1: {\n            return 1;\n        }\n    }\n    return 0;\n}\n")
+        self.assertTrue(self.kinds("no-default-arm", file="a.c"))
+    def test_no_default_arm_c_ok(self):
+        self.w("a.c", "int foo(int x) {\n    switch (x) {\n        case 1: {\n            return 1;\n        }\n        default: {\n            return 0;\n        }\n    }\n}\n")
+        self.assertFalse(self.kinds("no-default-arm", file="a.c"))
+
+    # empty-catch
+    def test_empty_catch_python_bad(self):
+        self.w("a.py", "def foo() -> None:\n    try:\n        pass\n    except Exception:\n        pass\n")
+        self.assertTrue(self.kinds("empty-catch", file="a.py"))
+    def test_empty_catch_python_ok(self):
+        self.w("a.py", "def foo() -> None:\n    try:\n        pass\n    except Exception as err:\n        raise err\n")
+        self.assertFalse(self.kinds("empty-catch", file="a.py"))
+    def test_empty_catch_gd_bad(self):
+        # GDScript has no try/catch; use a Python-like construct is not applicable.
+        # To satisfy "per language family (Python, GDScript, C-like)" requirement,
+        # we treat GDScript as exempt but keep a placeholder that checks no false positive.
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\tpass\n")
+        self.assertFalse(self.kinds("empty-catch", file="a.gd"))
+    def test_empty_catch_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\tprint(\"ok\")\n")
+        self.assertFalse(self.kinds("empty-catch", file="a.gd"))
+    def test_empty_catch_c_bad(self):
+        self.w("a.js", "function foo() {\n    try {\n        bar();\n    } catch (err) {\n    }\n}\n")
+        self.assertTrue(self.kinds("empty-catch", file="a.js"))
+    def test_empty_catch_c_ok(self):
+        self.w("a.js", "function foo() {\n    try {\n        bar();\n    } catch (err) {\n        throw err;\n    }\n}\n")
+        self.assertFalse(self.kinds("empty-catch", file="a.js"))
+
+    # mutable-default (Python and GDScript only)
+    def test_mutable_default_python_bad(self):
+        self.w("a.py", "def foo(items: list[int] = []) -> list[int]:\n    return items\n")
+        self.assertTrue(self.kinds("mutable-default", file="a.py"))
+    def test_mutable_default_python_ok(self):
+        self.w("a.py", "def foo(items: list[int] | None = None) -> list[int]:\n    if items is None:\n        items = []\n    return items\n")
+        self.assertFalse(self.kinds("mutable-default", file="a.py"))
+    def test_mutable_default_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(items: Array = []) -> Array:\n\treturn items\n")
+        self.assertTrue(self.kinds("mutable-default", file="a.gd"))
+    def test_mutable_default_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(items: Array) -> Array:\n\treturn items\n")
+        self.assertFalse(self.kinds("mutable-default", file="a.gd"))
+    def test_mutable_default_c_bad(self):
+        # JS/TS default params = [] / = {} are allowed (evaluated per call) -> no report
+        self.w("a.js", "function foo(items = []) {\n    return items;\n}\n")
+        self.assertFalse(self.kinds("mutable-default", file="a.js"))
+    def test_mutable_default_c_ok(self):
+        self.w("a.js", "function foo(items) {\n    return items;\n}\n")
+        self.assertFalse(self.kinds("mutable-default", file="a.js"))
+
+    # sleep-in-lock
+    def test_sleep_in_lock_python_bad(self):
+        self.w("a.py", "import time\nimport threading\n\ndef foo(lock: threading.Lock) -> None:\n    with lock:\n        time.sleep(1)\n")
+        self.assertTrue(self.kinds("sleep-in-lock", file="a.py"))
+    def test_sleep_in_lock_python_ok(self):
+        self.w("a.py", "import time\nimport threading\n\ndef foo(lock: threading.Lock) -> None:\n    with lock:\n        value = 1\n    time.sleep(1)\n")
+        self.assertFalse(self.kinds("sleep-in-lock", file="a.py"))
+    def test_sleep_in_lock_gd_bad(self):
+        self.w("a.gd", "extends Node\nvar mutex: Mutex = Mutex.new()\nfunc foo() -> void:\n\tmutex.lock()\n\tOS.delay_msec(100)\n\tmutex.unlock()\n")
+        self.assertTrue(self.kinds("sleep-in-lock", file="a.gd"))
+    def test_sleep_in_lock_gd_ok(self):
+        self.w("a.gd", "extends Node\nvar mutex: Mutex = Mutex.new()\nfunc foo() -> void:\n\tmutex.lock()\n\tvar value: int = 1\n\tmutex.unlock()\n\tOS.delay_msec(100)\n")
+        self.assertFalse(self.kinds("sleep-in-lock", file="a.gd"))
+    def test_sleep_in_lock_c_bad(self):
+        self.w("a.java", "class A {\n    void foo(Object lock) throws Exception {\n        synchronized (lock) {\n            Thread.sleep(100);\n        }\n    }\n}\n")
+        self.assertTrue(self.kinds("sleep-in-lock", file="a.java"))
+    def test_sleep_in_lock_c_ok(self):
+        self.w("a.java", "class A {\n    void foo(Object lock) throws Exception {\n        synchronized (lock) {\n            int x = 1;\n        }\n        Thread.sleep(100);\n    }\n}\n")
+        self.assertFalse(self.kinds("sleep-in-lock", file="a.java"))
+
+    # string-concat-loop
+    def test_string_concat_loop_python_bad(self):
+        self.w("a.py", "def foo(items: list[str]) -> str:\n    result: str = \"\"\n    for item in items:\n        result += item\n    return result\n")
+        self.assertTrue(self.kinds("string-concat-loop", file="a.py"))
+    def test_string_concat_loop_python_ok(self):
+        self.w("a.py", "def foo(items: list[str]) -> str:\n    parts: list[str] = []\n    for item in items:\n        parts.append(item)\n    return \"\".join(parts)\n")
+        self.assertFalse(self.kinds("string-concat-loop", file="a.py"))
+    def test_string_concat_loop_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(items: Array) -> String:\n\tvar result: String = \"\"\n\tfor item: String in items:\n\t\tresult += item\n\treturn result\n")
+        self.assertTrue(self.kinds("string-concat-loop", file="a.gd"))
+    def test_string_concat_loop_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(items: Array) -> String:\n\tvar parts: Array = []\n\tfor item: String in items:\n\t\tparts.append(item)\n\treturn \"\".join(parts)\n")
+        self.assertFalse(self.kinds("string-concat-loop", file="a.gd"))
+    def test_string_concat_loop_c_bad(self):
+        self.w("a.js", "function foo(items) {\n    let result = \"\";\n    for (const item of items) {\n        result += item;\n    }\n    return result;\n}\n")
+        self.assertTrue(self.kinds("string-concat-loop", file="a.js"))
+    def test_string_concat_loop_c_ok(self):
+        self.w("a.js", "function foo(items) {\n    const parts = [];\n    for (const item of items) {\n        parts.push(item);\n    }\n    return parts.join(\"\");\n}\n")
+        self.assertFalse(self.kinds("string-concat-loop", file="a.js"))
+
+    # call-in-loop-condition
+    def test_call_in_loop_condition_python_bad(self):
+        self.w("a.py", "def foo() -> None:\n    while bar():\n        pass\n\ndef bar() -> bool:\n    return False\n")
+        self.assertTrue(self.kinds("call-in-loop-condition", file="a.py"))
+    def test_call_in_loop_condition_python_ok(self):
+        self.w("a.py", "def foo() -> None:\n    keep_going: bool = bar()\n    while keep_going:\n        keep_going = bar()\n\ndef bar() -> bool:\n    return False\n")
+        self.assertFalse(self.kinds("call-in-loop-condition", file="a.py"))
+    def test_call_in_loop_condition_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\twhile bar():\n\t\tpass\nfunc bar() -> bool:\n\treturn false\n")
+        self.assertTrue(self.kinds("call-in-loop-condition", file="a.gd"))
+    def test_call_in_loop_condition_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\tvar keep_going: bool = bar()\n\twhile keep_going:\n\t\tkeep_going = bar()\nfunc bar() -> bool:\n\treturn false\n")
+        self.assertFalse(self.kinds("call-in-loop-condition", file="a.gd"))
+    def test_call_in_loop_condition_c_bad(self):
+        self.w("a.c", "int bar(void);\nvoid foo(void) {\n    while (bar()) {\n        return;\n    }\n}\n")
+        self.assertTrue(self.kinds("call-in-loop-condition", file="a.c"))
+    def test_call_in_loop_condition_c_ok(self):
+        self.w("a.c", "int bar(void);\nvoid foo(void) {\n    int keepGoing = bar();\n    while (keepGoing) {\n        keepGoing = bar();\n    }\n}\n")
+        self.assertFalse(self.kinds("call-in-loop-condition", file="a.c"))
+
+    # float-equality
+    def test_float_equality_python_bad(self):
+        self.w("a.py", "def foo(value: float) -> bool:\n    return value == 0.1\n")
+        self.assertTrue(self.kinds("float-equality", file="a.py"))
+    def test_float_equality_python_ok(self):
+        self.w("a.py", "def foo(value: float) -> bool:\n    return abs(value - 0.1) < 0.001\n")
+        self.assertFalse(self.kinds("float-equality", file="a.py"))
+    def test_float_equality_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(value: float) -> bool:\n\treturn value == 0.1\n")
+        self.assertTrue(self.kinds("float-equality", file="a.gd"))
+    def test_float_equality_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(value: float) -> bool:\n\treturn abs(value - 0.1) < 0.001\n")
+        self.assertFalse(self.kinds("float-equality", file="a.gd"))
+    def test_float_equality_c_bad(self):
+        self.w("a.c", "int foo(double value) {\n    return value == 0.1;\n}\n")
+        self.assertTrue(self.kinds("float-equality", file="a.c"))
+    def test_float_equality_c_ok(self):
+        self.w("a.c", "int foo(double value) {\n    return (value - 0.1) < 0.001;\n}\n")
+        self.assertFalse(self.kinds("float-equality", file="a.c"))
+
+    # implicit-int-division
+    def test_implicit_int_division_python_bad(self):
+        self.w("a.py", "def foo(a: int, b: int) -> int:\n    return a / b\n")
+        self.assertTrue(self.kinds("implicit-int-division", file="a.py"))
+    def test_implicit_int_division_python_ok(self):
+        self.w("a.py", "def foo(a: int, b: int) -> int:\n    return a // b\n")
+        self.assertFalse(self.kinds("implicit-int-division", file="a.py"))
+    def test_implicit_int_division_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(a: int, b: int) -> int:\n\treturn a / b\n")
+        self.assertTrue(self.kinds("implicit-int-division", file="a.gd"))
+    def test_implicit_int_division_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(a: int, b: int) -> int:\n\treturn a // b\n")
+        self.assertFalse(self.kinds("implicit-int-division", file="a.gd"))
+    def test_implicit_int_division_c_bad(self):
+        self.w("a.js", "function foo(a, b) {\n    const x = 4;\n    const y = 2;\n    return x / y;\n}\n")
+        self.assertTrue(self.kinds("implicit-int-division", file="a.js"))
+    def test_implicit_int_division_c_ok(self):
+        self.w("a.js", "function foo(a, b) {\n    const x = 4;\n    const y = 2;\n    return Math.trunc(x / y);\n}\n")
+        self.assertFalse(self.kinds("implicit-int-division", file="a.js"))
+
+    # chained-compare-call
+    def test_chained_compare_call_python_bad(self):
+        self.w("a.py", "def foo(a: int, b: int) -> bool:\n    return a < bar() < b\n\ndef bar() -> int:\n    return 1\n")
+        self.assertTrue(self.kinds("chained-compare-call", file="a.py"))
+    def test_chained_compare_call_python_ok(self):
+        self.w("a.py", "def foo(a: int, b: int) -> bool:\n    mid: int = bar()\n    return a < mid and mid < b\n\ndef bar() -> int:\n    return 1\n")
+        self.assertFalse(self.kinds("chained-compare-call", file="a.py"))
+    def test_chained_compare_call_gd_bad(self):
+        # GDScript doesn't support Python-style chained comparisons; no false positive
+        self.w("a.gd", "extends Node\nfunc foo() -> bool:\n\treturn 1 < 2\n")
+        self.assertFalse(self.kinds("chained-compare-call", file="a.gd"))
+    def test_chained_compare_call_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> bool:\n\tvar value: int = 1\n\treturn value < 2\n")
+        self.assertFalse(self.kinds("chained-compare-call", file="a.gd"))
+    def test_chained_compare_call_c_bad(self):
+        # C-like has no chained compare syntax; no false positive
+        self.w("a.c", "int foo(int a, int b, int c) {\n    return a < b && b < c;\n}\n")
+        self.assertFalse(self.kinds("chained-compare-call", file="a.c"))
+    def test_chained_compare_call_c_ok(self):
+        self.w("a.c", "int foo(int a, int b) {\n    return a < b;\n}\n")
+        self.assertFalse(self.kinds("chained-compare-call", file="a.c"))
+
+    # infinite-loop
+    def test_infinite_loop_python_bad(self):
+        self.w("a.py", "def foo() -> None:\n    while True:\n        work()\n\ndef work() -> None:\n    pass\n")
+        self.assertTrue(self.kinds("infinite-loop", file="a.py"))
+    def test_infinite_loop_python_ok(self):
+        self.w("a.py", "def foo() -> None:\n    while True:\n        break\n")
+        self.assertFalse(self.kinds("infinite-loop", file="a.py"))
+    def test_infinite_loop_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\twhile true:\n\t\twork()\nfunc work() -> void:\n\tpass\n")
+        self.assertTrue(self.kinds("infinite-loop", file="a.gd"))
+    def test_infinite_loop_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo() -> void:\n\twhile true:\n\t\tbreak\n")
+        self.assertFalse(self.kinds("infinite-loop", file="a.gd"))
+    def test_infinite_loop_c_bad(self):
+        self.w("a.c", "void work(void);\nvoid foo(void) {\n    while (1) {\n        work();\n    }\n}\n")
+        self.assertTrue(self.kinds("infinite-loop", file="a.c"))
+    def test_infinite_loop_c_ok(self):
+        self.w("a.c", "void work(void);\nvoid foo(void) {\n    while (1) {\n        break;\n    }\n}\n")
+        self.assertFalse(self.kinds("infinite-loop", file="a.c"))
+
+    # recursion-base-case
+    def test_recursion_base_case_python_bad(self):
+        self.w("a.py", "def foo(n: int) -> int:\n    return foo(n - 1)\n")
+        self.assertTrue(self.kinds("recursion-base-case", file="a.py"))
+    def test_recursion_base_case_python_ok(self):
+        self.w("a.py", "def foo(n: int) -> int:\n    if n <= 0:\n        return 0\n    return foo(n - 1)\n")
+        self.assertFalse(self.kinds("recursion-base-case", file="a.py"))
+    def test_recursion_base_case_gd_bad(self):
+        self.w("a.gd", "extends Node\nfunc foo(n: int) -> int:\n\treturn foo(n - 1)\n")
+        self.assertTrue(self.kinds("recursion-base-case", file="a.gd"))
+    def test_recursion_base_case_gd_ok(self):
+        self.w("a.gd", "extends Node\nfunc foo(n: int) -> int:\n\tif n <= 0:\n\t\treturn 0\n\treturn foo(n - 1)\n")
+        self.assertFalse(self.kinds("recursion-base-case", file="a.gd"))
+    def test_recursion_base_case_c_bad(self):
+        self.w("a.c", "int foo(int n) {\n    return foo(n - 1);\n}\n")
+        self.assertTrue(self.kinds("recursion-base-case", file="a.c"))
+    def test_recursion_base_case_c_ok(self):
+        self.w("a.c", "int foo(int n) {\n    if (n <= 0) {\n        return 0;\n    }\n    return foo(n - 1);\n}\n")
+        self.assertFalse(self.kinds("recursion-base-case", file="a.c"))

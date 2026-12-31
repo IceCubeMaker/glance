@@ -36,7 +36,7 @@ NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit
 GLANCE_TOOLS = [
     t
     for t in tools.SPECS
-    if t["name"] in ("tasks", "give_task", "dead_code") + agent.NEEDS_USER + agent.ORG_TOOLS
+    if t["name"] in ("tasks", "give_task", "dead_code", "describe") + agent.NEEDS_USER + agent.ORG_TOOLS
 ]
 MCP_PREFIX = "mcp__glance__"
 SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
@@ -108,13 +108,32 @@ def literal(path):
     return not (set(path) & GLOB_CHARS)
 
 
-def sandbox_settings(grants):
+def _markdown_deny_paths(grants, cap=2000):
+    out = []
+    for g in grants:
+        if g.get("mode") not in ("ro", "rw"):
+            continue
+        root = g.get("path")
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in deadcode.SKIP_DIRS and d != ".git"]
+            for fn in filenames:
+                if fn.lower().endswith((".md", ".markdown")):
+                    out.append(os.path.join(dirpath, fn))
+                    if len(out) >= cap:
+                        return out
+    return out
+
+def sandbox_settings(grants, deny_md=True):
     """Claude Code settings that confine Bash to the grants (the file tools are checked by the hook)."""
     grants = tools.normalize_grants(grants)
     # + Claude Code's network proxy socket, which sits in /tmp (denied below)
     read = [g["path"] for g in grants if g["mode"] in ("ro", "rw") and literal(g["path"])] + ["/tmp/claude-http-*.sock"]
     write = [g["path"] for g in grants if g["mode"] == "rw" and literal(g["path"])]
     deny_read = [os.path.expanduser("~")] + tools.SHARED_TOPS + [g["path"] for g in grants if g["mode"] == "none"]
+    if deny_md:
+        deny_read += _markdown_deny_paths(grants)
     deny_read += [str(p) for group in tools.hidden_paths() for p in group]
     # hooks and config inside a repo would run later outside the sandbox
     deny_write = [os.path.join(w, ".git", x) for w in write for x in ("hooks", "config")]
@@ -423,6 +442,12 @@ class ClaudeCodeRunner(agent.Runner):
         return tools.Ctx(self.session, ag, self.root, claims=agent.Claims(self, ag), grants=self.grants,
                          waiter=lambda kind, fields: self.gate(ag, kind, fields), stopped=lambda: self.stopping)
 
+    def _md_ok_agent(self, ag):
+        try:
+            return "docs" in org.permissions_of(ag)
+        except Exception:
+            return False
+
     def decision(self, name, args, ag="main", tid=None):
         """None = allowed, else the reason it is refused (or that the user is asked first). Blocks only while
         another agent decides about a claimed file. `tid` = the tool call, for an approval that covers just it."""
@@ -436,11 +461,15 @@ class ClaudeCodeRunner(agent.Runner):
             fp = args.get("file_path") or args.get("notebook_path") or ""
             if isinstance(fp, str) and os.path.basename(fp) == ".glance-keep":
                 return deadcode.keep_write_refusal()
+            if isinstance(fp, str) and fp.lower().endswith((".md", ".markdown")) and not self._md_ok_agent(ag):
+                return "Markdown files are the user's; agents do not write them"
         ctx = self._ctx(ag)
         try:
             if name in FILE_READ:
                 p = args.get(FILE_READ[name]) or str(self.root)
                 full = ctx.path(p)
+                if str(full).lower().endswith((".md", ".markdown")) and not self._md_ok_agent(ag):
+                    return "Markdown files are the user's; agents do not read them"
                 if name == "Glob":
                     pat = str(args.get("pattern") or "")
                     folders = pat.rsplit("/", 1)[0] if "/" in pat else ""
@@ -467,6 +496,8 @@ class ClaudeCodeRunner(agent.Runner):
                 ctx.claim(full)
             elif name == "Bash":
                 cmd = args.get("command") or ""
+                if not self._md_ok_agent(ag) and tools._bash_writes_markdown(cmd):
+                    return "Markdown files are the user's; agents do not write them"
                 bare = cmd[len(tools.NO_HOOKS_PREFIX):] if cmd.startswith(tools.NO_HOOKS_PREFIX) else cmd
                 if deadcode.touches_keep(cmd):
                     if ".glance-allow" in cmd and deadcode._touches_named_file(cmd, ".glance-allow"):
