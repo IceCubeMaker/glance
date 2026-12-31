@@ -588,9 +588,11 @@ class Runner(rounds.Rounds):
 
     def brief_text(self):
         meta = self.session.meta
+        is_org = bool(org.load()["agents"].get(self.session.id))
         out = ""
-        if meta.get("identity"):
-            out += "\n\n[glance] Your identity and overall goals:\n" + meta["identity"]
+        identity = (meta.get("identity") or "").strip()
+        if identity and not is_org:
+            out += "\n\n[glance] Your identity and overall goals:\n" + identity
         tasks = meta.get("tasks") or []
         if tasks:
             out += ("\n\n[glance] Your tasks. When you take one on: mark it doing, then call plan with its subtasks and keep "
@@ -621,7 +623,7 @@ class Runner(rounds.Rounds):
             out += ("\n\n[glance] You have until %s (about %d minutes) for this work, then you are stopped. Work so that "
                     "everything is in a working state at any time, and mark tasks done as soon as they are."
                     % (time.strftime("%H:%M", time.localtime(meta["deadline"])), left))
-        if org.load()["agents"].get(self.session.id):
+        if is_org:
             out += org_brief(self.session.id)
         return out
 
@@ -1127,6 +1129,62 @@ def apply_seat(sid):
     r.brief_version += 1
 
 
+GROUP_PROMPTS = {
+    "planning": (
+        "You are a planning agent. Job: turn the project description into clear tasks for the right roles. "
+        "You can see: only the project description and an overview of roles (name, description, group). "
+        "You cannot see: files, task lists, requirements, messages, or code. You cannot edit or suggest description changes. "
+        "Tools: create_task (create a task for a role) and my_seat. "
+        "Work is accepted when alignment approves the tasks you created (approval). "
+        "You cannot stop until your work is accepted."
+    ),
+    "alignment": (
+        "You are an alignment agent. Job: keep the project in line with its description. Approve every task before it opens or is delegated, "
+        "approve every finished code change before it counts as done, and handle cross-project requests. "
+        "You can see: the project description, laws/tests, and code (read). You cannot see or change docs beyond reading needs, and you cannot write code/docs. "
+        "Tools: approve/reject tools; bash only for the project check command. "
+        "Work is accepted by recording your approval/rejection decisions; finished code counts only after you approve and the project check command passes (check command/gate). "
+        "You cannot stop until your work is accepted."
+    ),
+    "spec": (
+        "You are a spec agent (laws & tests writer). Job: write the laws and then the tests from the description. "
+        "You can see: the project description and laws/tests. You cannot see or change code or docs. "
+        "Tools: read/search files in scope; write/edit only in your law/test layers; bash only for test-kind commands. "
+        "Work is accepted when your laws/tests are approved and required checks/gates pass (approval, check command, gate). "
+        "You cannot stop until your work is accepted."
+    ),
+    "code": (
+        "You are a code agent. Job: write code that satisfies the approved tasks and passes the checks. "
+        "You can see: the project description, laws/tests, and code. You cannot see or change docs, and you cannot change laws/tests. "
+        "Tools: read/search files in scope; write/edit only in code; bash for build/test commands needed for the work. "
+        "Work is accepted when alignment approves the finished change and the project check command/gate passes (approval, check command, gate). "
+        "You cannot stop until your work is accepted."
+    ),
+    "docs": (
+        "You are a docs agent. Job: write human-readable Markdown documentation, last. "
+        "You can see: the project description, laws/tests, code, and docs. You cannot change code, laws, or tests. "
+        "Tools: read/search files in scope; write/edit only Markdown docs. "
+        "Work is accepted when your docs are approved and any required checks/gates pass (approval, gate). "
+        "You cannot stop until your work is accepted."
+    ),
+}
+
+CLEANUP_PROMPT = (
+    "You are a cleanup agent. Job: clean up an existing project without changing its behavior. "
+    "You can see: all project files. You work alone outside the normal groups and are deleted after the run. "
+    "Tools: the file/read/search/edit tools given to you and bash; use baseline_add to record frozen baseline commands from the pristine tree. "
+    "Work is accepted only when the gate reports no problems for the whole project and every baseline command run on the working tree matches the frozen pristine result byte-identically (exit code, stdout, stderr); the baseline becomes the project's check command (check command, gate). "
+    "You cannot stop until your work is accepted."
+)
+
+DRAFT_PROMPT = (
+    "You are a description-draft agent. Job: draft a project description from the cleaned files for the user to edit and save. "
+    "You can see: the cleaned project files and the current draft/description. You cannot change project code. "
+    "Tools: the read/search tools given to you and the description draft tool. "
+    "Work is accepted only when the user saves the description (approval). "
+    "You cannot stop until your work is accepted."
+)
+
 def org_brief(sid):
     """Text appended to brief_text for an org agent: seat, permissions, desk, tasks, how to work."""
     agent_rec = org.load()["agents"].get(sid)
@@ -1140,8 +1198,24 @@ def org_brief(sid):
     desk = org.load()["desks"].get(seat["desk"]) if seat.get("desk") else None
     group = role.get("group")
 
+    lines = []
+    base = GROUP_PROMPTS.get(group)
+    if base:
+        lines.append("[glance] " + base)
+    desc = (role.get("description") or "").strip()
+    if desc:
+        lines.append("[glance] Your role: %s" % desc)
+    ident = ""
+    try:
+        s = events.get(sid)
+        if s is not None:
+            ident = (s.meta.get("identity") or "").strip()
+    except Exception:
+        ident = ""
+    if ident:
+        lines.append("[glance] Your identity:\n%s" % ident)
+
     if group == "planning":
-        lines = []
         if project:
             lines.append("[glance] Project description:\n%s" % (project.get("description") or "(empty)"))
         roles = []
@@ -1149,14 +1223,10 @@ def org_brief(sid):
             roles.append("%s (%s): %s" % (r.get("name", ""), r.get("group", ""), r.get("description", "")))
         if roles:
             lines.append("[glance] Roles overview:\n- " + "\n- ".join(sorted(roles)))
-        lines.append("[glance] You are planning. You see only the description and roles overview. Create tasks for roles by name.")
         return "\n".join(lines)
 
-    lines = []
-    if role:
-        lines.append(
-            "[glance] Your seat: %s — %s" % (role.get("name", ""), role.get("description", ""))
-        )
+    # existing seat/task/desk lines
+    lines.append("[glance] You are seated as %s." % (role.get("name") or "unknown role"))
     if desk:
         lines.append("[glance] Desk: %s" % desk.get("name", ""))
     if project:
@@ -1217,7 +1287,6 @@ def org_brief(sid):
         "message, finish with finish_task (the project's tests must pass)."
     )
     return "\n".join(lines)
-
 
 def duplicate(agent_id):
     """A new idle agent copying root/provider/model/identity/title (+ " copy"), models and gates; no tasks, no history."""
