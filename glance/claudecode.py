@@ -11,6 +11,7 @@ glance is Claude Code's host (stream-json on stdin/stdout):
 One `claude` process per agent stays up across turns; it is restarted (resuming the same conversation) when
 the access it was started with no longer matches the grants, and after Stop.
 """
+
 import ipaddress
 import json
 import os
@@ -22,7 +23,7 @@ import subprocess
 import threading
 import urllib.parse
 
-from glance import agent, providers, tools
+from glance import agent, org, providers, tools
 from glance.classify import classify_command, classify_tool, one_way
 
 # the built-in tools an agent gets; everything else (MCP, skills, cron, worktrees, other sessions) is off
@@ -32,7 +33,11 @@ FILE_WRITE = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebo
 NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit": "edit", "NotebookEdit": "edit",
          "Bash": "bash", "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "plan"}
 # glance's own tools offered to Claude Code (an in-process MCP server answered over the same stdin/stdout)
-GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks", "give_task") + agent.NEEDS_USER]
+GLANCE_TOOLS = [
+    t
+    for t in tools.SPECS
+    if t["name"] in ("tasks", "give_task") + agent.NEEDS_USER + agent.ORG_TOOLS
+]
 MCP_PREFIX = "mcp__glance__"
 SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
 folders the user granted; a refused tool call means no access: ask for it with the glance request_access tool instead of
@@ -211,6 +216,13 @@ class ClaudeCodeRunner(agent.Runner):
     def _round(self, text):
         self.limit = None
         try:
+            stint = agent.org_stint(self.session.id)   # moved to another seat: forget the conversation
+            if self.session.meta.get("cc_stint", stint) != stint:
+                self._kill()
+                self.session.meta.pop("cc_session", None)
+            if self.session.meta.get("cc_stint") != stint:
+                self.session.meta["cc_stint"] = stint
+                self.session.save_meta()
             if self.proc and (self.proc.poll() is not None or self.proc_grants != self.grants()
                               or self.brief_seen != self.brief_version):
                 self._kill()
@@ -482,6 +494,25 @@ class ClaudeCodeRunner(agent.Runner):
                     return "%s is this PC or the local network, which agents cannot reach" % (host or "that address")
         except (tools.ToolError, tools.Queued) as e:
             return str(e)
+        # a seated org agent's seat role permissions gate Claude Code's own tools
+        if ag == "main":
+            seat = org.seat_of(self.session.id)
+            if seat:
+                role = org.role_of(self.session.id)
+                perms = set(role.get("permissions", [])) if role else set()
+                if name == "Bash" and "run" not in perms:
+                    return (
+                        "you may not run commands: your seat role has no run permission"
+                    )
+                if name in ("WebFetch", "WebSearch") and "web" not in perms:
+                    return "you may not fetch the web: your seat role has no web permission"
+                if name in ("Task", "Agent") and "spawn" not in perms:
+                    return "you may not start subagents: your seat role has no spawn permission"
+                if (
+                    name in ("Write", "Edit", "MultiEdit", "NotebookEdit")
+                    and "write" not in perms
+                ):
+                    return "you may not write files: your seat role has no write permission"
         return None
 
     def _mcp(self, m):
@@ -491,9 +522,25 @@ class ClaudeCodeRunner(agent.Runner):
             return _mcp_reply(mid, {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
                                     "capabilities": {"tools": {}}, "serverInfo": {"name": "glance", "version": "1"}})
         if method == "tools/list":
-            return _mcp_reply(mid, {"tools": [{"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]}
-                                              for t in GLANCE_TOOLS if not (self.alone() and t["name"] in agent.NEEDS_USER)
-                                              and not (t["name"] == "give_task" and not self.session.meta.get("can_task"))]})
+            return _mcp_reply(
+                mid,
+                {
+                    "tools": [
+                        {
+                            "name": t["name"],
+                            "description": t["description"],
+                            "inputSchema": t["parameters"],
+                        }
+                        for t in GLANCE_TOOLS
+                        if not (self.alone() and t["name"] in agent.NEEDS_USER)
+                        and not (
+                            t["name"] == "give_task"
+                            and not self.session.meta.get("can_task")
+                        )
+                        and t["name"] not in agent.org_hidden(self.session.id)
+                    ]
+                },
+            )
         if method == "tools/call":
             p = m.get("params") or {}
             if p.get("name") not in {t["name"] for t in GLANCE_TOOLS}:

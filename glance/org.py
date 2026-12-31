@@ -412,6 +412,7 @@ def add_agent(
             "keep_memory": keep_memory,
             "parent": parent,
             "read_upto": 0,
+            "duty": False,
         }
         _org["agents"][agent_id] = agent
         save()
@@ -440,6 +441,23 @@ def set_keep_memory(agent_id: str, keep: bool) -> dict[str, Any]:
         agent["keep_memory"] = bool(keep)
         save()
         return agent
+
+
+def set_duty(agent_id: str, value: bool) -> dict[str, Any]:
+    with LOCK:
+        load()
+        agent = _org["agents"].get(agent_id)
+        if not agent:
+            raise OrgError(f"no such agent: {agent_id}")
+        agent["duty"] = bool(value)
+        save()
+        return agent
+
+
+def agents_on_duty() -> list[str]:
+    with LOCK:
+        load()
+        return [a["id"] for a in _org["agents"].values() if a.get("duty")]
 
 
 def grant_role(agent_id: str, role_id: str) -> dict[str, Any]:
@@ -490,36 +508,40 @@ def _release_accepted_tasks(agent_id: str) -> None:
             task["accepted"] = None
 
 
+def _sit_locked(agent_id: str, seat_id: str) -> dict[str, Any]:
+    agent = _org["agents"].get(agent_id)
+    if not agent:
+        raise OrgError(f"no such agent: {agent_id}")
+    seat = _org["seats"].get(seat_id)
+    if not seat:
+        raise OrgError(f"no such seat: {seat_id}")
+    if seat["role"] not in agent["roles"]:
+        raise OrgError("agent does not hold the seat's role")
+    if seat["agent"] is not None:
+        if seat["agent"] == agent_id:
+            return {"seat": seat_id, "moved": False, "memory_cleared": False}
+        raise OrgError("seat is occupied")
+    # Leave previous seat if any
+    moved = False
+    memory_cleared = False
+    if agent["seat"] and agent["seat"] != seat_id:
+        _release_accepted_tasks(agent_id)
+        old_seat = _org["seats"][agent["seat"]]
+        old_seat["agent"] = None
+        moved = True
+        if not agent["keep_memory"]:
+            agent["stint"] += 1
+            memory_cleared = True
+    seat["agent"] = agent_id
+    agent["seat"] = seat_id
+    save()
+    return {"seat": seat_id, "moved": moved, "memory_cleared": memory_cleared}
+
+
 def sit(agent_id: str, seat_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
-        seat = _org["seats"].get(seat_id)
-        if not seat:
-            raise OrgError(f"no such seat: {seat_id}")
-        if seat["role"] not in agent["roles"]:
-            raise OrgError("agent does not hold the seat's role")
-        if seat["agent"] is not None:
-            if seat["agent"] == agent_id:
-                return {"seat": seat_id, "moved": False, "memory_cleared": False}
-            raise OrgError("seat is occupied")
-        # Leave previous seat if any
-        moved = False
-        memory_cleared = False
-        if agent["seat"] and agent["seat"] != seat_id:
-            _release_accepted_tasks(agent_id)
-            old_seat = _org["seats"][agent["seat"]]
-            old_seat["agent"] = None
-            moved = True
-            if not agent["keep_memory"]:
-                agent["stint"] += 1
-                memory_cleared = True
-        seat["agent"] = agent_id
-        agent["seat"] = seat_id
-        save()
-        return {"seat": seat_id, "moved": moved, "memory_cleared": memory_cleared}
+        return _sit_locked(agent_id, seat_id)
 
 
 def stand(agent_id: str) -> None:
@@ -926,74 +948,81 @@ def inbox(agent_id: str, mark_read: bool = True) -> list[dict[str, Any]]:
 # --- Auto-switch ---
 
 
+def _next_seat_locked(agent_id: str) -> str | None:
+    agent = _org["agents"].get(agent_id)
+    if not agent:
+        raise OrgError(f"no such agent: {agent_id}")
+    # If agent has an accepted task, no switch
+    for task in _org["tasks"].values():
+        if task["agent"] == agent_id and task["state"] == "accepted":
+            return None
+    # If seated and current seat's role has open tasks in the project, no switch
+    if agent["seat"]:
+        seat = _org["seats"].get(agent["seat"])
+        if seat:
+            role_id = seat["role"]
+            desk = _org["desks"].get(seat["desk"])
+            if desk:
+                project_id = desk["project"]
+                open_count = sum(
+                    1
+                    for t in _org["tasks"].values()
+                    if t["role"] == role_id
+                    and t["project"] == project_id
+                    and t["state"] == "open"
+                )
+                if open_count > 0:
+                    return None
+    # Find candidate seats
+    candidates = []
+    current_seat_id = agent["seat"]
+    current_project_id = None
+    if current_seat_id:
+        current_seat = _org["seats"].get(current_seat_id)
+        if current_seat:
+            current_desk = _org["desks"].get(current_seat["desk"])
+            if current_desk:
+                current_project_id = current_desk["project"]
+    for seat in _org["seats"].values():
+        if seat["agent"] is not None:
+            continue
+        if seat["id"] == current_seat_id:
+            continue
+        role_id = seat["role"]
+        if role_id not in agent["roles"]:
+            continue
+        desk = _org["desks"].get(seat["desk"])
+        if not desk:
+            continue
+        project_id = desk["project"]
+        open_count = sum(
+            1
+            for t in _org["tasks"].values()
+            if t["role"] == role_id
+            and t["project"] == project_id
+            and t["state"] == "open"
+        )
+        if open_count == 0:
+            continue
+        same_project = project_id == current_project_id
+        candidates.append((not same_project, -open_count, seat["id"], seat["id"]))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][3]
+
+
 def next_seat(agent_id: str) -> str | None:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
-        # If agent has an accepted task, no switch
-        for task in _org["tasks"].values():
-            if task["agent"] == agent_id and task["state"] == "accepted":
-                return None
-        # If seated and current seat's role has open tasks in the project, no switch
-        if agent["seat"]:
-            seat = _org["seats"].get(agent["seat"])
-            if seat:
-                role_id = seat["role"]
-                desk = _org["desks"].get(seat["desk"])
-                if desk:
-                    project_id = desk["project"]
-                    open_count = sum(
-                        1
-                        for t in _org["tasks"].values()
-                        if t["role"] == role_id
-                        and t["project"] == project_id
-                        and t["state"] == "open"
-                    )
-                    if open_count > 0:
-                        return None
-        # Find candidate seats
-        candidates = []
-        current_seat_id = agent["seat"]
-        current_project_id = None
-        if current_seat_id:
-            current_seat = _org["seats"].get(current_seat_id)
-            if current_seat:
-                current_desk = _org["desks"].get(current_seat["desk"])
-                if current_desk:
-                    current_project_id = current_desk["project"]
-        for seat in _org["seats"].values():
-            if seat["agent"] is not None:
-                continue
-            if seat["id"] == current_seat_id:
-                continue
-            role_id = seat["role"]
-            if role_id not in agent["roles"]:
-                continue
-            desk = _org["desks"].get(seat["desk"])
-            if not desk:
-                continue
-            project_id = desk["project"]
-            open_count = sum(
-                1
-                for t in _org["tasks"].values()
-                if t["role"] == role_id
-                and t["project"] == project_id
-                and t["state"] == "open"
-            )
-            if open_count == 0:
-                continue
-            same_project = project_id == current_project_id
-            candidates.append((not same_project, -open_count, seat["id"], seat["id"]))
-        if not candidates:
-            return None
-        candidates.sort()
-        return candidates[0][3]
+        return _next_seat_locked(agent_id)
 
 
 def auto_switch(agent_id: str) -> dict[str, Any] | None:
-    seat_id = next_seat(agent_id)
-    if seat_id is None:
-        return None
-    return sit(agent_id, seat_id)
+    # next_seat + sit under one lock: the chosen seat cannot be taken in between
+    with LOCK:
+        load()
+        seat_id = _next_seat_locked(agent_id)
+        if seat_id is None:
+            return None
+        return _sit_locked(agent_id, seat_id)

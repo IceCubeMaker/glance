@@ -1,0 +1,6 @@
+# This repo keeps its own compact style: no auto-formatting (agents and editors run `ruff format` on save,
+# which rewrites whole files and hides the real change). `ruff check` still applies.
+force-exclude = true
+
+[format]
+exclude = ["*"]

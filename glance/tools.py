@@ -4,6 +4,7 @@ text the model gets back. Paths are relative to the session root; writes outside
 run(ctx, name, args) -> (text for the model, is_error)
 ctx: Ctx(session, agent, root, spawn, waiter)
 """
+
 import difflib
 import fnmatch
 import html
@@ -13,11 +14,12 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 
-from glance import classify
+from glance import agent, classify, events, org, providers
 from glance.classify import classify_tool, one_way, programs
 from glance.rounds import ALONE
 
@@ -67,8 +69,48 @@ SPECS = [
     {"name": "wait_for_user", "description": "Call this only when nothing is left to do without the user's answers to your requests.",
      "parameters": _obj({}, [])},
     {"name": "spawn_subagent", "description": "Hand a self-contained task to a subagent with the same tools; returns its final "
-                                              "report. role 'review' = check finished work without changing it.",
-     "parameters": _obj({"task": S, "role": {"type": "string", "enum": ["worker", "review"]}}, ["task"])},
+                                              "report. role 'review' = check finished work without changing it. template = an agent to copy identity and model from.",
+     "parameters": _obj({"task": S, "role": {"type": "string", "enum": ["worker", "review"]}, "template": {"type": "string", "description": "optional: title or id of an agent whose identity and model the subagent uses"}}, ["task"])},
+    {
+        "name": "accept_task",
+        "description": "Accept an open task at your desk so you can work on it. You may accept only one task "
+        "at a time, and only one whose role matches your seat role in your desk's project. "
+        "Give the task id.",
+        "parameters": _obj({"task": S}, ["task"]),
+    },
+    {
+        "name": "release_task",
+        "description": "Release a task you accepted back to open, so another agent at your desk can take it. "
+        "Give the task id.",
+        "parameters": _obj({"task": S}, ["task"]),
+    },
+    {
+        "name": "finish_task",
+        "description": "Mark your accepted task as done. glance runs the project's tests (sandboxed, shown as "
+        "tiles). If they pass, the task is done; if any fail, the task stays accepted and you "
+        "get the failing output - fix the cause and call finish_task again. Give the task id and "
+        "a short result text.",
+        "parameters": _obj({"task": S, "result": S}, ["task"]),
+    },
+    {
+        "name": "message",
+        "description": "Send a message to your desk. Give text and optionally 'to' (a desk mate's title or id); "
+        "without 'to' it goes to the whole desk. Only desk mates receive it.",
+        "parameters": _obj({"text": S, "to": S}, ["text"]),
+    },
+    {
+        "name": "create_task",
+        "description": "Create an open task for a role in your project (role by name or id). You must be "
+        "seated in that project and your seat role must have the assign permission. The task "
+        "is by you. Give role and title, and optionally text.",
+        "parameters": _obj({"role": S, "title": S, "text": S}, ["role", "title"]),
+    },
+    {
+        "name": "my_seat",
+        "description": "Show your seat, desk, project, permissions, desk mates, accepted task and open tasks of "
+        "your role - your current brief at the organisation. Takes no arguments.",
+        "parameters": _obj({}, []),
+    },
 ]
 # seeing images and screens through Mirage (a small local vision model, modules/ai/mirage-vision.nix), when installed
 if shutil.which("mirage-look"):
@@ -1254,11 +1296,64 @@ def t_spawn_subagent(ctx, a):
         raise ToolError("subagents cannot start their own subagents")
     role = "review" if a.get("role") == "review" else "worker"
     kind = "review" if role == "review" else "delegate"
+    template = a.get("template")
+    call = None
+    model_note = ""
+    identity = ""
+    if template is not None:
+        if not isinstance(template, str) or not template.strip():
+            raise ToolError("template must be an agent title or session id")
+        tid = None
+        s = events.get(template)
+        if s is None:
+            for m in events.list_sessions():
+                s = events.get(m.get("id"))
+                if s and (s.meta.get("title") or "") == template.strip():
+                    tid = s.id
+                    break
+        else:
+            tid = template
+        if tid is None:
+            names = sorted(
+                filter(
+                    None,
+                    (
+                        (events.get(m.get("id")).meta.get("title") or m.get("id"))
+                        for m in events.list_sessions()
+                    ),
+                )
+            )
+            raise ToolError(
+                "unknown template %r; agents: %s" % (template, ", ".join(names))
+            )
+        ts = events.get(tid)
+        identity = ts.meta.get("identity") or ""
+        try:
+            prov = providers.get(ts.meta.get("provider"), ts.meta.get("model"))
+            if getattr(prov, "engine", None) != "claude-code":
+                call = prov.chat
+                model_note = " (model %s of %s)" % (
+                    ts.meta.get("model"),
+                    ts.meta.get("title") or tid,
+                )
+            else:
+                model_note = " (parent's model; %s is claude-code)" % (
+                    ts.meta.get("title") or tid
+                )
+        except providers.ProviderError:
+            model_note = " (parent's model; %s could not be used)" % (
+                ts.meta.get("title") or tid
+            )
     sid = ctx.session.new_id()
     agent_id = "%s-%s" % (role, sid)
+    system = agent.SUB_SYSTEM.format(review=agent.REVIEW if role == "review" else "")
+    if identity:
+        system += "\n\nYour identity:\n" + identity
     ctx.emit(kind, "start", id=sid, target=task[:200], data={"agent": agent_id, "role": role})
     try:
-        report, ok = ctx.spawn(task, role, agent_id)
+        report, ok = ctx.spawn(
+            task, role, agent_id, template=template, call=call, system=system
+        )
     except Exception as e:
         ctx.emit(kind, "end", id=sid, exit=1, data={"output": str(e)})
         return "subagent failed: %s" % e, True
@@ -1268,4 +1363,128 @@ def t_spawn_subagent(ctx, a):
         if m:
             data["verdict"] = m.group(1)
     ctx.emit(kind, "end", id=sid, exit=0 if ok else 1, data=data)
-    return "Subagent report:\n" + (report or "(empty)"), not ok
+    return "Subagent report%s:\n" % model_note + (report or "(empty)"), not ok
+
+
+# ---------- org tools ----------
+
+
+def _desk_mate_id(sid, to):
+    """Resolve 'to' (a desk mate title or id) to a desk mate's session id, else None."""
+    mates = org.desk_mates(sid)
+    for mid in mates:
+        if mid == to or agent.title_of(mid) == to:
+            return mid
+    return None
+
+
+def _org(fn):
+    try:
+        return fn()
+    except org.OrgError as e:
+        raise ToolError(str(e))
+
+
+def t_accept_task(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    sid = ctx.session.id
+    t = _org(lambda: org.accept_task(sid, task))
+    return "accepted task %s (%s): %s" % (
+        t["id"],
+        t.get("role"),
+        t.get("title", ""),
+    ), False
+
+
+def t_release_task(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    sid = ctx.session.id
+    t = _org(lambda: org.release_task(sid, task))
+    return "released task %s (%s): %s" % (
+        t["id"],
+        t.get("role"),
+        t.get("title", ""),
+    ), False
+
+
+def t_finish_task(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    result = a.get("result", "")
+    if not isinstance(result, str):
+        raise ToolError("result must be text")
+
+    def run(project):
+        results = []
+        for test in project.get("tests", []):
+            text, err = t_bash(ctx, {"command": test["command"], "timeout": 600})
+            results.append({"name": test["name"], "ok": not err, "output": text})
+        return results
+
+    sid = ctx.session.id
+    res = _org(lambda: org.finish_task(sid, task, result, run=run))
+    if res["done"]:
+        threading.Thread(target=agent.dispatch, daemon=True).start()
+        return "task %s is done: %s" % (task, result), False
+    failing = [x for x in res["tests"] if not x["ok"]]
+    out = "\n".join("%s: %s" % (x["name"], x.get("output", "")) for x in failing)
+    return (
+        "task %s is not done: failing tests:\n%s\nfix the cause and call finish_task again"
+        % (task, out)
+    ), True
+
+
+def t_message(ctx, a):
+    text = a.get("text")
+    to = a.get("to")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text is required")
+    sid = ctx.session.id
+    to_agent = None
+    if to is not None:
+        if not isinstance(to, str) or not to.strip():
+            raise ToolError("to must be a desk mate's title or id")
+        to_agent = _desk_mate_id(sid, to)
+        if to_agent is None:
+            raise ToolError("no such desk mate: %s" % to)
+    _org(lambda: org.send_message(sid, text, to_agent))
+    return "message sent to your desk%s" % (" to %s" % to if to else ""), False
+
+
+def t_create_task(ctx, a):
+    role = a.get("role")
+    title = a.get("title")
+    text = a.get("text", "")
+    if not isinstance(role, str) or not role.strip():
+        raise ToolError("role is required")
+    if not isinstance(title, str) or not title.strip():
+        raise ToolError("title is required")
+    if not isinstance(text, str):
+        raise ToolError("text must be text")
+    sid = ctx.session.id
+    seat = org.seat_of(sid)
+    if not seat:
+        raise ToolError("you are not seated at a desk")
+    project = org.project_of(sid)
+    if not project:
+        raise ToolError("your seat is not in a project")
+    role_id = role
+    roles = org.load()["roles"]
+    if role not in roles:
+        for rid, role_obj in roles.items():
+            if role_obj.get("name") == role:
+                role_id = rid
+                break
+        else:
+            raise ToolError("no such role: %s" % role)
+    t = _org(lambda: org.create_task(project["id"], role_id, title, text, by=sid))
+    return "task %s created: %s" % (t["id"], t["title"]), False
+
+
+def t_my_seat(ctx, a):
+    return agent.org_brief(ctx.session.id), False

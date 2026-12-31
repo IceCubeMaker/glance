@@ -909,6 +909,49 @@ class OrgTest(unittest.TestCase):
         project = snap["projects"][p["id"]]
         self.assertEqual(project["desks"], [d["id"]])
 
+    # --- Duty ---
+
+    def test_duty_default_false(self):
+        r = self.org.create_role("dev", "", ("read",))
+        self.org.add_agent("a1", roles=[r["id"]])
+        self.assertFalse(self.org.add_agent("a1")["duty"])
+
+    def test_set_duty(self):
+        r = self.org.create_role("dev", "", ("read",))
+        self.org.add_agent("a1", roles=[r["id"]])
+        self.org.set_duty("a1", True)
+        self.assertTrue(self.org.agents_on_duty() == ["a1"])
+        self.org.set_duty("a1", False)
+        self.assertEqual(self.org.agents_on_duty(), [])
+        with self.assertRaises(self.org.OrgError):
+            self.org.set_duty("nope", True)
+
+    def test_agents_on_duty_multiple(self):
+        r = self.org.create_role("dev", "", ("read",))
+        self.org.add_agent("a1", roles=[r["id"]])
+        self.org.add_agent("a2", roles=[r["id"]])
+        self.org.set_duty("a1", True)
+        self.org.set_duty("a2", True)
+        self.assertEqual(set(self.org.agents_on_duty()), {"a1", "a2"})
+        self.org.set_duty("a2", False)
+        self.assertEqual(self.org.agents_on_duty(), ["a1"])
+
+    def test_auto_switch_is_atomic_seat_not_taken_in_between(self):
+        r1 = self.org.create_role("dev", "", ("read",))
+        r2 = self.org.create_role("ops", "", ("run",))
+        p = self.org.create_project("proj", "", "/tmp")
+        d = self.org.create_desk(p["id"], "desk")
+        s1 = self.org.create_seat(d["id"], r1["id"])
+        s2 = self.org.create_seat(d["id"], r2["id"])
+        self.org.add_agent("a1", roles=[r1["id"], r2["id"]], keep_memory=False)
+        self.org.add_agent("a2", roles=[r2["id"]])
+        self.org.sit("a1", s1["id"])
+        self.org.sit("a2", s2["id"])  # takes the only candidate seat first
+        self.org.create_task(p["id"], r2["id"], "ops task")
+        self.assertIsNone(self.org.auto_switch("a1"))
+        # a1 still on s1
+        self.assertEqual(self.org.seat_of("a1")["id"], s1["id"])
+
 
 if __name__ == "__main__":
     unittest.main()
