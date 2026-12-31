@@ -525,7 +525,7 @@ class AgentLoop(unittest.TestCase):
                         return call("glob", pattern="*")
                     return Reply("ok")
             n_seen = len(seen)
-            r.provider = Slow()
+            r.chain = [Slow()]   # its models (r.provider is only the one that answered last)
             r.say("go on")
             time.sleep(0.1)
             self.agent.set_brief(s.id, identity="You write release notes. Keep them short.")

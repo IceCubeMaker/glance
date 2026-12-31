@@ -215,7 +215,63 @@ def get(name, model=None):
         prov = OpenAIProvider(p)
     prov.gate, prov.host = gate, p.get("host")
     prov.context = int(p.get("context", 64000))   # tokens the model can take (compaction starts at 70%)
+    prov.entry = {"provider": name, "model": p["model"]}
     return prov
+
+
+# ---------- an agent's models: tried in order, the next one when one fails ----------
+MAX_CHAIN = 8
+
+
+def label(prov):
+    e = getattr(prov, "entry", None) or {}
+    return "%s/%s" % (e.get("provider"), e.get("model"))
+
+
+def _entry(prov, name, model):
+    return getattr(prov, "entry", None) or {"provider": name, "model": model or getattr(prov, "model", None)}
+
+
+def entries_of(meta):
+    """An agent's models in priority order, [{"provider", "model"}] (agents from before chains: their one model)."""
+    out = [e for e in meta.get("models") or [] if isinstance(e, dict) and isinstance(e.get("provider"), str)]
+    if not out and meta.get("provider"):
+        out = [{"provider": meta["provider"], "model": meta.get("model")}]
+    return out
+
+
+def clean_entries(models):
+    """Models as the page or the API sent them, checked: known providers, each model resolved (empty = the
+    provider's first), duplicates dropped. Raises ProviderError with the reason."""
+    if not isinstance(models, list) or not models:
+        raise ProviderError("at least one model is needed")
+    out = []
+    for e in models:
+        if not isinstance(e, dict) or not isinstance(e.get("provider"), str) or not e["provider"].strip():
+            raise ProviderError("each model needs a provider")
+        m = e.get("model")
+        m = m.strip() if isinstance(m, str) and m.strip() else None
+        entry = _entry(get(e["provider"].strip(), m), e["provider"].strip(), m)
+        if entry not in out:
+            out.append(entry)
+    if len(out) > MAX_CHAIN:
+        raise ProviderError("at most %d models" % MAX_CHAIN)
+    return out
+
+
+def chain(entries):
+    """Providers for the entries, in order. An entry whose provider is gone is left out; none left = the first error."""
+    out, first = [], None
+    for e in entries:
+        try:
+            prov = get(e["provider"], e.get("model"))
+            prov.entry = _entry(prov, e["provider"], e.get("model"))
+            out.append(prov)
+        except ProviderError as err:
+            first = first or err
+    if not out:
+        raise first or ProviderError("no models")
+    return out
 
 
 # ---------- OpenAI-compatible ----------
