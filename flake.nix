@@ -55,6 +55,13 @@
               pkgs.iproute2
               pkgs.git
               pkgs.ripgrep
+              pkgs.python3Packages.vulture
+              pkgs.ruff
+              pkgs.python3Packages.mypy
+              pkgs.deadnix
+              pkgs.nodejs
+              pkgs.eslint
+              pkgs.typescript
             ] ++ pkgs.lib.optional (pkgs.stdenv.hostPlatform.system == "x86_64-linux")
               self.packages.${pkgs.stdenv.hostPlatform.system}.bend;
             text = ''

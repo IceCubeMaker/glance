@@ -233,6 +233,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(
                 200, f.read_bytes(), TYPES.get(f.suffix, "application/octet-stream")
             )
+        if path == "/api/describe":
+            from glance import deadcode as dc
+            p = q.get("path") or "."
+            pp = pathlib.Path(p)
+            if pp.is_dir():
+                files = [fp for fp in dc._iter_files(pp) if fp.suffix.lower() not in {".md", ".markdown"}]
+                files = sorted(files)[:300]
+                items = []
+                for fp in files:
+                    status, text, _ = dc.parse_file_header(fp)
+                    items.append({"path": str(fp), "status": status, "text": text})
+                return self.send(200, {"items": items})
+            else:
+                status, text, _ = dc.parse_file_header(pp)
+                return self.send(200, {"path": str(pp), "status": status, "text": text})
         if path == "/api/theme":
             return self.send(200, theme())
         if path == "/api/sessions":
@@ -241,6 +256,29 @@ class Handler(BaseHTTPRequestHandler):
             from glance import providers
 
             return self.send(200, providers.public_list())
+        if path == "/api/org":
+            from glance import agent, org
+
+            agents = {}
+            for sid, r in agent.runners.items():
+                s = r.session
+                if s.meta.get("closed"):
+                    continue
+                agents[sid] = {
+                    "title": s.meta.get("title") or sid,
+                    "provider": s.meta.get("provider"),
+                    "model": s.meta.get("model"),
+                    "colour": s.meta.get("colour"),
+                    "busy": r.busy,
+                }
+            return self.send(
+                200,
+                {
+                    "org": org.snapshot(),
+                    "agents": agents,
+                    "permissions": org.PERMISSION_TEXT,
+                },
+            )
         if path == "/api/fs":
             return self.fs(q)
         if path == "/api/info":
@@ -279,6 +317,16 @@ class Handler(BaseHTTPRequestHandler):
         s = events.get(q.get("session"))
         if path.startswith("/api/") and s is None:
             return self.send(404, {"error": "unknown session"})
+        if path == "/api/deadcode":
+            from glance import deadcode, org
+            try:
+                proj = org.project_of(s.id)
+            except Exception:
+                proj = None
+            root = deadcode.project_root(proj, session_root(s))
+            if not root:
+                return self.send(200, {"problems": [], "skipped": ["no project root"]})
+            return self.send(200, deadcode.check(root))
         if path == "/api/events":
             after = q.get("after", "0")
             if not after.isdigit():
@@ -684,6 +732,24 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as e:
                 return self.send(400, {"error": str(e)})
+        if path == "/api/deadgate":
+            from glance import agent
+            sid = body.get("session")
+            on = body.get("on")
+            r = agent.runners.get(sid)
+            if r:
+                r.session.meta["dead_code_gate"] = bool(on)
+                r.session.save_meta()
+                return self.send(200, {"ok": True, "dead_code_gate": r.session.meta["dead_code_gate"]})
+            meta_path = events.state_dir() / "sessions" / (sid or "") / "meta.json"
+            if not meta_path.exists():
+                return self.send(404, {"error": "no such session"})
+            meta = json.loads(meta_path.read_text())
+            meta["dead_code_gate"] = bool(on)
+            tmp = meta_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(meta, indent=1))
+            tmp.replace(meta_path)
+            return self.send(200, {"ok": True, "dead_code_gate": meta["dead_code_gate"]})
         if path == "/api/agent":
             from glance import agent
 
@@ -731,6 +797,68 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as e:
                 return self.send(400, {"error": str(e)})
+        if path == "/api/org":
+            from glance import agent, org, tools
+
+            op = body.get("op")
+            args = body.get("args") or {}
+            if not isinstance(op, str) or not op:
+                return self.send(400, {"error": "op is required"})
+            if op == "add_agent":
+                aid = args.get("agent_id")
+                s = agent.events.get(aid)
+                if s is None or s.meta.get("closed"):
+                    return self.send(400, {"error": "no such session: %s" % aid})
+            whitelist = {
+                "create_role": org.create_role,
+                "update_role": org.update_role,
+                "delete_role": org.delete_role,
+                "create_project": org.create_project,
+                "update_project": org.update_project,
+                "delete_project": org.delete_project,
+                "create_desk": org.create_desk,
+                "rename_desk": org.rename_desk,
+                "delete_desk": org.delete_desk,
+                "create_seat": org.create_seat,
+                "delete_seat": org.delete_seat,
+                "add_agent": org.add_agent,
+                "remove_agent": org.remove_agent,
+                "grant_role": org.grant_role,
+                "revoke_role": org.revoke_role,
+                "sit": org.sit,
+                "stand": org.stand,
+                "set_keep_memory": org.set_keep_memory,
+                "set_duty": org.set_duty,
+                "create_task": org.create_task,
+                "update_task": org.update_task,
+                "delete_task": org.delete_task,
+                "run_project_tests": org.run_project_tests,
+                "duplicate": agent.duplicate,
+            }
+            if op in ("create_project", "update_project") and args.get("root"):
+                try:
+                    args["root"] = str(tools.check_root(args["root"]))
+                except tools.ToolError as e:
+                    return self.send(400, {"error": str(e)})
+            fn = whitelist.get(op)
+            if fn is None:
+                return self.send(400, {"error": "unknown op %s" % op})
+            try:
+                result = fn(**args)
+            except TypeError as e:
+                return self.send(400, {"error": str(e)})
+            except (org.OrgError, ValueError) as e:
+                return self.send(400, {"error": str(e)})
+            if op in ("sit", "stand", "grant_role", "revoke_role", "remove_agent"):
+                aid = args.get("agent_id")
+                if aid:
+                    try:
+                        agent.apply_seat(aid)
+                    except ValueError as e:
+                        return self.send(400, {"error": str(e)})
+            if op in ("create_task", "sit", "set_duty"):
+                threading.Thread(target=agent.dispatch, daemon=True).start()
+            return self.send(200, {"ok": True, "result": result, "org": org.snapshot()})
         if path == "/api/schedules":
             from glance import agent
 
@@ -1577,6 +1705,7 @@ def main():
         schedule.run_forever()
         triggers.run_forever()
         agent.watch_deadlines()
+        agent.watch_org()
     srv.serve_forever()
 
 

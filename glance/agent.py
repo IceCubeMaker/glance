@@ -4,6 +4,7 @@ Runner = one session's conversation. start() opens a session; say() continues it
 stop() interrupts. A turn repeats rounds until no task is open (rounds.py). Answers to gates/questions arrive
 through server.answer_handlers -> Runner.answer().
 """
+
 import json
 import os
 import pathlib
@@ -11,7 +12,7 @@ import re
 import threading
 import time
 
-from glance import events, providers, repair, rounds, schedule, server, tools
+from glance import events, org, providers, repair, rounds, schedule, server, tools
 
 SYSTEM = """You are a coding agent.
 The user decides which files and folders you may use and can change that at any time. Each message tells you
@@ -58,6 +59,44 @@ MAX_STEPS = {"main": 80, "sub": 40}   # per round
 COOL_OFF = 60   # seconds a model that failed is passed over before it is tried first again
 NEEDS_USER = ("ask_user", "request_access", "wait_for_user")   # not offered to an agent that works alone
 MAIN_ONLY = ("spawn_subagent", "tasks", "give_task") + NEEDS_USER
+ORG_TOOLS = (
+    "accept_task",
+    "release_task",
+    "finish_task",
+    "message",
+    "create_task",
+    "my_seat",
+)
+
+
+def org_hidden(sid):
+    """Tool names hidden from this org agent: ORG_TOOLS unless seated, then by the seat role's permissions."""
+    agent = org.load()["agents"].get(sid)
+    if not agent:
+        return ORG_TOOLS
+    seat = org.seat_of(sid)
+    if not seat:
+        return tuple(t for t in ORG_TOOLS if t != "my_seat")
+    role = org.role_of(sid)
+    perms = set(role.get("permissions", [])) if role else set()
+    hidden = []
+    if "run" not in perms:
+        hidden.append("bash")
+    if "web" not in perms:
+        hidden.append("fetch")
+    if "spawn" not in perms:
+        hidden.append("spawn_subagent")
+    if "ask_user" not in perms:
+        hidden += ["ask_user", "request_access"]
+    if "write" not in perms:
+        hidden += ["write", "edit"]
+    if "assign" not in perms:
+        hidden.append("create_task")
+    return tuple(hidden)
+
+
+def org_stint(sid):
+    return org.load()["agents"].get(sid, {}).get("stint", 0)
 
 
 # playbooks (after pstack's): the steps a kind of task goes through, given to the agent when it takes the task on
@@ -122,6 +161,52 @@ class Agent:
     def __init__(self, runner, agent_id, system, kind="main"):
         self.runner, self.id, self.kind = runner, agent_id, kind
         self.messages = [{"role": "system", "content": system}]
+        self.org_stint = (
+            None  # the org stint this agent started with (main agents only)
+        )
+        self.call = None  # optional provider.chat used instead of r.call_model (subagents with a template)
+
+    def _org_wipe(self, user_text):
+        """Forget earlier messages when the org stint changed (the agent moved to another seat)."""
+        sid = self.runner.session.id
+        stint = org_stint(sid)
+        if self.org_stint is None:
+            self.org_stint = stint
+            return
+        if stint == self.org_stint:
+            return
+        self.messages = [
+            self.messages[0],
+            {
+                "role": "user",
+                "content": "[glance] You moved to another seat; what you were doing before is forgotten.\n"
+                + user_text,
+            },
+        ]
+        self.org_stint = stint
+
+    def _org_inbox(self):
+        """Append unread desk messages to the newest user message, once each (inbox marks them read)."""
+        sid = self.runner.session.id
+        if sid not in org.load()["agents"]:
+            return
+        msgs = org.inbox(sid)
+        if not msgs:
+            return
+        body = "\n".join(
+            "%s: %s%s"
+            % (
+                title_of(m["from"]),
+                m["text"],
+                " (to you)" if m.get("to") == sid else "",
+            )
+            for m in msgs
+        )
+        self.messages[-1]["content"] = (
+            str(self.messages[-1].get("content") or "")
+            + "\n\n[glance] Messages at your desk:\n"
+            + body
+        )
 
     def compact_if_needed(self):
         r = self.runner
@@ -167,6 +252,8 @@ class Agent:
         if self.messages[-1]["role"] == "user":   # the last round failed before the model answered
             user_text = "%s\n\n%s" % (self.messages.pop()["content"], user_text)
         self.messages.append({"role": "user", "content": user_text})
+        if self.kind == "main":
+            self._org_wipe(user_text)
         r.root = r.workdir()
         ctx = tools.Ctx(r.session, self.id, r.root, spawn=r.spawn if self.kind == "main" else None, claims=Claims(r, self.id),
                         brief=r if self.kind == "main" else None,
@@ -184,6 +271,8 @@ class Agent:
             hidden = MAIN_ONLY if self.kind != "main" else NEEDS_USER if r.alone() else ()
             if not r.session.meta.get("can_task"):   # the user allowed it to give tasks to nobody
                 hidden = tuple(hidden) + ("give_task",)
+            sid = self.runner.session.id if self.kind == "main" else self.id
+            hidden = tuple(hidden) + org_hidden(sid)
             specs = [s for s in tools.SPECS if s["name"] not in hidden]
             if r.stopping:
                 return "stopped by the user", "stopped"
@@ -199,27 +288,42 @@ class Agent:
                 self.brief_seen = r.brief_version
             if self.kind == "main" and r.has_answers():   # answered while it worked: told before its next step
                 self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + "\n\n" + r.take_answers()
+            if self.kind == "main":
+                self._org_wipe(self.messages[-1]["content"])
+                self._org_inbox()
             wid = r.session.new_id()
             r.session.emit("wait-model", "start", agent=self.id, id=wid)
             try:
-                reply = r.call_model(self.messages, specs)
+                caller = self.call if self.call is not None else r.call_model
+                reply = caller(self.messages, specs)
             except Stopped:
                 r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
                 return "stopped by the user", "stopped"
             except providers.ProviderError as e:
                 r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
                 # a daily quota or a long server-requested wait will not clear by retrying now
-                daily = "per-day" in str(e) or "per day" in str(e) or (e.retry_after or 0) > 90
+                daily = (
+                    "per-day" in str(e)
+                    or "per day" in str(e)
+                    or (e.retry_after or 0) > 90
+                )
                 if e.retry and not daily and retries < 4 and not r.falls_on:
                     retries += 1
-                    wait = min(e.retry_after or 5 * 2 ** retries, 90)
-                    r.session.emit("error", agent=self.id, detail="%s (retrying in %d s)" % (e, wait))
+                    wait = min(e.retry_after or 5 * 2**retries, 90)
+                    r.session.emit(
+                        "error",
+                        agent=self.id,
+                        detail="%s (retrying in %d s)" % (e, wait),
+                    )
                     end = time.time() + wait
                     while time.time() < end and not r.stopping:
                         time.sleep(0.5)
                     continue
                 r.session.emit("error", agent=self.id, detail=str(e))
-                return str(e), ("wait", time.time() + (e.retry_after or 3600)) if daily else "error"
+                return str(e), (
+                    "wait",
+                    time.time() + (e.retry_after or 3600),
+                ) if daily else "error"
             retries = 0
             # small models: tool calls written as text are rescued; names, argument names, JSON and types repaired
             # (each repair is told to the model with the result and counted here, never passed off as a clean call)
@@ -459,6 +563,8 @@ class Runner(rounds.Rounds):
             out += ("\n\n[glance] You have until %s (about %d minutes) for this work, then you are stopped. Work so that "
                     "everything is in a working state at any time, and mark tasks done as soon as they are."
                     % (time.strftime("%H:%M", time.localtime(meta["deadline"])), left))
+        if org.load()["agents"].get(self.session.id):
+            out += org_brief(self.session.id)
         return out
 
     def set_brief(self, identity=None, tasks=None, title=None, no_questions=None):
@@ -618,8 +724,11 @@ class Runner(rounds.Rounds):
             return "deny", "no clear answer"
         return d, str(obj.get("reason") or "")[:300]
 
-    def spawn(self, task, role, agent_id):
-        sub = Agent(self, agent_id, SUB_SYSTEM.format(review=REVIEW if role == "review" else ""), "sub")
+    def spawn(self, task, role, agent_id, template=None, call=None, system=None):
+        sys = system or SUB_SYSTEM.format(review=REVIEW if role == "review" else "")
+        sub = Agent(self, agent_id, sys, "sub")
+        if call is not None:
+            sub.call = call
         report, status = sub.turn(task)
         return report, status == "ok"
 
@@ -628,6 +737,8 @@ class Runner(rounds.Rounds):
             self.stopping = True
         self.close_requests()
         self.wake.set()
+        if org.load()["agents"].get(self.session.id):
+            org.set_duty(self.session.id, False)
 
     def settle_access(self, q, clean):
         """The access the user chose for request `q`, added to what the agent has, together with closing the request:
@@ -931,6 +1042,207 @@ def title_of(sid):
     if s is None or s.meta.get("closed"):
         return None
     return s.meta.get("title") or sid
+
+
+def apply_seat(sid):
+    """Apply a seat change to the running agent: root, access grants, brief bump."""
+    r = runner_for(sid)
+    if r is None:
+        return
+    seat = org.seat_of(sid)
+    grants = []
+    if seat:
+        project = org.project_of(sid)
+        root = project.get("root") if project else None
+        if root:
+            r.session.meta["root"] = root
+            perms = org.permissions_of(sid)
+            if "write" in perms:
+                grants = [{"path": root, "mode": "rw"}]
+            elif "read" in perms:
+                grants = [{"path": root, "mode": "ro"}]
+    set_grants(sid, grants)
+    r.brief_version += 1
+
+
+def org_brief(sid):
+    """Text appended to brief_text for an org agent: seat, permissions, desk, tasks, how to work."""
+    agent = org.load()["agents"].get(sid)
+    if not agent:
+        return ""
+    seat = org.seat_of(sid)
+    if not seat:
+        return "[glance] You are not seated at a desk."
+    role = org.role_of(sid)
+    project = org.project_of(sid)
+    desk = org.load()["desks"].get(seat["desk"]) if seat.get("desk") else None
+    lines = []
+    if role:
+        lines.append(
+            "[glance] Your seat: %s — %s" % (role["name"], role.get("description", ""))
+        )
+    if desk:
+        lines.append("[glance] Desk: %s" % desk["name"])
+    if project:
+        lines.append(
+            "[glance] Project: %s — %s (root: %s)"
+            % (
+                project["name"],
+                project.get("description", ""),
+                project.get("root") or "",
+            )
+        )
+        tests = project.get("tests") or []
+        if tests:
+            lines.append(
+                "[glance] Its tests: %s"
+                % "; ".join("%s: %s" % (t["name"], t["command"]) for t in tests)
+            )
+    perms = org.permissions_of(sid)
+    if perms:
+        lines.append(
+            "[glance] Your permissions: %s"
+            % "; ".join(
+                org.PERMISSION_TEXT.get(p, p) for p in org.PERMISSIONS if p in perms
+            )
+        )
+    mates = org.desk_mates(sid)
+    if mates:
+        lines.append(
+            "[glance] Desk mates: %s" % ", ".join(filter(None, map(title_of, mates)))
+        )
+    tasks = org.tasks_of(sid)
+    if tasks:
+        t = tasks[0]
+        lines.append(
+            "[glance] Your accepted task: %s — %s — %s"
+            % (t["id"], t.get("title", ""), t.get("text", ""))
+        )
+        failing = [x for x in (t.get("tests") or []) if not x.get("ok")]
+        if failing:
+            lines.append(
+                "[glance] Failing tests: %s"
+                % "; ".join(
+                    "%s: %s" % (x["name"], (x.get("output") or "").strip()[:500])
+                    for x in failing
+                )
+            )
+    if role and project:
+        opens = org.open_tasks(role["id"], project["id"])
+        if opens:
+            lines.append(
+                "[glance] Open tasks of your role in this project: %s"
+                % "; ".join("%s %s" % (t["id"], t.get("title", "")) for t in opens[:20])
+            )
+    lines.append(
+        "[glance] How to work: accept one task with accept_task before working on it, message desk mates with "
+        "message, finish with finish_task (the project's tests must pass)."
+    )
+    return "\n".join(lines)
+
+
+def duplicate(sid):
+    """A new idle agent copying root/provider/model/identity/title (+ " copy"), models and gates; no tasks, no history."""
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        raise ValueError("this agent was deleted")
+    meta = s.meta
+    title = (meta.get("title") or sid) + " copy"
+    ns = start(
+        meta.get("root"),
+        meta.get("provider"),
+        meta.get("model"),
+        None,
+        title,
+        meta.get("identity") or None,
+    )
+    if meta.get("models"):
+        ns.meta["models"] = meta["models"]
+    if meta.get("gates"):
+        ns.meta["gates"] = list(meta["gates"])
+    ns.save_meta()
+    org_agent = org.load()["agents"].get(sid)
+    if org_agent:
+        org.add_agent(
+            ns.id,
+            roles=list(org_agent.get("roles", [])),
+            parent=None,
+            keep_memory=bool(org_agent.get("keep_memory")),
+        )
+    return {"id": ns.id}
+
+
+_nudged = {}   # sid -> (what, time) of the last nudge
+
+
+def _nudge(r, sid, what, text):
+    """Say `text` to an idle on-duty agent, at most once per 10 minutes for the same `what`."""
+    last = _nudged.get(sid)
+    if last and last[0] == what and time.time() - last[1] < 600:
+        return
+    _nudged[sid] = (what, time.time())
+    r.say(text)
+
+
+def dispatch():
+    """Nudge every on-duty org agent: continue its task, take an open one, or move to a seat that has one."""
+    for sid in org.agents_on_duty():
+        r = runner_for(sid)
+        if r is None or r.busy:
+            continue
+        if r.open_requests():
+            continue
+        try:
+            accepted = org.tasks_of(sid)
+            if accepted:
+                t = accepted[0]
+                _nudge(r, sid, "task:" + t["id"],
+                    "[glance] Go on with your task %s: %s."
+                    % (t["id"], t.get("title", "")))
+                continue
+            seat = org.seat_of(sid)
+            if seat:
+                role = org.role_of(sid)
+                project = org.project_of(sid)
+                if role and project and org.open_tasks(role["id"], project["id"]):
+                    _nudge(r, sid, "open:" + role["id"],
+                        "[glance] Your role has open tasks: accept one with accept_task and work on it.")
+                    continue
+            res = org.auto_switch(sid)
+            if res:
+                apply_seat(sid)
+                role = org.role_of(sid)
+                project = org.project_of(sid)
+                _nudge(r, sid, "moved:" + res["seat"],
+                    "[glance] You moved to seat %s as %s (%s): accept one of its open tasks."
+                    % (
+                        res["seat"],
+                        role["name"] if role else "?",
+                        project["name"] if project else "?",
+                    ))
+        except Exception as e:  # logged, never raised
+            print("org dispatch %s: %s: %s" % (sid, type(e).__name__, e), flush=True)
+
+
+_watching_org = False
+
+
+def watch_org():
+    """dispatch() every 20 s for on-duty org agents. Started once per process."""
+    global _watching_org
+    if _watching_org:
+        return
+    _watching_org = True
+
+    def loop():
+        while True:
+            try:
+                dispatch()
+            except Exception as e:  # one agent's trouble must not stop the watcher
+                print("org watch: %s: %s" % (type(e).__name__, e), flush=True)
+            time.sleep(20)
+
+    threading.Thread(target=loop, daemon=True, name="glance-org").start()
 
 
 def set_can_task(sid, to):

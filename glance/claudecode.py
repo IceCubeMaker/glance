@@ -11,6 +11,7 @@ glance is Claude Code's host (stream-json on stdin/stdout):
 One `claude` process per agent stays up across turns; it is restarted (resuming the same conversation) when
 the access it was started with no longer matches the grants, and after Stop.
 """
+
 import ipaddress
 import json
 import os
@@ -23,7 +24,7 @@ import threading
 import time
 import urllib.parse
 
-from glance import agent, providers, tools
+from glance import agent, deadcode, org, providers, tools
 from glance.classify import classify_command, classify_tool, one_way
 
 # the built-in tools an agent gets; everything else (MCP, skills, cron, worktrees, other sessions) is off
@@ -33,7 +34,11 @@ FILE_WRITE = {"Write": "file_path", "Edit": "file_path", "NotebookEdit": "notebo
 NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit": "edit", "NotebookEdit": "edit",
          "Bash": "bash", "WebFetch": "fetch", "WebSearch": "fetch", "TodoWrite": "plan"}
 # glance's own tools offered to Claude Code (an in-process MCP server answered over the same stdin/stdout)
-GLANCE_TOOLS = [t for t in tools.SPECS if t["name"] in ("tasks", "give_task") + agent.NEEDS_USER]
+GLANCE_TOOLS = [
+    t
+    for t in tools.SPECS
+    if t["name"] in ("tasks", "give_task", "dead_code", "describe") + agent.NEEDS_USER + agent.ORG_TOOLS
+]
 MCP_PREFIX = "mcp__glance__"
 SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
 folders the user granted; a refused tool call means no access: ask for it with the glance request_access tool instead of
@@ -104,13 +109,32 @@ def literal(path):
     return not (set(path) & GLOB_CHARS)
 
 
-def sandbox_settings(grants):
+def _markdown_deny_paths(grants, cap=2000):
+    out = []
+    for g in grants:
+        if g.get("mode") not in ("ro", "rw"):
+            continue
+        root = g.get("path")
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in deadcode.SKIP_DIRS and d != ".git"]
+            for fn in filenames:
+                if fn.lower().endswith((".md", ".markdown")):
+                    out.append(os.path.join(dirpath, fn))
+                    if len(out) >= cap:
+                        return out
+    return out
+
+def sandbox_settings(grants, deny_md=True):
     """Claude Code settings that confine Bash to the grants (the file tools are checked by the hook)."""
     grants = tools.normalize_grants(grants)
     # + Claude Code's network proxy socket, which sits in /tmp (denied below)
     read = [g["path"] for g in grants if g["mode"] in ("ro", "rw") and literal(g["path"])] + ["/tmp/claude-http-*.sock"]
     write = [g["path"] for g in grants if g["mode"] == "rw" and literal(g["path"])]
     deny_read = [os.path.expanduser("~")] + tools.SHARED_TOPS + [g["path"] for g in grants if g["mode"] == "none"]
+    if deny_md:
+        deny_read += _markdown_deny_paths(grants)
     deny_read += [str(p) for group in tools.hidden_paths() for p in group]
     # hooks and config inside a repo would run later outside the sandbox
     deny_write = [os.path.join(w, ".git", x) for w in write for x in ("hooks", "config")]
@@ -270,6 +294,13 @@ class ClaudeCodeRunner(agent.Runner):
     def _cc_round(self, text):
         self.limit = None
         try:
+            stint = agent.org_stint(self.session.id)   # moved to another seat: forget the conversation
+            if self.session.meta.get("cc_stint", stint) != stint:
+                self._kill()
+                self.session.meta.pop("cc_session", None)
+            if self.session.meta.get("cc_stint") != stint:
+                self.session.meta["cc_stint"] = stint
+                self.session.save_meta()
             if self.proc and (self.proc.poll() is not None or self.proc_grants != self.grants()
                               or self.proc_model != self.provider.model
                               or self.brief_seen != self.brief_version):
@@ -471,6 +502,12 @@ class ClaudeCodeRunner(agent.Runner):
         return tools.Ctx(self.session, ag, self.root, claims=agent.Claims(self, ag), grants=self.grants,
                          waiter=lambda kind, fields: self.gate(ag, kind, fields), stopped=lambda: self.stopping)
 
+    def _md_ok_agent(self, ag):
+        try:
+            return "docs" in org.permissions_of(ag)
+        except Exception:
+            return False
+
     def decision(self, name, args, ag="main", tid=None):
         """None = allowed, else the reason it is refused (or that the user is asked first). Blocks only while
         another agent decides about a claimed file. `tid` = the tool call, for an approval that covers just it."""
@@ -480,11 +517,19 @@ class ClaudeCodeRunner(agent.Runner):
             return None
         if name not in TOOLS:
             return "tool %s is not available in glance" % name
+        if name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            fp = args.get("file_path") or args.get("notebook_path") or ""
+            if isinstance(fp, str) and os.path.basename(fp) == ".glance-keep":
+                return deadcode.keep_write_refusal()
+            if isinstance(fp, str) and fp.lower().endswith((".md", ".markdown")) and not self._md_ok_agent(ag):
+                return "Markdown files are the user's; agents do not write them"
         ctx = self._ctx(ag)
         try:
             if name in FILE_READ:
                 p = args.get(FILE_READ[name]) or str(self.root)
                 full = ctx.path(p)
+                if str(full).lower().endswith((".md", ".markdown")) and not self._md_ok_agent(ag):
+                    return "Markdown files are the user's; agents do not read them"
                 if name == "Glob":
                     pat = str(args.get("pattern") or "")
                     folders = pat.rsplit("/", 1)[0] if "/" in pat else ""
@@ -503,11 +548,21 @@ class ClaudeCodeRunner(agent.Runner):
                     ctx.claim_if_free(full)
             elif name in FILE_WRITE:
                 full = ctx.path(args.get(FILE_WRITE[name]) or "", write=True)
+                if full.name == ".glance-keep":
+                    return deadcode.keep_write_refusal()
+                if full.name == ".glance-allow":
+                    return deadcode.allow_write_refusal()
                 ctx.permit(full, self.last_say())
                 ctx.claim(full)
             elif name == "Bash":
                 cmd = args.get("command") or ""
+                if not self._md_ok_agent(ag) and tools._bash_writes_markdown(cmd):
+                    return "Markdown files are the user's; agents do not write them"
                 bare = cmd[len(tools.NO_HOOKS_PREFIX):] if cmd.startswith(tools.NO_HOOKS_PREFIX) else cmd
+                if deadcode.touches_keep(cmd):
+                    if ".glance-allow" in cmd and deadcode._touches_named_file(cmd, ".glance-allow"):
+                        return deadcode.allow_write_refusal()
+                    return deadcode.keep_write_refusal()
                 if tid and bare in (self.unboxed.get(tid), self.approved.get(tid)) and (bare == cmd or tid in self.repo_ok):
                     return None   # approved a moment ago (Claude Code asks a second time for the same call)
                 if args.get("dangerouslyDisableSandbox"):
@@ -517,6 +572,22 @@ class ClaudeCodeRunner(agent.Runner):
                 rule, which = tools.command_rule(self.session.meta, cmd)
                 if rule == "deny":
                     return tools.command_refusal(which)
+                # dead-code gate (before asking for one-way approval)
+                kind = classify_tool("bash", {"command": cmd})[0]
+                if kind in deadcode.GATE_KINDS:
+                    agent_id = self.session.id if ag == "main" else ag
+                    try:
+                        proj = org.project_of(agent_id)
+                    except Exception:
+                        proj = None
+                    if deadcode.gate_enabled(self.session.meta, proj):
+                        root = deadcode.project_root(proj, self.root)
+                        if root:
+                            meta = self.session.meta if isinstance(self.session.meta, dict) else {}
+                            kwargs = {k: (proj or {}).get(k, meta.get(k)) for k in ("max_function_lines","max_complexity","max_nesting","max_tiny_classes","max_line_length")}
+                            res = deadcode.check(root, baseline=meta.get("deadcode_baseline"), **kwargs)
+                            if res.get("problems"):
+                                return deadcode.gate_message(res, limit=60)
                 why = one_way(cmd)
                 if why and rule != "ask" and tools.repo_covered(self.session.meta, cmd, self.root):
                     if tid:   # a GitHub repo the user gave it: no question, runs as the user with git hooks off
@@ -542,6 +613,25 @@ class ClaudeCodeRunner(agent.Runner):
                     return "%s is this PC or the local network, which agents cannot reach" % (host or "that address")
         except (tools.ToolError, tools.Queued) as e:
             return str(e)
+        # a seated org agent's seat role permissions gate Claude Code's own tools
+        if ag == "main":
+            seat = org.seat_of(self.session.id)
+            if seat:
+                role = org.role_of(self.session.id)
+                perms = set(role.get("permissions", [])) if role else set()
+                if name == "Bash" and "run" not in perms:
+                    return (
+                        "you may not run commands: your seat role has no run permission"
+                    )
+                if name in ("WebFetch", "WebSearch") and "web" not in perms:
+                    return "you may not fetch the web: your seat role has no web permission"
+                if name in ("Task", "Agent") and "spawn" not in perms:
+                    return "you may not start subagents: your seat role has no spawn permission"
+                if (
+                    name in ("Write", "Edit", "MultiEdit", "NotebookEdit")
+                    and "write" not in perms
+                ):
+                    return "you may not write files: your seat role has no write permission"
         return None
 
     def _mcp(self, m):
@@ -551,9 +641,25 @@ class ClaudeCodeRunner(agent.Runner):
             return _mcp_reply(mid, {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
                                     "capabilities": {"tools": {}}, "serverInfo": {"name": "glance", "version": "1"}})
         if method == "tools/list":
-            return _mcp_reply(mid, {"tools": [{"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]}
-                                              for t in GLANCE_TOOLS if not (self.alone() and t["name"] in agent.NEEDS_USER)
-                                              and not (t["name"] == "give_task" and not self.session.meta.get("can_task"))]})
+            return _mcp_reply(
+                mid,
+                {
+                    "tools": [
+                        {
+                            "name": t["name"],
+                            "description": t["description"],
+                            "inputSchema": t["parameters"],
+                        }
+                        for t in GLANCE_TOOLS
+                        if not (self.alone() and t["name"] in agent.NEEDS_USER)
+                        and not (
+                            t["name"] == "give_task"
+                            and not self.session.meta.get("can_task")
+                        )
+                        and t["name"] not in agent.org_hidden(self.session.id)
+                    ]
+                },
+            )
         if method == "tools/call":
             p = m.get("params") or {}
             if p.get("name") not in {t["name"] for t in GLANCE_TOOLS}:

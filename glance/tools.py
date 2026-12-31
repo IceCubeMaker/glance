@@ -4,6 +4,7 @@ text the model gets back. Paths are relative to the session root; writes outside
 run(ctx, name, args) -> (text for the model, is_error)
 ctx: Ctx(session, agent, root, spawn, waiter)
 """
+
 import difflib
 import fnmatch
 import html
@@ -13,16 +14,30 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
 
-from glance import classify
+from glance import agent, classify, deadcode, events, org, providers
 from glance.classify import classify_tool, one_way, programs
 from glance.rounds import ALONE
 
 MAX_RESULT = 30_000        # characters of tool output sent back to the model
 MAX_EVENT_OUTPUT = 4_000   # characters of output kept in the event log
+
+def _is_markdown(path):
+    return pathlib.Path(str(path)).suffix.lower() in {".md", ".markdown"}
+
+def _md_ok(ctx):
+    try:
+        return "docs" in org.permissions_of(ctx.agent)
+    except Exception:
+        return False
+
+_MD_READ_REFUSAL = "Markdown files are the user's; agents do not read them"
+_MD_WRITE_REFUSAL = "Markdown files are the user's; agents do not write them"
+
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "result"}
 
 
@@ -34,6 +49,8 @@ S = {"type": "string"}
 SPECS = [
     {"name": "read", "description": "Read a text file (numbered lines). Use offset/limit for big files.",
      "parameters": _obj({"path": S, "offset": {"type": "integer"}, "limit": {"type": "integer"}}, ["path"])},
+    {"name": "describe", "description": "Show the 1-3 line header description of a file or every source file under a folder. Markdown files are skipped.",
+     "parameters": _obj({"path": S, "paths": {"type": "array", "items": S}}, [])},
     {"name": "glob", "description": "List files matching a glob pattern such as '**/*.py', under path (default: the working directory).",
      "parameters": _obj({"pattern": S, "path": S}, ["pattern"])},
     {"name": "grep", "description": "Search file contents with a regular expression. Returns path:line:text.",
@@ -67,8 +84,56 @@ SPECS = [
     {"name": "wait_for_user", "description": "Call this only when nothing is left to do without the user's answers to your requests.",
      "parameters": _obj({}, [])},
     {"name": "spawn_subagent", "description": "Hand a self-contained task to a subagent with the same tools; returns its final "
-                                              "report. role 'review' = check finished work without changing it.",
-     "parameters": _obj({"task": S, "role": {"type": "string", "enum": ["worker", "review"]}}, ["task"])},
+                                              "report. role 'review' = check finished work without changing it. template = an agent to copy identity and model from.",
+     "parameters": _obj({"task": S, "role": {"type": "string", "enum": ["worker", "review"]}, "template": {"type": "string", "description": "optional: title or id of an agent whose identity and model the subagent uses"}}, ["task"])},
+    {
+        "name": "accept_task",
+        "description": "Accept an open task at your desk so you can work on it. You may accept only one task "
+        "at a time, and only one whose role matches your seat role in your desk's project. "
+        "Give the task id.",
+        "parameters": _obj({"task": S}, ["task"]),
+    },
+    {
+        "name": "release_task",
+        "description": "Release a task you accepted back to open, so another agent at your desk can take it. "
+        "Give the task id.",
+        "parameters": _obj({"task": S}, ["task"]),
+    },
+    {
+        "name": "finish_task",
+        "description": "Mark your accepted task as done. glance runs the project's tests (sandboxed, shown as "
+        "tiles). If they pass, the task is done; if any fail, the task stays accepted and you "
+        "get the failing output - fix the cause and call finish_task again. Give the task id and "
+        "a short result text.",
+        "parameters": _obj({"task": S, "result": S}, ["task"]),
+    },
+    {
+        "name": "message",
+        "description": "Send a message to your desk. Give text and optionally 'to' (a desk mate's title or id); "
+        "without 'to' it goes to the whole desk. Only desk mates receive it.",
+        "parameters": _obj({"text": S, "to": S}, ["text"]),
+    },
+    {
+        "name": "create_task",
+        "description": "Create an open task for a role in your project (role by name or id). You must be "
+        "seated in that project and your seat role must have the assign permission. The task "
+        "is by you. Give role and title, and optionally text.",
+        "parameters": _obj({"role": S, "title": S, "text": S}, ["role", "title"]),
+    },
+    {
+        "name": "my_seat",
+        "description": "Show your seat, desk, project, permissions, desk mates, accepted task and open tasks of "
+        "your role - your current brief at the organisation. Takes no arguments.",
+        "parameters": _obj({}, []),
+    },
+    {
+        "name": "dead_code",
+        "description": "Show syntax errors, dead code (unused functions, classes, variables, imports, unreachable code), "
+        "untyped variables/parameters/returns, naming, goto, long functions, and layout problems "
+        "in the project or under path. Code with any of these is refused when you run, test or build it, so fix or remove "
+        "the reported code before running. Give path to check a subfolder or file instead of the whole project.",
+        "parameters": _obj({"path": S}, []),
+    },
 ]
 # seeing images and screens through Mirage (a small local vision model, modules/ai/mirage-vision.nix), when installed
 if shutil.which("mirage-look"):
@@ -262,9 +327,82 @@ def _paired(ctx, name, args, fn, detail=None):
 
 
 # ---------- explore ----------
+
+def _describe_one(ctx, path):
+    p = pathlib.Path(path)
+    # markdown skipped
+    if p.suffix.lower() in {".md", ".markdown"}:
+        return None
+    try:
+        rp = p.resolve()
+    except OSError:
+        rp = p
+    if not ctx.can_read(rp):
+        return "%s: no access" % ctx.rel(rp)
+    if not p.is_file():
+        return "%s: no access" % ctx.rel(rp)
+    status, text, _ = deadcode.parse_file_header(p)
+    rel = ctx.rel(rp)
+    if status == "ok":
+        return "%s: %s" % (rel, text)
+    if status == "malformed":
+        return "%s: (malformed header: %s)" % (rel, text)
+    return "%s: (no description)" % rel
+
+def t_describe(ctx, a):
+    def go():
+        paths = a.get("paths")
+        path = a.get("path")
+        targets = []
+        if isinstance(paths, list):
+            for it in paths:
+                if isinstance(it, str) and it.strip():
+                    targets.append(it)
+        elif isinstance(path, str) and path.strip():
+            targets.append(path)
+        if not targets:
+            raise ToolError("path or paths is required")
+        out = []
+        more = 0
+        for raw in targets:
+            try:
+                p = ctx.path(raw)
+            except ToolError:
+                out.append("%s: no access" % raw)
+                continue
+            if p.is_dir():
+                files = []
+                for fp in deadcode._iter_files(p):
+                    if fp.suffix.lower() in {".md", ".markdown"}:
+                        continue
+                    files.append(fp)
+                files = sorted(files, key=lambda x: str(x))
+                cap = 300
+                extra = 0
+                if len(files) > cap:
+                    extra = len(files) - cap
+                    files = files[:cap]
+                for fp in files:
+                    line = _describe_one(ctx, fp)
+                    if line is not None:
+                        out.append(line)
+                if extra:
+                    out.append("... and %d more files" % extra)
+            else:
+                line = _describe_one(ctx, p)
+                if line is None:
+                    # markdown skipped silently? but prompt says "describe skips Markdown"
+                    out.append("%s: (no description)" % raw)
+                else:
+                    out.append(line)
+        return "\n".join(out) if out else "(no files)", False, {"count": len(out)}
+    return _paired(ctx, "describe", a, go)
+
 def t_read(ctx, a):
     def go():
         p = ctx.path(a.get("path"))
+        if _is_markdown(p) and not _md_ok(ctx):
+            raise ToolError(_MD_READ_REFUSAL)
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
         data = p.read_bytes()
@@ -304,8 +442,13 @@ def t_glob(ctx, a):
     def go():
         base = ctx.path(a.get("path") or ".")
         pat = a.get("pattern") or "*"
-        hits = [ctx.rel(p) for p in _walk(base, ctx)
-                if fnmatch.fnmatch(str(p.relative_to(base)), pat) or fnmatch.fnmatch(p.name, pat)]
+        allow_md = _md_ok(ctx)
+        hits = []
+        for p in _walk(base, ctx):
+            if not allow_md and _is_markdown(p):
+                continue
+            if fnmatch.fnmatch(str(p.relative_to(base)), pat) or fnmatch.fnmatch(p.name, pat):
+                hits.append(ctx.rel(p))
         out = "\n".join(hits[:500]) + ("\n… %d more" % (len(hits) - 500) if len(hits) > 500 else "")
         return out or "no files match", False, {"count": len(hits)}
     return _paired(ctx, "glob", a, go, detail="glob: %s" % a.get("pattern"))
@@ -315,17 +458,31 @@ def t_grep(ctx, a):
     def go():
         pat = a.get("pattern") or ""
         base = ctx.path(a.get("path") or ".")
+        allow_md = _md_ok(ctx)
+        if base.is_file() and _is_markdown(base) and not allow_md:
+            raise ToolError(_MD_READ_REFUSAL)
         if shutil.which("rg"):
-            r = subprocess.run(["rg", "-n", "--no-heading", "--max-columns", "300", "-e", pat, str(base)],
-                               capture_output=True, text=True, timeout=60)
+            cmd = ["rg", "-n", "--no-heading", "--max-columns", "300"]
+            if not allow_md:
+                cmd += ["--glob", "!*.md", "--glob", "!*.markdown"]
+            cmd += ["-e", pat, str(base)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if r.returncode == 2:
                 raise ToolError(r.stderr.strip() or "rg failed")
             keep = []
             for line in r.stdout.splitlines():
                 fpath = line.split(":", 1)[0]
-                if ctx.can_read(pathlib.Path(fpath).resolve()):
+                try:
+                    rp = pathlib.Path(fpath).resolve()
+                except OSError:
+                    rp = pathlib.Path(fpath)
+                if not allow_md and _is_markdown(rp):
+                    continue
+                if ctx.can_read(rp):
                     keep.append(line)
-            out = "\n".join(keep).replace(str(ctx.root) + "/", "")
+            out = "\n".join(keep[:500]).replace(str(ctx.root) + "/", "")
+            if len(keep) > 500:
+                out += "\n… %d more matches" % (len(keep) - 500)
         else:
             try:
                 rx = re.compile(pat)
@@ -334,18 +491,21 @@ def t_grep(ctx, a):
             rows = []
             files = [base] if base.is_file() else _walk(base, ctx)
             for p in files:
+                if not allow_md and _is_markdown(p):
+                    continue
                 try:
                     for i, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
                         if rx.search(line):
                             rows.append("%s:%d:%s" % (ctx.rel(p), i, line[:300]))
+                            if len(rows) >= 500:
+                                break
                 except OSError:
-                    pass
-                if len(rows) > 2000:
+                    continue
+                if len(rows) >= 500:
                     break
             out = "\n".join(rows)
-        n = out.count("\n") + (1 if out else 0)
-        return clip(out or "no matches", MAX_RESULT), False, {"matches": n}
-    return _paired(ctx, "grep", a, go, detail="grep: %s" % a.get("pattern"))
+        return out or "no matches", False, None
+    return _paired(ctx, "grep", a, go, detail="grep: %s" % (a.get("pattern") or "")[:60])
 
 
 # ---------- write ----------
@@ -359,12 +519,21 @@ def _diff(old, new, name):
 def t_write(ctx, a):
     def go():
         p = ctx.path(a.get("path"), write=True)
+        if _is_markdown(p) and not _md_ok(ctx):
+            raise ToolError(_MD_WRITE_REFUSAL)
+        if p.name == ".glance-keep":
+            raise ToolError(deadcode.keep_write_refusal())
+        if p.name == ".glance-allow":
+            raise ToolError(deadcode.allow_write_refusal())
         ctx.permit(p, a.get("reason"))
         content = a.get("content")
         if not isinstance(content, str):
             raise ToolError("content must be a string")
         new = not p.exists()
         old = "" if new else p.read_text(errors="replace")
+        refusal = deadcode.suppression_or_test_delete_refusal(ctx.rel(p), old, content, new_file=new)
+        if refusal:
+            raise ToolError(refusal)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
         ctx.claim(p)
@@ -377,6 +546,12 @@ def t_write(ctx, a):
 def t_edit(ctx, a):
     def go():
         p = ctx.path(a.get("path"), write=True)
+        if _is_markdown(p) and not _md_ok(ctx):
+            raise ToolError(_MD_WRITE_REFUSAL)
+        if p.name == ".glance-keep":
+            raise ToolError(deadcode.keep_write_refusal())
+        if p.name == ".glance-allow":
+            raise ToolError(deadcode.allow_write_refusal())
         ctx.permit(p, a.get("reason"))
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
@@ -390,6 +565,9 @@ def t_edit(ctx, a):
         if n > 1 and not a.get("replace_all"):
             raise ToolError("old text occurs %d times in %s; add more context or set replace_all" % (n, a["path"]))
         result = text.replace(old_text, new_text) if a.get("replace_all") else text.replace(old_text, new_text, 1)
+        refusal = deadcode.suppression_or_test_delete_refusal(ctx.rel(p), text, result, new_file=False)
+        if refusal:
+            raise ToolError(refusal)
         p.write_text(result)
         ctx.claim(p)
         diff, adds, dels = _diff(text, result, ctx.rel(p))
@@ -966,13 +1144,115 @@ def command_refusal(which):
             "try to get around it; do it another way, or ask the user." % ", ".join(which))
 
 
+def _project_root(ctx):
+    # project root of its org seat (org.project_of) or else the session's working directory
+    proj = None
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    root = deadcode.project_root(proj, ctx.root)
+    return pathlib.Path(root) if root else ctx.root
+
+
+def _limit_setting(ctx, name):
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    if isinstance(proj, dict) and proj.get(name) is not None:
+        return proj.get(name)
+    meta = getattr(getattr(ctx, "session", None), "meta", None) or {}
+    return meta.get(name)
+
+def _max_function_lines(ctx):
+    return _limit_setting(ctx, "max_function_lines")
+
+
+def _deadcode_limits(ctx):
+    return dict(
+        max_function_lines=_limit_setting(ctx, "max_function_lines"),
+        max_complexity=_limit_setting(ctx, "max_complexity"),
+        max_nesting=_limit_setting(ctx, "max_nesting"),
+        max_tiny_classes=_limit_setting(ctx, "max_tiny_classes"),
+        max_line_length=_limit_setting(ctx, "max_line_length"),
+    )
+
+
+def _deadcode_check_for_tool(ctx, a):
+    target = a.get("path")
+    root = _project_root(ctx)
+    kwargs = _deadcode_limits(ctx)
+    if isinstance(target, str) and target.strip():
+        p = ctx.path(target)
+        if p.is_dir():
+            return deadcode.check(p, **kwargs)
+        return deadcode.check(root, paths=[p], **kwargs)
+    return deadcode.check(root, **kwargs)
+
+
+def _gate_deadcode(ctx, cmd):
+    if deadcode.touches_keep(cmd):
+        if ".glance-allow" in (cmd or "") and deadcode._touches_named_file(cmd, ".glance-allow"):
+            return deadcode.allow_write_refusal()
+        return deadcode.keep_write_refusal()
+    kind = classify_tool("bash", {"command": cmd})[0]
+    if kind not in deadcode.GATE_KINDS:
+        return None
+    if kind == "run" and not classify.code_run(cmd):
+        return None
+    proj = None
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    if not deadcode.gate_enabled(ctx.session.meta, proj):
+        return None
+    root = deadcode.project_root(proj, ctx.root)
+    if not root:
+        return None
+    baseline = None
+    try:
+        baseline = (ctx.session.meta or {}).get("deadcode_baseline")
+    except Exception:
+        baseline = None
+    res = deadcode.check(root, baseline=baseline, **_deadcode_limits(ctx))
+    if res.get("problems"):
+        return deadcode.gate_message(res, limit=60)
+    return None
+
+def t_dead_code(ctx, a):
+    def go():
+        res = _deadcode_check_for_tool(ctx, a)
+        return deadcode.format(res), False, {"problems": len(res.get("problems") or []), "skipped": len(res.get("skipped") or [])}
+    return _paired(ctx, "dead_code", a, go)
+
+def _bash_writes_markdown(cmd):
+    s = cmd or ""
+    if not re.search(r'\.md(?:arkdown)?\b', s):
+        return False
+    if re.search(r'[>&]+\s*\S*\.md(?:arkdown)?\b', s):
+        return True
+    if re.search(r'\btee\b[^\n|;]*\.md(?:arkdown)?\b', s):
+        return True
+    if re.search(r'\bsed\b[^\n|;]*-i[^\n|;]*\.md(?:arkdown)?\b', s):
+        return True
+    if re.search(r'\b(?:mv|cp|touch|install|dd)\b[^\n|;]*\.md(?:arkdown)?\b', s):
+        return True
+    return False
+
 def t_bash(ctx, a):
     cmd = a.get("command")
     if not isinstance(cmd, str) or not cmd.strip():
         raise ToolError("command is required")
+    if not _md_ok(ctx) and _bash_writes_markdown(cmd):
+        raise ToolError(_MD_WRITE_REFUSAL)
     rule, which = command_rule(ctx.session.meta, cmd)
     if rule == "deny":
         return command_refusal(which), True
+    refusal = _gate_deadcode(ctx, cmd)
+    if refusal:
+        return refusal, True
     why = one_way(cmd)
     approved = repo_ok = False
     if why and rule != "ask" and repo_covered(ctx.session.meta, cmd, ctx.root):   # a GitHub repo the user gave it
@@ -989,12 +1269,18 @@ def t_bash(ctx, a):
             timeout = min(max(int(a.get("timeout") or 120), 1), 600)
         except (TypeError, ValueError):
             timeout = 120
+        cmd2 = deadcode.with_warning_flags(cmd)
         # an approved one-way command runs as the user (git push needs ~/.ssh); everything else in the sandbox
         locked = ctx.locked()
-        argv = ["bash", "-c", cmd] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd]
+        argv = ["bash", "-c", cmd2] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd2]
+        env = dict(os.environ)
+        env["CFLAGS"] = (env.get("CFLAGS", "") + " -Werror=parentheses").strip()
+        env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " -Werror=parentheses").strip()
+        if repo_ok:
+            env.update(NO_HOOKS_ENV)
         proc = subprocess.Popen(argv, cwd=ctx.root if ctx.root.is_dir() else "/tmp", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True,
-                                env=dict(os.environ, **NO_HOOKS_ENV) if repo_ok else None)   # (no hooks outside the sandbox)
+                                env=env)
         deadline = time.time() + timeout
         out = b""
         try:
@@ -1254,11 +1540,64 @@ def t_spawn_subagent(ctx, a):
         raise ToolError("subagents cannot start their own subagents")
     role = "review" if a.get("role") == "review" else "worker"
     kind = "review" if role == "review" else "delegate"
+    template = a.get("template")
+    call = None
+    model_note = ""
+    identity = ""
+    if template is not None:
+        if not isinstance(template, str) or not template.strip():
+            raise ToolError("template must be an agent title or session id")
+        tid = None
+        s = events.get(template)
+        if s is None:
+            for m in events.list_sessions():
+                s = events.get(m.get("id"))
+                if s and (s.meta.get("title") or "") == template.strip():
+                    tid = s.id
+                    break
+        else:
+            tid = template
+        if tid is None:
+            names = sorted(
+                filter(
+                    None,
+                    (
+                        (events.get(m.get("id")).meta.get("title") or m.get("id"))
+                        for m in events.list_sessions()
+                    ),
+                )
+            )
+            raise ToolError(
+                "unknown template %r; agents: %s" % (template, ", ".join(names))
+            )
+        ts = events.get(tid)
+        identity = ts.meta.get("identity") or ""
+        try:
+            prov = providers.get(ts.meta.get("provider"), ts.meta.get("model"))
+            if getattr(prov, "engine", None) != "claude-code":
+                call = prov.chat
+                model_note = " (model %s of %s)" % (
+                    ts.meta.get("model"),
+                    ts.meta.get("title") or tid,
+                )
+            else:
+                model_note = " (parent's model; %s is claude-code)" % (
+                    ts.meta.get("title") or tid
+                )
+        except providers.ProviderError:
+            model_note = " (parent's model; %s could not be used)" % (
+                ts.meta.get("title") or tid
+            )
     sid = ctx.session.new_id()
     agent_id = "%s-%s" % (role, sid)
+    system = agent.SUB_SYSTEM.format(review=agent.REVIEW if role == "review" else "")
+    if identity:
+        system += "\n\nYour identity:\n" + identity
     ctx.emit(kind, "start", id=sid, target=task[:200], data={"agent": agent_id, "role": role})
     try:
-        report, ok = ctx.spawn(task, role, agent_id)
+        report, ok = ctx.spawn(
+            task, role, agent_id, template=template, call=call, system=system
+        )
     except Exception as e:
         ctx.emit(kind, "end", id=sid, exit=1, data={"output": str(e)})
         return "subagent failed: %s" % e, True
@@ -1268,4 +1607,147 @@ def t_spawn_subagent(ctx, a):
         if m:
             data["verdict"] = m.group(1)
     ctx.emit(kind, "end", id=sid, exit=0 if ok else 1, data=data)
-    return "Subagent report:\n" + (report or "(empty)"), not ok
+    return "Subagent report%s:\n" % model_note + (report or "(empty)"), not ok
+
+
+# ---------- org tools ----------
+
+
+def _desk_mate_id(sid, to):
+    """Resolve 'to' (a desk mate title or id) to a desk mate's session id, else None."""
+    mates = org.desk_mates(sid)
+    for mid in mates:
+        if mid == to or agent.title_of(mid) == to:
+            return mid
+    return None
+
+
+def _org(fn):
+    try:
+        return fn()
+    except org.OrgError as e:
+        raise ToolError(str(e))
+
+
+def t_accept_task(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    sid = ctx.session.id
+    t = _org(lambda: org.accept_task(sid, task))
+    try:
+        root = _project_root(ctx)
+        ctx.session.meta["deadcode_baseline"] = deadcode.baseline_snapshot(root)
+        ctx.session.save()
+    except Exception:
+        pass
+    return "accepted task %s (%s): %s" % (
+        t["id"],
+        t.get("role"),
+        t.get("title", ""),
+    ), False
+
+
+def t_release_task(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    sid = ctx.session.id
+    t = _org(lambda: org.release_task(sid, task))
+    return "released task %s (%s): %s" % (
+        t["id"],
+        t.get("role"),
+        t.get("title", ""),
+    ), False
+
+
+def t_finish_task(ctx, a):
+    task = a.get("task")
+    if not isinstance(task, str) or not task.strip():
+        raise ToolError("task is required")
+    result = a.get("result", "")
+    if not isinstance(result, str):
+        raise ToolError("result must be text")
+
+    def run(project):
+        results = []
+        for test in project.get("tests", []):
+            text, err = t_bash(ctx, {"command": test["command"], "timeout": 600})
+            results.append({"name": test["name"], "ok": not err, "output": text})
+        # coverage + baseline gate (after tests pass)
+        if results and all(r["ok"] for r in results):
+            root = pathlib.Path(project.get("root") or ctx.root)
+            baseline = (ctx.session.meta or {}).get("deadcode_baseline")
+            dc = deadcode.check(root, baseline=baseline, **_deadcode_limits(ctx))
+            if dc.get("problems"):
+                results.append({"name": "deadcode", "ok": False, "output": deadcode.gate_message(dc, limit=40)})
+            cov = deadcode.coverage_gate(root, project.get("tests") or [])
+            if cov.get("problems"):
+                msg = "untested functions: " + ", ".join(f"{p['file']}:{p['line']} {p['name']}" for p in cov["problems"][:40])
+                results.append({"name": "coverage", "ok": False, "output": msg + "\nwrite unit tests for them"})
+            for note in cov.get("skipped") or []:
+                results.append({"name": "coverage", "ok": True, "output": "skipped: " + note})
+        return results
+
+    sid = ctx.session.id
+    res = _org(lambda: org.finish_task(sid, task, result, run=run))
+    if res["done"]:
+        threading.Thread(target=agent.dispatch, daemon=True).start()
+        return "task %s is done: %s" % (task, result), False
+    failing = [x for x in res["tests"] if not x["ok"]]
+    out = "\n".join("%s: %s" % (x["name"], x.get("output", "")) for x in failing)
+    return (
+        "task %s is not done: failing tests:\n%s\nfix the cause and call finish_task again"
+        % (task, out)
+    ), True
+
+
+def t_message(ctx, a):
+    text = a.get("text")
+    to = a.get("to")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("text is required")
+    sid = ctx.session.id
+    to_agent = None
+    if to is not None:
+        if not isinstance(to, str) or not to.strip():
+            raise ToolError("to must be a desk mate's title or id")
+        to_agent = _desk_mate_id(sid, to)
+        if to_agent is None:
+            raise ToolError("no such desk mate: %s" % to)
+    _org(lambda: org.send_message(sid, text, to_agent))
+    return "message sent to your desk%s" % (" to %s" % to if to else ""), False
+
+
+def t_create_task(ctx, a):
+    role = a.get("role")
+    title = a.get("title")
+    text = a.get("text", "")
+    if not isinstance(role, str) or not role.strip():
+        raise ToolError("role is required")
+    if not isinstance(title, str) or not title.strip():
+        raise ToolError("title is required")
+    if not isinstance(text, str):
+        raise ToolError("text must be text")
+    sid = ctx.session.id
+    seat = org.seat_of(sid)
+    if not seat:
+        raise ToolError("you are not seated at a desk")
+    project = org.project_of(sid)
+    if not project:
+        raise ToolError("your seat is not in a project")
+    role_id = role
+    roles = org.load()["roles"]
+    if role not in roles:
+        for rid, role_obj in roles.items():
+            if role_obj.get("name") == role:
+                role_id = rid
+                break
+        else:
+            raise ToolError("no such role: %s" % role)
+    t = _org(lambda: org.create_task(project["id"], role_id, title, text, by=sid))
+    return "task %s created: %s" % (t["id"], t["title"]), False
+
+
+def t_my_seat(ctx, a):
+    return agent.org_brief(ctx.session.id), False
