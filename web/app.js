@@ -228,21 +228,7 @@ function renderSidebar() {
     (s.subagents || []).map(sb => `<li class="sub${sb.active ? "" : " old"}" style="--c:${colourOf(s)}" title="${esc(sb.task || "")}">
       <span class="sw"></span>${iconSvg(sb.icon || "delegate", "k-" + (sb.role === "review" ? "review" : "delegate"))}
       <span class="nm"><b>${sb.role === "review" ? "reviewer" : "subagent"}</b><small>${esc(sb.task || "")}</small></span></li>`).join("");
-  // groups (set in the agent panel): agents without one first, then each group under a header that folds; a folded
-  // group still shows one dot per agent in its colour (bright = working)
-  const groups = new Map([["", []]]);
-  for (const s of act) { const k = s.group || ""; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(s); }
-  const folded = foldedGroups();
-  let html = "";
-  for (const [name, members] of groups) {
-    if (!name) { html += members.map(item).join(""); continue; }
-    const shut = folded.has(name), busy = members.filter(s => s.status === "working" || s.status === "waiting").length;
-    html += `<li class="ghd${shut ? " shut" : ""}" data-grp="${esc(name)}"><span class="tw">${shut ? "▸" : "▾"}</span><b>${esc(name)}</b>
-      <small>${members.length}${busy ? " · " + busy + " working" : ""}</small>
-      ${shut ? `<span class="gdots">${members.map(s => `<i style="--c:${colourOf(s)}" class="${s.asleep ? "" : "on"}"></i>`).join("")}</span>` : ""}</li>`;
-    if (!shut) html += `<li class="gbody"><ul>${members.map(item).join("")}</ul></li>`;
-  }
-  list.innerHTML = act.length ? html : `<li class="none">no agents yet: + New</li>`;
+  list.innerHTML = act.length ? act.map(item).join("") : `<li class="none">no agents yet: + New</li>`;
   list.querySelectorAll("li.ghd").forEach(h => h.onclick = () => {
     const f = foldedGroups(), k = h.dataset.grp;
     f.has(k) ? f.delete(k) : f.add(k);
@@ -363,7 +349,7 @@ function renderAgentPanel(force) {
   const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea, select");
   if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task, s.gates, s.gate_results, s.record, s.models,
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.can_task, s.gates, s.gate_results, s.record, s.models,
     OV.filter(x => !x.closed && x.id !== s.id).map(x => [x.id, x.title]),
     s.deadline, s.deadline && Math.round((s.deadline - Date.now() / 1000) / 60)]);   // (minutes left: redrawn each minute)
   if (!force && brief.id === s.id && brief.sig === sig) return;
@@ -373,11 +359,8 @@ function renderAgentPanel(force) {
   const T = s.task_times || [];
   const STATE = {todo: "to do", doing: "doing", review: "done? review it", accepted: "accepted", redo: "redo"};
   box.style.setProperty("--c", colourOf(s));
-  const groupNames = [...new Set(OV.filter(x => !x.closed && x.group).map(x => x.group))];
   const others = OV.filter(x => !x.closed && x.id !== s.id);
   box.innerHTML = `<input class="title" value="${esc(s.title)}" title="name">
-    <label class="grouprow">Group <input class="group" list="group-names" value="${esc(s.group || "")}" placeholder="none: type a name to group agents in the left bar" autocomplete="off">
-      <datalist id="group-names">${groupNames.map(g => `<option value="${esc(g)}">`).join("")}</datalist></label>
     <div class="models"><span>Models</span><div class="medit"></div></div>
     ${others.length ? `<div class="cantask" title="which agents this one may give tasks to (with its give_task tool)"><span>May give tasks to</span>
       ${others.map(o => `<button class="chip${(s.can_task || []).includes(o.id) ? " on" : ""}" data-to="${esc(o.id)}" style="--c:${colourOf(o)}">${esc(o.title || o.id)}</button>`).join("")}</div>` : ""}
@@ -443,16 +426,6 @@ function renderAgentPanel(force) {
       refreshSoon();
     };
   };
-  const grp = box.querySelector(".group");
-  const saveGroup = async () => {
-    if (grp.value.trim() === (s.group || "")) return;
-    const r = await post("/api/group", {session: s.id, group: grp.value});
-    if (!r.ok) { flash(r.data.error || "could not change the group"); return; }
-    s.group = r.data.group;
-    renderSidebar();
-    refreshSoon();
-  };
-  grp.onchange = saveGroup;
   box.querySelectorAll(".cantask .chip").forEach(b => b.onclick = async () => {
     const now = new Set(s.can_task || []), id = b.dataset.to;
     now.has(id) ? now.delete(id) : now.add(id);
@@ -1536,9 +1509,7 @@ function bindOrgEvents() {
   root.addEventListener("click", async (e) => {
     const t = e.target;
     if (t.closest(".org-close")) {
-      document.body.classList.remove("org-open");
-      localStorage.setItem(orgOpenKey, "false");
-      stopOrgPoll();
+      closeOrg();
       return;
     }
     const addProj = t.closest("#add-project-btn");
