@@ -761,5 +761,46 @@ class Server(unittest.TestCase):
             self.assertEqual("%dx%d" % (w, h), icon["sizes"], icon["src"])
 
 
+    def use_fake_providers(self, table):
+        """Patch the provider config (`table` = {name: {"label":..., "models": [...]}}); no real model is called."""
+        from glance import providers
+
+        real = providers.load_config
+        providers.load_config = lambda: table
+        self.addCleanup(setattr, providers, "load_config", real)
+
+    def test_run_models_are_stored_in_priority_order(self):
+        """An agent created without a prompt and without a root stores its models in priority order."""
+        self.use_fake_providers({"tb": {"label": "tb", "models": ["tb-1", "tb-2"]}})
+        code, body = self.req("POST", "/api/run", {"models": [{"provider": "tb", "model": "tb-1"}, {"provider": "tb", "model": "tb-2"}]})
+        self.assertEqual(code, 200, body)
+        sid = json.loads(body)["session"]
+        over = json.loads(self.req("GET", "/api/overview")[1])
+        item = [x for x in over if x["id"] == sid][0]
+        self.assertEqual(item["models"], [{"provider": "tb", "model": "tb-1"}, {"provider": "tb", "model": "tb-2"}])
+        self.assertEqual(item["provider"], "tb")
+        self.assertEqual(item["model"], "tb-1")
+
+    def test_models_endpoint_reorders(self):
+        self.use_fake_providers({"tb": {"label": "tb", "models": ["tb-1", "tb-2"]}})
+        code, body = self.req("POST", "/api/run", {"models": [{"provider": "tb", "model": "tb-1"}]})
+        self.assertEqual(code, 200, body)
+        sid = json.loads(body)["session"]
+        over = json.loads(self.req("GET", "/api/overview")[1])
+        item = [x for x in over if x["id"] == sid][0]
+        self.assertEqual(item["models"], [{"provider": "tb", "model": "tb-1"}])
+        models = [{"provider": "tb", "model": "tb-2"}, {"provider": "tb", "model": "tb-1"}]
+        code, body = self.req("POST", "/api/models", {"session": sid, "models": models})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["models"], models)
+        from glance import server as srv
+
+        srv._overview_cache.clear()   # the cache does not know about meta changes
+        over = json.loads(self.req("GET", "/api/overview")[1])
+        item = [x for x in over if x["id"] == sid][0]
+        self.assertEqual(item["models"], models)
+        self.assertEqual(self.req("POST", "/api/models", {"session": sid, "models": []})[0], 409)
+        self.assertEqual(self.req("POST", "/api/models", {"session": sid, "models": [{"provider": "nope", "model": "x"}]})[0], 409)
+
 if __name__ == "__main__":
     unittest.main()

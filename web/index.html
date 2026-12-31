@@ -74,9 +74,7 @@
     <p class="hint">It starts with no access. Next you give it files and folders on the map, then its task.</p>
     <label>Name <input name="title" placeholder="optional, e.g. docs writer" autocomplete="off"></label>
     <label>Identity <textarea name="identity" rows="3" placeholder="optional: who it is and what it is for (editable later)"></textarea></label>
-    <label>Provider <select name="provider"></select></label>
-    <label>Model <select name="model"></select></label>
-    <label id="model-other-row" hidden>Model name <input name="model_other" autocomplete="off" placeholder="exact model id"></label>
+    <div class="models" id="new-models"></div>
     <p class="err" hidden></p>
     <div class="btns"><button value="cancel" formnovalidate>Cancel</button><button class="yes" id="go" value="go">Create agent</button></div>
   </form>

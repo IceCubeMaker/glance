@@ -56,6 +56,7 @@ Report only findings you proved by running something (the command and what it pr
 not show. Start your report with PASS or FAIL followed by that evidence."""
 
 MAX_STEPS = {"main": 80, "sub": 40}   # per round
+COOL_OFF = 60   # seconds a model that failed is passed over before it is tried first again
 NEEDS_USER = ("ask_user", "request_access", "wait_for_user")   # not offered to an agent that works alone
 MAIN_ONLY = ("spawn_subagent", "tasks", "give_task") + NEEDS_USER
 ORG_TOOLS = (
@@ -209,7 +210,7 @@ class Agent:
 
     def compact_if_needed(self):
         r = self.runner
-        limit = getattr(r.provider, "context", 64000)
+        limit = r.context_limit()
         before = tokens(self.messages)
         if before < limit * COMPACT_AT or len(self.messages) < 6:
             return False
@@ -301,12 +302,8 @@ class Agent:
             except providers.ProviderError as e:
                 r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
                 # a daily quota or a long server-requested wait will not clear by retrying now
-                daily = (
-                    "per-day" in str(e)
-                    or "per day" in str(e)
-                    or (e.retry_after or 0) > 90
-                )
-                if e.retry and not daily and retries < 4:
+                daily = "per-day" in str(e) or "per day" in str(e) or (e.retry_after or 0) > 90
+                if e.retry and not daily and retries < 4 and not r.falls_on:
                     retries += 1
                     wait = min(e.retry_after or 5 * 2**retries, 90)
                     r.session.emit(
@@ -363,7 +360,7 @@ class Agent:
                         text, err = tools.run(ctx, call["name"], call["args"])
                     except Exception as e:
                         text, err = "harness error: %s: %s" % (type(e).__name__, e), True
-                    text = repair.fit(text, getattr(r.provider, "context", 64000))
+                    text = repair.fit(text, r.context_limit())
                     if loops.see(call["name"], call["args"], text):   # (the bare result: notes differ between calls)
                         if loops.count == repair.Loops.AT:
                             r.session.emit("loop", agent=self.id, detail="the same %s call %d times in a row" % (call["name"], loops.count))
@@ -414,8 +411,14 @@ def _transcript(msgs, limit=60000):
 
 
 class Runner(rounds.Rounds):
-    def __init__(self, session, provider, root=None):
+    falls_on = False   # a later model can take over the round: give up on a failed call at once (claudecode.py)
+    group = None       # the models this round's calls go to, when not the whole chain (claudecode.py)
+
+    def __init__(self, session, provider, root=None, chain=None):
+        # chain: the agent's models in priority order; provider = the one answering now (the first at the start)
         self.session, self.provider = session, provider
+        self.chain = chain or [provider]
+        self.cool = {}   # label -> unix time a failed model is tried first again
         self.busy = False
         self.stopping = False
         self.lock = threading.Lock()
@@ -464,24 +467,57 @@ class Runner(rounds.Rounds):
             raise box["error"]
         return box["reply"]
 
+    def context_limit(self):
+        """Tokens the conversation must fit: the smallest of the models that may answer it next."""
+        return min(getattr(p, "context", 64000) for p in self.group or self.chain)
+
     def chat_on_host(self, messages, specs):
+        """The agent's models in priority order: a call that fails for any reason goes to the next one. A model
+        that failed waits COOL_OFF seconds (or as long as its server asked) before it is tried first again;
+        all failed = the last error."""
+        cands = self.group or self.chain
+        now = time.time()
+        order = [p for p in cands if self.cool.get(providers.label(p), 0) <= now] or cands
+        last = None
+        for i, p in enumerate(order):
+            if self.stopping:
+                raise Stopped()
+            try:
+                reply = self._chat_one(p, messages, specs)
+            except Stopped:
+                raise
+            except Exception as e:
+                last = e if isinstance(e, providers.ProviderError) else providers.ProviderError(
+                    "%s: %s: %s" % (providers.label(p), type(e).__name__, e), retry=True)
+                if len(cands) > 1:
+                    self.cool[providers.label(p)] = time.time() + min(last.retry_after or COOL_OFF, 3600)
+                if i + 1 < len(order):
+                    self.session.emit("error", detail="%s failed (%s), using %s instead"
+                                      % (providers.label(p), last, providers.label(order[i + 1])))
+                continue
+            self.cool.pop(providers.label(p), None)
+            self.provider = p
+            return reply
+        raise last
+
+    def _chat_one(self, provider, messages, specs):
         """provider.chat, holding one of its machine's slots for just this call (see providers.HostGate)."""
-        gate = getattr(self.provider, "gate", None)
+        gate = getattr(provider, "gate", None)
         if gate is None:
-            return self.provider.chat(messages, specs)
+            return provider.chat(messages, specs)
         qid = []
 
         def waiting(ahead):
             qid.append(self.session.new_id())
             self.session.emit("wait-model", "start", id=qid[0], icon="wait-host",
-                              detail="waiting for %s (%d ahead)" % (self.provider.host, ahead), data={"host": self.provider.host, "ahead": ahead})
+                              detail="waiting for %s (%d ahead)" % (provider.host, ahead), data={"host": provider.host, "ahead": ahead})
         ok = gate.acquire(stopped=lambda: self.stopping, on_wait=waiting)
         if qid:
             self.session.emit("wait-model", "end", id=qid[0], exit=0 if ok else 1)
         if not ok:
             raise Stopped()
         try:
-            return self.provider.chat(messages, specs)
+            return provider.chat(messages, specs)
         finally:
             gate.release()
 
@@ -760,17 +796,18 @@ def runner_for(sid):
         if s is None or s.meta.get("closed") or not s.meta.get("provider"):
             return None
         try:
-            provider = providers.get(s.meta["provider"], s.meta.get("model"))
+            chain = providers.chain(providers.entries_of(s.meta))
         except providers.ProviderError:
             return None
-        r = runner_class(provider)(s, provider, s.meta.get("root"))
+        r = runner_class(chain)(s, chain[0], s.meta.get("root"), chain=chain)
         runners[sid] = r
         return r
 
 
-def runner_class(provider):
-    """Claude Code agents run their own loop (claudecode.py); every other provider runs glance's."""
-    if getattr(provider, "engine", None) == "claude-code":
+def runner_class(chain):
+    """Agents with Claude Code among their models run on claudecode.py's runner (it hands rounds to glance's own
+    loop for the other models); all others run glance's."""
+    if any(getattr(p, "engine", None) == "claude-code" for p in chain):
         from glance import claudecode
         return claudecode.ClaudeCodeRunner
     return Runner
@@ -858,18 +895,21 @@ class Claims:
             path, no[0]["title"] if no else "?", no[0]["reason"] if no else "no answer")
 
 
-def start(root, provider_name, model, prompt, title=None, identity=None):
+def start(root, provider_name, model, prompt, title=None, identity=None, models=None):
     """A new agent. With a root and a prompt it starts working on that folder at once (scripts, tests).
-    Without them it waits, with no access: the user grants files/folders on the map, then sends its task."""
-    provider = providers.get(provider_name, model)
-    s = _start(root, provider_name, provider, prompt, title)
+    Without them it waits, with no access: the user grants files/folders on the map, then sends its task.
+    models: its models in priority order, [{"provider", "model"}] (default: just provider_name/model); when one
+    fails the next one answers."""
+    entries = providers.clean_entries(models or [{"provider": provider_name, "model": model}])
+    s = _start(root, entries, prompt, title)
     if identity:
         s.meta["identity"] = str(identity)[:20000]
         s.save_meta()
     return s
 
 
-def _start(root, provider_name, provider, prompt, title):
+def _start(root, entries, prompt, title):
+    chain = providers.chain(entries)
     if root:
         try:
             root = str(tools.check_root(root))
@@ -878,14 +918,43 @@ def _start(root, provider_name, provider, prompt, title):
     title = (title or "").strip()[:70] or (" ".join(prompt.split())[:70] if prompt else "Agent %d" % (len(events.list_sessions()) + 1))
     used = {r.session.meta.get("colour") for r in runners.values()}
     colour = next((c for c in range(COLOURS) if c not in used), len(events.list_sessions()) % COLOURS)
-    s = events.create({"title": title, "root": root, "provider": provider_name, "model": provider.model, "prompt": prompt,
+    s = events.create({"title": title, "root": root, "provider": entries[0]["provider"], "model": entries[0]["model"],
+                       "models": entries, "prompt": prompt,
                        "grants": [{"path": root, "mode": "rw"}] if root else [], "colour": colour})
     s.emit("start", data=s.meta)
-    r = runner_class(provider)(s, provider, root)
+    r = runner_class(chain)(s, chain[0], root, chain=chain)
     runners[s.id] = r
     if prompt:
         r.say(prompt)
     return s
+
+
+def set_models(sid, models):
+    """Replace an agent's models (priority order). A working agent uses them from its next model call; switching
+    to or from Claude Code changes its engine, which waits until it is idle. Raises ValueError with the reason."""
+    try:
+        entries = providers.clean_entries(models)
+        chain = providers.chain(entries)
+    except providers.ProviderError as e:
+        raise ValueError(str(e))
+    with grants_lock:
+        r = runner_for(sid)
+        if r is None:
+            raise ValueError("this agent was deleted or its provider is unknown")
+        cls = runner_class(chain)
+        with r.lock:   # a turn starts under this lock: busy cannot change while the engine is swapped
+            if type(r) is not cls and r.busy:
+                raise ValueError("adding or removing Claude Code changes how the agent runs: stop it first")
+            r.session.meta.update(provider=entries[0]["provider"], model=entries[0]["model"], models=entries)
+            r.session.save_meta()
+            if type(r) is cls:
+                r.chain, r.cool = chain, {}
+                if not r.busy:
+                    r.provider = chain[0]
+            else:
+                r.rest()
+                runners[sid] = cls(r.session, chain[0], r.session.meta.get("root"), chain=chain)
+    return entries
 
 
 def set_grants(sid, grants):

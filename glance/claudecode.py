@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 import urllib.parse
 
 from glance import agent, org, providers, tools
@@ -132,10 +133,16 @@ def sandbox_settings(grants):
             "permissions": {"defaultMode": "default"}}
 
 
+HANDOVER = ("[glance] Another model (%s) worked on this until now; you do not see its messages. Your tasks and the "
+            "files show where it got to: check them before you go on.\n\n")
+
+
 class ClaudeCodeRunner(agent.Runner):
-    def __init__(self, session, provider, root=None):
-        super().__init__(session, provider, root)
+    def __init__(self, session, provider, root=None, chain=None):
+        super().__init__(session, provider, root, chain=chain)
         self.proc = None
+        self.proc_model = None        # the model the running process was started with
+        self.ran_on = None            # (engine, label) of the model that worked last: a switch is told to the next one
         self.proc_grants = None       # the grants the running process was started with
         self.wlock = threading.Lock()
         self.tools = {}               # tool_use_id -> (event id, kind, agent)
@@ -172,7 +179,7 @@ class ClaudeCodeRunner(agent.Runner):
             cmd += ["--resume", self.session.meta["cc_session"]]
         self.proc = subprocess.Popen(cmd, cwd=self.root, env=subscription_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, bufsize=1)
-        self.proc_grants = g
+        self.proc_grants, self.proc_model = g, self.provider.model
         self.brief_seen = self.brief_version
         threading.Thread(target=self._drain_stderr, args=(self.proc,), daemon=True).start()
         self._send({"type": "control_request", "request_id": "init", "request": {
@@ -213,7 +220,59 @@ class ClaudeCodeRunner(agent.Runner):
         self._kill()   # the next round resumes the same conversation
 
     # ---------- a round ----------
+    def _groups(self):
+        """The agent's models for this round in priority order, as runs: ("cc", [one Claude Code model]) or
+        ("loop", [the other models next to each other], which glance's own loop tries call by call). Models that
+        failed lately come last."""
+        now = time.time()
+        ready = [p for p in self.chain if self.cool.get(providers.label(p), 0) <= now]
+        out = []
+        for p in ready + [p for p in self.chain if p not in ready]:
+            kind = "cc" if getattr(p, "engine", None) == "claude-code" else "loop"
+            if kind == "loop" and out and out[-1][0] == "loop":
+                out[-1][1].append(p)
+            else:
+                out.append((kind, [p]))
+        return out
+
     def _round(self, text):
+        """One round on the first of the agent's models that works: a round that fails (an error or a usage limit)
+        goes again to the next model; all failed = how the last one failed."""
+        groups = self._groups()
+        last = ("", "error")
+        for i, (kind, ps) in enumerate(groups):
+            if self.stopping:
+                return "stopped by the user", "stopped"
+            more = i + 1 < len(groups)
+            said = text
+            if self.ran_on and self.ran_on[0] != kind:   # the other engine's conversation is not visible to this one
+                said = (HANDOVER % self.ran_on[1]) + text
+            self.ran_on = (kind, providers.label(ps[0]))
+            if kind == "cc":
+                self.provider = ps[0]
+                final, status = self._cc_round(said)
+            else:
+                self._kill()   # a Claude Code process waiting meanwhile would hold the conversation open
+                self.group, self.falls_on = ps, more
+                try:
+                    final, status = agent.Runner._round(self, said)
+                finally:
+                    self.group, self.falls_on = None, False
+            failed = status == "error" or isinstance(status, tuple)
+            if not failed or not more:
+                if not failed:
+                    for p in ps:
+                        self.cool.pop(providers.label(p), None)
+                return final, status
+            until = status[1] if isinstance(status, tuple) and status[1] else time.time() + agent.COOL_OFF
+            for p in ps:
+                self.cool[providers.label(p)] = until
+            self.session.emit("error", detail="%s failed, using %s instead" % (
+                ", ".join(providers.label(p) for p in ps), providers.label(groups[i + 1][1][0])))
+            last = (final, status)
+        return last
+
+    def _cc_round(self, text):
         self.limit = None
         try:
             stint = agent.org_stint(self.session.id)   # moved to another seat: forget the conversation
@@ -224,6 +283,7 @@ class ClaudeCodeRunner(agent.Runner):
                 self.session.meta["cc_stint"] = stint
                 self.session.save_meta()
             if self.proc and (self.proc.poll() is not None or self.proc_grants != self.grants()
+                              or self.proc_model != self.provider.model
                               or self.brief_seen != self.brief_version):
                 self._kill()
             if not self.proc:

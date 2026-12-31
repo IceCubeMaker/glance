@@ -12,7 +12,9 @@ Routes
   GET  /api/stream?session=ID SSE: every event as `id: seq` / `data: json`, `: ping` every 15 s
   GET  /api/tree?session=ID   files under the session root with line counts (for the map)
   GET  /api/providers         providers and their models (no keys)
-  POST /api/run               {root, provider, model?, prompt} starts an agent session -> {session}
+  POST /api/run               {root, provider, model?, models?, prompt} starts an agent session -> {session}
+                              (models: [{provider, model}] in priority order, the next answers when one fails)
+  POST /api/models            {session, models: [{provider, model}]} replaces an agent's models (priority order)
   POST /api/say               {session, text} continues a session whose turn has ended
   POST /api/stop              {session} interrupts the running turn
   POST /api/answer            {session, id, decision|answer} closes an open gate/ask
@@ -623,6 +625,14 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as e:
                 return self.send(409, {"error": str(e)})
+        if path == "/api/models":
+            from glance import agent
+
+            try:
+                models = agent.set_models(body.get("session"), body.get("models"))
+                return self.send(200, {"models": models})
+            except ValueError as e:
+                return self.send(409, {"error": str(e)})
         if (
             path == "/api/deadline"
         ):  # work only so long: {session, minutes (0 = no limit), add}
@@ -907,7 +917,10 @@ class Handler(BaseHTTPRequestHandler):
     def run(self, body):
         from glance import agent, providers
 
+        models = body.get("models") if isinstance(body.get("models"), list) and body.get("models") else None
         prov = body.get("provider")
+        if models and isinstance(models[0], dict) and not prov:
+            prov = models[0].get("provider")
         root, prompt, title = (
             body.get(k)
             if isinstance(body.get(k), str) and body.get(k).strip()
@@ -936,6 +949,7 @@ class Handler(BaseHTTPRequestHandler):
                 prompt,
                 title,
                 body.get("identity") if isinstance(body.get("identity"), str) else None,
+                models=models,
             )
         except (ValueError, providers.ProviderError) as e:
             return self.send(400, {"error": str(e)})
@@ -1073,7 +1087,7 @@ def _write_events():
 
 def overview():
     """Every recent session for the sidebar and the map: status, colour, access, and what it touched."""
-    from glance import agent
+    from glance import agent, providers
 
     out = []
     for meta in events.list_sessions()[:60]:
@@ -1098,6 +1112,7 @@ def overview():
             run and (run.busy, run.waiting_user),
             bool(s.meta.get("no_questions")),
             json.dumps(s.meta.get("schedules")),
+            json.dumps(s.meta.get("models")),
             int(time.time() / 2)
             if s.events and s.events[-1].get("kind") != "done"
             else 0,
@@ -1516,6 +1531,7 @@ def overview():
                 "title": s.meta.get("title"),
                 "root": root,
                 "provider": s.meta.get("provider"),
+                "models": providers.entries_of(s.meta),
                 "group": s.meta.get("group") or "",
                 "asleep": asleep,
                 "deadline": s.meta.get("deadline"),

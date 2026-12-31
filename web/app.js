@@ -40,6 +40,15 @@ const agentColour = a => {
   if (!S.agents.has(a)) S.agents.set(a, AGENT_COLOURS[S.agents.size % AGENT_COLOURS.length]);
   return S.agents.get(a);
 };
+// an agent's identity as shown next to its name: the first model's provider/model, then " +N" for the rest
+function modelIdent(s) {
+  const ms = s && s.models && s.models.length ? s.models : (s && s.provider ? [{provider: s.provider, model: s.model}] : []);
+  if (!ms.length) return "";
+  const first = ms[0];
+  let t = [first.provider, first.model].filter(Boolean).join(" / ");
+  if (ms.length > 1) t += " +" + (ms.length - 1);
+  return t;
+}
 
 // ---------- applying events ----------
 function apply(ev) {
@@ -213,7 +222,7 @@ function renderSidebar() {
   const item = s => `<li class="agent${s.id === sessionId ? " sel" : ""}${s.active ? "" : " old"}${s.asleep ? " asleep" : ""}" data-id="${esc(s.id)}" style="--c:${colourOf(s)}">
       <span class="sw"></span>${icon(s)}
       <span class="nm"><b>${esc(s.title || s.id)}</b><small>${s.current_task ? esc("on task " + s.current_task + ": " + (s.tasks[s.current_task - 1] || {}).text)
-        : esc([s.provider, s.model].filter(Boolean).join(" / "))}</small></span>
+        : esc(modelIdent(s))}</small></span>
       <button class="close${armed(s.id) ? " sure" : ""}" title="delete this agent: it stops and gives up its access and claims">${armed(s.id) ? "delete?" : "✕"}</button></li>` +
     // its subagents, hung under it in its colour (the same dots on leashes on the map)
     (s.subagents || []).map(sb => `<li class="sub${sb.active ? "" : " old"}" style="--c:${colourOf(s)}" title="${esc(sb.task || "")}">
@@ -301,7 +310,7 @@ async function refreshOverview() {
     MAP.redraw();
   }
   const s = current();
-  if (s) S.meta = Object.assign({}, S.meta, {title: s.title, provider: s.provider, model: s.model, root: s.root});
+  if (s) S.meta = Object.assign({}, S.meta, {title: s.title, provider: s.provider, model: s.model, root: s.root, models: s.models});
   schedule();
 }
 const movesSeen = new Set(), opSeen = new Map(), writeSeen = new Set();
@@ -317,7 +326,7 @@ function switchSession(id) {
   $("#tiles").innerHTML = ""; $("#drawer").hidden = true;
   document.body.classList.remove("drawer-open");
   const s = current();
-  if (s) S.meta = {title: s.title, provider: s.provider, model: s.model, root: s.root};
+  if (s) S.meta = {title: s.title, provider: s.provider, model: s.model, root: s.root, models: s.models};
   if (id) {
     es = new EventSource("/api/stream?session=" + encodeURIComponent(id));
     es.onmessage = m => { apply(JSON.parse(m.data)); refreshSoon(); };
@@ -351,10 +360,10 @@ function renderAgentPanel(force) {
   const box = $("#agent-panel"), s = current();
   if (!s || s.closed) { box.hidden = true; return; }
   box.hidden = false;
-  const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea");
+  const editing = box.contains(document.activeElement) && document.activeElement.matches("input, textarea, select");
   if (!force && brief.id === s.id && (editing || brief.dirty || (schedEdit && schedEdit.session === s.id))) return;   // never overwrite what you are typing
   // redraw only when something shown changed (a redraw would close open lists under your mouse)
-  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task, s.gates, s.gate_results, s.record,
+  const sig = JSON.stringify([s.id, s.title, s.identity, s.tasks, s.task_times, s.task_changes, s.current_task, s.status, s.no_questions, s.schedules, s.group, s.can_task, s.gates, s.gate_results, s.record, s.models,
     OV.filter(x => !x.closed && x.id !== s.id).map(x => [x.id, x.title]),
     s.deadline, s.deadline && Math.round((s.deadline - Date.now() / 1000) / 60)]);   // (minutes left: redrawn each minute)
   if (!force && brief.id === s.id && brief.sig === sig) return;
@@ -369,6 +378,7 @@ function renderAgentPanel(force) {
   box.innerHTML = `<input class="title" value="${esc(s.title)}" title="name">
     <label class="grouprow">Group <input class="group" list="group-names" value="${esc(s.group || "")}" placeholder="none: type a name to group agents in the left bar" autocomplete="off">
       <datalist id="group-names">${groupNames.map(g => `<option value="${esc(g)}">`).join("")}</datalist></label>
+    <div class="models"><span>Models</span><div class="medit"></div></div>
     ${others.length ? `<div class="cantask" title="which agents this one may give tasks to (with its give_task tool)"><span>May give tasks to</span>
       ${others.map(o => `<button class="chip${(s.can_task || []).includes(o.id) ? " on" : ""}" data-to="${esc(o.id)}" style="--c:${colourOf(o)}">${esc(o.title || o.id)}</button>`).join("")}</div>` : ""}
     <label>Identity <textarea class="identity" rows="3" placeholder="who this agent is and what it is for">${esc(s.identity || "")}</textarea></label>
@@ -401,6 +411,15 @@ function renderAgentPanel(force) {
       <select class="for" title="stop it automatically after this long"><option value="0">no time limit</option><option value="15">for 15 min</option>
         <option value="30">for 30 min</option><option value="60">for 1 hour</option><option value="120">for 2 hours</option><option value="240">for 4 hours</option></select>
       <button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>${settingsHtml(s)}`;
+  const medit = box.querySelector(".medit");
+  if (medit) modelEditor(medit, s.models && s.models.length ? s.models : [{provider: s.provider, model: s.model}], PROVIDERS, models => {
+    if (models.some(m => !m.model)) return;   // an Other… row without an id yet: saved once it has one
+    modelSaves = modelSaves.then(async () => {   // one save at a time, in the order of the clicks
+      const r = await post("/api/models", {session: s.id, models});
+      if (!r.ok) flash(r.data.error);
+      await refreshOverview(); renderAgentPanel(true);
+    });
+  });
   const forSel = box.querySelector(".for");
   forSel.value = String(workFor.get(s.id) || 0);   // (the choice survives redraws)
   forSel.onchange = () => workFor.set(s.id, +forSel.value);
@@ -1047,7 +1066,7 @@ function renderStatus() {
   st.title = NAMES[icon] || icon;
   st.innerHTML = iconSvg(icon) + `<span>${esc(text)}</span>`;
   const m = S.meta;
-  $("#who").textContent = [m.title, m.provider && m.model ? `${m.provider}/${m.model}` : m.provider].filter(Boolean).join("  ·  ");
+  $("#who").textContent = [m.title, modelIdent(m)].filter(Boolean).join("  ·  ");
 }
 
 function renderAttention() {
@@ -1098,37 +1117,100 @@ async function post(path, body, timeout = 60000) {
 }
 
 // ---------- starting and steering sessions ----------
+let PROVIDERS = [];
+let modelSaves = Promise.resolve();   // the agent panel's model changes, saved one after another
+function modelEditor(box, models, providers, onChange) {
+  const OTHER = "__other__";
+  let rows = models.map(m => ({provider: m.provider, model: m.model || ""}));
+  const provByName = new Map(providers.map(p => [p.name, p]));
+  const optHtml = list => list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  const provHtml = sel => (provByName.has(sel) ? "" : `<option value="${esc(sel)}" selected>${esc(sel)} (not available here)</option>`)
+    + providers.map(p => `<option value="${esc(p.name)}"${p.name === sel ? " selected" : ""}>${esc(p.label)}${p.has_key ? "" : " (no key)"}</option>`).join("");
+  const commit = () => { onChange(rows.map(r => ({provider: r.provider, model: r.model}))); };
+  const render = () => {
+    const rowHtml = (r, i) => {
+      const p = provByName.get(r.provider);
+      const listed = p ? p.models : [];
+      const other = !(r.model && listed.includes(r.model));
+      return `<div class="mrow" data-i="${i}">
+        <select class="mprov">${provHtml(r.provider)}</select>
+        <select class="mmodel">${optHtml(listed)}<option value="${OTHER}"${other ? " selected" : ""}>Other…</option></select>
+        ${other ? `<input class="mother" placeholder="exact model id">` : ""}
+        <button type="button" class="mini" data-mv="up"${i === 0 ? " disabled" : ""}>↑</button>
+        <button type="button" class="mini" data-mv="down"${i === rows.length - 1 ? " disabled" : ""}>↓</button>
+        <button type="button" class="mini" data-mv="del"${rows.length === 1 ? " disabled" : ""}>✕</button>
+      </div>`;
+    };
+    box.innerHTML = rows.map((r, i) => rowHtml(r, i)).join("") +
+      `<button type="button" class="mini" data-add>+ fallback model</button>
+      <div class="hint">Tried top to bottom: when one fails, the next one is used.</div>`;
+    rows.forEach((_, i) => {
+      const row = box.querySelector(`.mrow[data-i="${i}"]`);
+      if (!row) return;
+      const p = provByName.get(rows[i].provider);
+      const ms = row.querySelector(".mmodel");
+      if (ms) ms.value = (rows[i].model && (p ? p.models : []).includes(rows[i].model)) ? rows[i].model : OTHER;
+      const inp = row.querySelector(".mother");
+      if (inp) inp.value = rows[i].model || "";
+    });
+    box.querySelectorAll(".mprov").forEach(sel => {
+      sel.onchange = () => {
+        const row = sel.closest(".mrow"), i = +row.dataset.i;
+        rows[i].provider = sel.value;
+        const p = provByName.get(rows[i].provider);
+        rows[i].model = p && p.models.length ? p.models[0] : "";
+        render(); commit();
+      };
+    });
+    box.querySelectorAll(".mmodel").forEach(sel => {
+      sel.onchange = () => {
+        const row = sel.closest(".mrow"), i = +row.dataset.i;
+        rows[i].model = sel.value === OTHER ? (row.querySelector(".mother") ? row.querySelector(".mother").value : "") : sel.value;
+        render(); commit();
+      };
+    });
+    box.querySelectorAll(".mother").forEach(inp => {
+      inp.onchange = () => {
+        rows[+inp.closest(".mrow").dataset.i].model = inp.value;
+        render(); commit();
+      };
+    });
+    box.querySelectorAll("[data-mv]").forEach(b => b.onclick = () => {
+      const row = b.closest(".mrow"), i = +row.dataset.i;
+      if (b.dataset.mv === "up" && i > 0) { const t = rows[i]; rows[i] = rows[i - 1]; rows[i - 1] = t; }
+      else if (b.dataset.mv === "down" && i < rows.length - 1) { const t = rows[i]; rows[i] = rows[i + 1]; rows[i + 1] = t; }
+      else if (b.dataset.mv === "del") rows.splice(i, 1);
+      render(); commit();
+    });
+    const add = box.querySelector("[data-add]");
+    if (add) add.onclick = () => {
+      if (!providers.length) return;
+      const p = provByName.get(providers[0].name);
+      rows.push({provider: providers[0].name, model: p && p.models.length ? p.models[0] : ""});
+      render(); commit();
+    };
+  };
+  render();
+  return {get: () => rows.map(r => ({provider: r.provider, model: r.model}))};
+}
 async function setupControls() {
   const providers = await (await fetch("/api/providers")).json();
+  PROVIDERS = providers;
   const f = $("#newform"), dlg = $("#newdlg");
-  f.provider.innerHTML = providers.map(p => `<option value="${esc(p.name)}">${esc(p.label)}${p.has_key ? "" : " (no key)"}</option>`).join("");
-  // model dropdown: the provider's models, plus "Other…" for an id that is not listed
-  const OTHER = "__other__";
-  const otherRow = $("#model-other-row");
-  const syncOther = () => { otherRow.hidden = f.model.value !== OTHER; if (!otherRow.hidden) f.model_other.focus(); };
-  const models = (want) => {
-    const p = providers.find(p => p.name === f.provider.value);
-    const list = p ? p.models : [];
-    f.model.innerHTML = list.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("") + `<option value="${OTHER}">Other…</option>`;
-    if (want && list.includes(want)) f.model.value = want;
-    else if (want) { f.model.value = OTHER; f.model_other.value = want; }
-    else f.model.value = list.length ? list[0] : OTHER;
-    syncOther();
-  };
-  f.provider.onchange = () => models();
-  f.model.onchange = syncOther;
   const last = JSON.parse(localStorage.getItem("glance-new") || "{}");
-  if (last.provider && providers.some(p => p.name === last.provider)) f.provider.value = last.provider;
-  models(last.provider === f.provider.value ? last.model : null);
+  let start = Array.isArray(last.models) ? last.models : (last.provider ? [{provider: last.provider, model: last.model}] : [{provider: providers[0].name, model: providers[0].models[0]}]);
+  start = start.filter(m => m && providers.some(p => p.name === m.provider));
+  if (!start.length) start = [{provider: providers[0].name, model: providers[0].models[0]}];
+  const ed = modelEditor($("#new-models"), start, providers, () => {});
   $("#new").onclick = () => { f.querySelector(".err").hidden = true; dlg.showModal(); f.title.focus(); };
   $("#go").onclick = async e => {
     e.preventDefault();
-    const model = f.model.value === OTHER ? f.model_other.value.trim() : f.model.value;
-    if (!model) { const err = f.querySelector(".err"); err.textContent = "pick a model or type one under Other…"; err.hidden = false; return; }
-    const body = {provider: f.provider.value, model, title: f.title.value.trim(), identity: f.identity.value.trim()};
+    const models = ed.get();
+    if (models.some(m => !m.model)) { const err = f.querySelector(".err"); err.textContent = "type a model id under Other…"; err.hidden = false; return; }
+    const body = {provider: models[0].provider, model: models[0].model, models, title: f.title.value.trim(), identity: f.identity.value.trim()};
     const r = await post("/api/run", body);
     if (!r.ok) { const err = f.querySelector(".err"); err.textContent = r.data.error || "failed (" + r.status + ")"; err.hidden = false; return; }
-    localStorage.setItem("glance-new", JSON.stringify({provider: body.provider, model: body.model}));
+    localStorage.setItem("glance-new", JSON.stringify({models}));
     dlg.close();
     f.title.value = ""; f.identity.value = "";
     await refreshOverview();

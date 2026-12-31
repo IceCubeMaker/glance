@@ -58,7 +58,12 @@ browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope
 
        python3 tests/e2e_browse.py http://127.0.0.1:PORT /tmp/glance-pick/inner /tmp/glance-test/browse
 
-8. Model dropdown: `python3 tests/e2e_models.py http://127.0.0.1:PORT /tmp/glance-test/models` (7 checks).
+8. Model lists (New dialog + agent panel, priority order, saved through /api/models): needs the fake providers
+   testbox and testbox2 in GLANCE_PROVIDERS_FILE (tests/all-e2e.sh writes them), then
+   `python3 tests/e2e_models.py http://127.0.0.1:PORT /tmp/glance-test/models` (19 checks).
+   Fallback itself: `python3 -m unittest tests.test_fallback`; live, start an agent with models
+   [{"provider":"openrouter","model":"does-not/exist:free"}, {"provider":"ollama","model":"qwen3:0.6b"}] and its
+   events show "... failed (HTTP 400 ...), using ollama/qwen3:0.6b instead" before the answer.
 
 9. Agents + whole-PC map + access (two REAL agents; Dory recommended):
    `python3 tests/e2e_map.py http://127.0.0.1:PORT /tmp/glance-maptest/w /tmp/glance-maptest/out dory dory` (21 checks,
