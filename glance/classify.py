@@ -32,6 +32,8 @@ RULES = [
                   r"^nix profile install" + END, r"^nix-env -i"]),
     ("explore", [r"^(ls|cat|head|tail|less|grep|rg|fd|find|tree|wc|file|stat|du|pwd|which|realpath)" + END, r"^sed -n" + END,
                  r"^git (status|log|diff|show|blame|branch|ls-files)" + END, r"^nix (eval|search|path-info)" + END]),
+    ("run", [r"^(python3?|py|pypy3?) \S", r"^node \S", r"^(bash|sh|zsh|dash) \S", r"^\./\S",
+             r"^(ruby|perl|php|lua) \S", r"^(npm|yarn|pnpm|bun) run" + END]),
 ]
 
 ONE_WAY = [

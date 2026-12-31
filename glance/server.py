@@ -300,6 +300,16 @@ class Handler(BaseHTTPRequestHandler):
         s = events.get(q.get("session"))
         if path.startswith("/api/") and s is None:
             return self.send(404, {"error": "unknown session"})
+        if path == "/api/deadcode":
+            from glance import deadcode, org
+            try:
+                proj = org.project_of(s.id)
+            except Exception:
+                proj = None
+            root = deadcode.project_root(proj, session_root(s))
+            if not root:
+                return self.send(200, {"problems": [], "skipped": ["no project root"]})
+            return self.send(200, deadcode.check(root))
         if path == "/api/events":
             after = q.get("after", "0")
             if not after.isdigit():
@@ -697,6 +707,24 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as e:
                 return self.send(400, {"error": str(e)})
+        if path == "/api/deadgate":
+            from glance import agent
+            sid = body.get("session")
+            on = body.get("on")
+            r = agent.runners.get(sid)
+            if r:
+                r.session.meta["dead_code_gate"] = bool(on)
+                r.session.save_meta()
+                return self.send(200, {"ok": True, "dead_code_gate": r.session.meta["dead_code_gate"]})
+            meta_path = events.state_dir() / "sessions" / (sid or "") / "meta.json"
+            if not meta_path.exists():
+                return self.send(404, {"error": "no such session"})
+            meta = json.loads(meta_path.read_text())
+            meta["dead_code_gate"] = bool(on)
+            tmp = meta_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(meta, indent=1))
+            tmp.replace(meta_path)
+            return self.send(200, {"ok": True, "dead_code_gate": meta["dead_code_gate"]})
         if path == "/api/agent":
             from glance import agent
 

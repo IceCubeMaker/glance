@@ -235,6 +235,7 @@ def create_project(
     description: str = "",
     root: str = "",
     tests: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+    dead_code_gate: bool = True,
 ) -> dict[str, Any]:
     name = _validate_name(name)
     description = _validate_description(description)
@@ -250,6 +251,7 @@ def create_project(
             "root": root,
             "tests": validated_tests,
             "last_test": None,
+            "dead_code_gate": bool(dead_code_gate),
         }
         _org["projects"][pid] = project
         save()
@@ -262,6 +264,7 @@ def update_project(
     description: str | None = None,
     root: str | None = None,
     tests: list[dict[str, str]] | None = None,
+    dead_code_gate: bool | None = None,
 ) -> dict[str, Any]:
     with LOCK:
         load()
@@ -276,6 +279,8 @@ def update_project(
             project["root"] = root.strip()
         if tests is not None:
             project["tests"] = _validate_tests(tests)
+        if dead_code_gate is not None:
+            project["dead_code_gate"] = bool(dead_code_gate)
         save()
         return project
 

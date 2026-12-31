@@ -36,6 +36,11 @@
               pkgs.iproute2
               pkgs.git
               pkgs.ripgrep
+              pkgs.python3Packages.vulture
+              pkgs.ruff
+              pkgs.deadnix
+              pkgs.nodejs
+              pkgs.eslint
             ];
             text = ''
               export GLANCE_PASTA=${pkgs.passt}/bin/pasta

@@ -23,7 +23,7 @@ import subprocess
 import threading
 import urllib.parse
 
-from glance import agent, org, providers, tools
+from glance import agent, deadcode, org, providers, tools
 from glance.classify import classify_command, classify_tool, one_way
 
 # the built-in tools an agent gets; everything else (MCP, skills, cron, worktrees, other sessions) is off
@@ -36,7 +36,7 @@ NAMES = {"Read": "read", "Glob": "glob", "Grep": "grep", "Write": "write", "Edit
 GLANCE_TOOLS = [
     t
     for t in tools.SPECS
-    if t["name"] in ("tasks", "give_task") + agent.NEEDS_USER + agent.ORG_TOOLS
+    if t["name"] in ("tasks", "give_task", "dead_code") + agent.NEEDS_USER + agent.ORG_TOOLS
 ]
 MCP_PREFIX = "mcp__glance__"
 SYSTEM_EXTRA = """You work inside glance, which shows the user what you do. Your access is limited to the files and
@@ -432,6 +432,10 @@ class ClaudeCodeRunner(agent.Runner):
             return None
         if name not in TOOLS:
             return "tool %s is not available in glance" % name
+        if name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            fp = args.get("file_path") or args.get("notebook_path") or ""
+            if isinstance(fp, str) and os.path.basename(fp) == ".glance-keep":
+                return deadcode.keep_write_refusal()
         ctx = self._ctx(ag)
         try:
             if name in FILE_READ:
@@ -455,11 +459,15 @@ class ClaudeCodeRunner(agent.Runner):
                     ctx.claim_if_free(full)
             elif name in FILE_WRITE:
                 full = ctx.path(args.get(FILE_WRITE[name]) or "", write=True)
+                if full.name == ".glance-keep":
+                    return deadcode.keep_write_refusal()
                 ctx.permit(full, self.last_say())
                 ctx.claim(full)
             elif name == "Bash":
                 cmd = args.get("command") or ""
                 bare = cmd[len(tools.NO_HOOKS_PREFIX):] if cmd.startswith(tools.NO_HOOKS_PREFIX) else cmd
+                if deadcode.touches_keep(cmd):
+                    return deadcode.keep_write_refusal()
                 if tid and bare in (self.unboxed.get(tid), self.approved.get(tid)) and (bare == cmd or tid in self.repo_ok):
                     return None   # approved a moment ago (Claude Code asks a second time for the same call)
                 if args.get("dangerouslyDisableSandbox"):
@@ -469,6 +477,20 @@ class ClaudeCodeRunner(agent.Runner):
                 rule, which = tools.command_rule(self.session.meta, cmd)
                 if rule == "deny":
                     return tools.command_refusal(which)
+                # dead-code gate (before asking for one-way approval)
+                kind = classify_tool("bash", {"command": cmd})[0]
+                if kind in deadcode.GATE_KINDS:
+                    agent_id = self.session.id if ag == "main" else ag
+                    try:
+                        proj = org.project_of(agent_id)
+                    except Exception:
+                        proj = None
+                    if deadcode.gate_enabled(self.session.meta, proj):
+                        root = deadcode.project_root(proj, self.root)
+                        if root:
+                            res = deadcode.check(root)
+                            if res.get("problems"):
+                                return deadcode.gate_message(res, limit=60)
                 why = one_way(cmd)
                 if why and rule != "ask" and tools.repo_covered(self.session.meta, cmd, self.root):
                     if tid:   # a GitHub repo the user gave it: no question, runs as the user with git hooks off

@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 
-from glance import agent, classify, events, org, providers
+from glance import agent, classify, deadcode, events, org, providers
 from glance.classify import classify_tool, one_way, programs
 from glance.rounds import ALONE
 
@@ -110,6 +110,13 @@ SPECS = [
         "description": "Show your seat, desk, project, permissions, desk mates, accepted task and open tasks of "
         "your role - your current brief at the organisation. Takes no arguments.",
         "parameters": _obj({}, []),
+    },
+    {
+        "name": "dead_code",
+        "description": "Show syntax errors and dead code (unused functions, classes, variables, imports, unreachable code) "
+        "in the project or under path. Code with any of these is refused when you run, test or build it, so fix or remove "
+        "the reported code before running. Give path to check a subfolder or file instead of the whole project.",
+        "parameters": _obj({"path": S}, []),
     },
 ]
 # seeing images and screens through Mirage (a small local vision model, modules/ai/mirage-vision.nix), when installed
@@ -401,6 +408,8 @@ def _diff(old, new, name):
 def t_write(ctx, a):
     def go():
         p = ctx.path(a.get("path"), write=True)
+        if p.name == ".glance-keep":
+            raise ToolError(deadcode.keep_write_refusal())
         ctx.permit(p, a.get("reason"))
         content = a.get("content")
         if not isinstance(content, str):
@@ -419,6 +428,8 @@ def t_write(ctx, a):
 def t_edit(ctx, a):
     def go():
         p = ctx.path(a.get("path"), write=True)
+        if p.name == ".glance-keep":
+            raise ToolError(deadcode.keep_write_refusal())
         ctx.permit(p, a.get("reason"))
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
@@ -1008,6 +1019,63 @@ def command_refusal(which):
             "try to get around it; do it another way, or ask the user." % ", ".join(which))
 
 
+def _project_root(ctx):
+    # project root of its org seat (org.project_of) or else the session's working directory
+    proj = None
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    root = deadcode.project_root(proj, ctx.root)
+    return pathlib.Path(root) if root else ctx.root
+
+def _deadcode_paths(root, target, ctx):
+    if not isinstance(target, str) or not target.strip():
+        return None
+    p = ctx.path(target)  # access check
+    if p.is_dir():
+        # check under this dir by passing it as root-like? easier: collect files
+        return [p]
+    return [p]
+
+def _deadcode_check_for_tool(ctx, a):
+    target = a.get("path")
+    root = _project_root(ctx)
+    if isinstance(target, str) and target.strip():
+        p = ctx.path(target)
+        if p.is_dir():
+            return deadcode.check(p)
+        return deadcode.check(root, paths=[p])
+    return deadcode.check(root)
+
+def _gate_deadcode(ctx, cmd):
+    # refuse commands that touch the keep-list
+    if deadcode.touches_keep(cmd):
+        return deadcode.keep_write_refusal()
+    kind = classify_tool("bash", {"command": cmd})[0]
+    if kind not in deadcode.GATE_KINDS:
+        return None
+    proj = None
+    try:
+        proj = org.project_of(ctx.agent)
+    except Exception:
+        proj = None
+    if not deadcode.gate_enabled(ctx.session.meta, proj):
+        return None
+    root = deadcode.project_root(proj, ctx.root)
+    if not root:
+        return None
+    res = deadcode.check(root)
+    if res.get("problems"):
+        return deadcode.gate_message(res, limit=60)
+    return None
+
+def t_dead_code(ctx, a):
+    def go():
+        res = _deadcode_check_for_tool(ctx, a)
+        return deadcode.format(res), False, {"problems": len(res.get("problems") or []), "skipped": len(res.get("skipped") or [])}
+    return _paired(ctx, "dead_code", a, go)
+
 def t_bash(ctx, a):
     cmd = a.get("command")
     if not isinstance(cmd, str) or not cmd.strip():
@@ -1015,6 +1083,9 @@ def t_bash(ctx, a):
     rule, which = command_rule(ctx.session.meta, cmd)
     if rule == "deny":
         return command_refusal(which), True
+    refusal = _gate_deadcode(ctx, cmd)
+    if refusal:
+        return refusal, True
     why = one_way(cmd)
     approved = repo_ok = False
     if why and rule != "ask" and repo_covered(ctx.session.meta, cmd, ctx.root):   # a GitHub repo the user gave it
