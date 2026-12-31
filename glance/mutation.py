@@ -10,10 +10,8 @@ Supports:
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import re
-import shlex
 import shutil
 import subprocess
 from typing import Any
@@ -39,8 +37,8 @@ def _which(name):
 def _parse_mutmut_results(text: str) -> list[dict[str, Any]]:
     """Parse mutmut results output (v2/v3-ish). Returns surviving mutants."""
     surviving = []
-    for line in text.splitlines():
-        line = line.strip()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         # format: <path>:<line>: survived / <mutant name>
@@ -64,7 +62,8 @@ def _parse_mutmut_results(text: str) -> list[dict[str, Any]]:
 def _parse_json_mutants(text: str) -> list[dict[str, Any]]:
     try:
         data = json.loads(text)
-    except Exception:
+    except Exception as e:
+        print(f"[mutation] json parse failed: {e}", flush=True)
         return []
     items = data if isinstance(data, list) else data.get("survived") or data.get("surviving_mutants") or data.get("mutants") or []
     out = []
@@ -86,7 +85,7 @@ def _parse_json_mutants(text: str) -> list[dict[str, Any]]:
 def _score(total: int, killed: int) -> float | None:
     if total <= 0:
         return None
-    return killed / total
+    return float(killed) / float(total)
 
 
 def _enrich_mutmut_survivors(root: pathlib.Path, survivors: list[dict[str, Any]], limit: int = 20) -> list[dict[str, Any]]:
@@ -102,7 +101,7 @@ def _enrich_mutmut_survivors(root: pathlib.Path, survivors: list[dict[str, Any]]
             # extract changed line/message from diff
             for line in show.splitlines():
                 if line.startswith("+") and not line.startswith("+++"):
-                    item["message"] = (item.get("message") or "survived") + f" | mutant: {line[1:].strip()}" 
+                    item["message"] = (item.get("message") or "survived") + f" | mutant: {line[1:].strip()}"
                     break
             if not item.get("message"):
                 item["message"] = "mutant survived"
@@ -135,8 +134,9 @@ def _mutmut_gate(root: pathlib.Path, test_cmds: list[dict[str, Any]], min_score:
                 survivors = _parse_json_mutants(json.dumps(survived))
             score = _score(total, killed)
             return _result(score, min_score, survivors, out + "\n" + res_out)
-        except Exception:
-            pass
+        except Exception as e:
+            msg = f"[mutation] mutmut export parse failed: {e}"
+            print(msg, flush=True)
     # mutmut v3 summary: "N/M  🎉 K ... 🙁 S ..."
     m = re.search(r"(\d+)/(\d+)\s+.*?🎉\s+(\d+).*?🙁\s+(\d+)", out + "\n" + res_out, re.S)
     score = None

@@ -69,8 +69,9 @@ def repair_json(raw):
                 inner = repair_json(obj)
                 if inner is not None:
                     return inner
-        except ValueError:
-            pass
+        except ValueError as e:
+            parse_error = str(e)
+            _ = parse_error
         obj = first_json_object(cand)
         if obj is not None:
             return obj
@@ -158,14 +159,19 @@ def normalise(call, specs):
                     args[real] = args.pop(got)
                     notes.append("argument %s was taken as %s" % (got, real))
         for k, v in list(args.items()):
-            t = (props.get(k) or {}).get("type")
-            if t == "integer" and isinstance(v, str) and re.fullmatch(r"-?\d+", v.strip()):
+            prop = props.get(k) or {}
+            t = prop.get("type")
+            is_str = isinstance(v, str)
+            is_float = isinstance(v, float)
+            s = v.strip() if is_str else ""
+            low = s.lower() if is_str else ""
+            if t == "integer" and is_str and re.fullmatch(r"-?\d+", s):
+                args[k] = int(s)
+            elif t == "integer" and is_float and v.is_integer():
                 args[k] = int(v)
-            elif t == "integer" and isinstance(v, float) and v.is_integer():
-                args[k] = int(v)
-            elif t == "boolean" and isinstance(v, str) and v.strip().lower() in ("true", "false"):
-                args[k] = v.strip().lower() == "true"
-            elif t == "array" and isinstance(v, str):
+            elif t == "boolean" and is_str and low in ("true", "false"):
+                args[k] = low == "true"
+            elif t == "array" and is_str:
                 arr = repair_json('{"a": %s}' % v)
                 if arr and isinstance(arr.get("a"), list):
                     args[k] = arr["a"]
@@ -325,4 +331,3 @@ def format_error(err):
         if v not in (None, "", []):
             parts.append(f"{k}: {v}")
     return "\n".join(parts)
-

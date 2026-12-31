@@ -75,4 +75,7 @@
 | Pick a chip: kind, online/offline, address and facts; a server with files (▸) opens them on the map beside This PC; drive → Show its files; repo → Open on GitHub and its clones marked on the map | dock + panel bottom-left |
 | Keys: W A S D move, Q / E zoom (held = smooth), ignored while typing | map |
 | Servers that answer over ssh open like folders: files listed over ssh (never sshfs), secrets protected; panel says which server | map → servers |
+
+| Organisation view: Projects, Roles, Ag tabs; per-project desks and seats; task management; agent duplication; duty and keep-memory toggles; polling every 2 s; inline editing; responsive three-column layout | web UI |
+| Org E2E tests: UI-driven end-to-end tests for the organisation model | tests/ |
 | Installable web app over https: own icon, standalone window without address bar, status bar follows theme colour | browser menu → Install app / Add to Home screen |

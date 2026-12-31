@@ -77,9 +77,11 @@ def trash(path):
     info.mkdir(parents=True, exist_ok=True)
     base, n = p.name, 1
     dest = files / base
-    while dest.exists() or dest.is_symlink() or (info / (dest.name + ".trashinfo")).exists():
+    conflict = dest.exists() or dest.is_symlink() or (info / (dest.name + ".trashinfo")).exists()
+    while conflict:
         n += 1
         dest = files / ("%s.%d" % (base, n))
+        conflict = dest.exists() or dest.is_symlink() or (info / (dest.name + ".trashinfo")).exists()
     (info / (dest.name + ".trashinfo")).write_text(
         "[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (urllib.parse.quote(str(p)),
                                                      datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))

@@ -98,7 +98,8 @@ def _load_disk(owner, repo):
         if time.time() - st.st_mtime > TTL:
             return None
         return json.loads(p.read_text())
-    except Exception:
+    except Exception as err:
+        print(f"[ghrepos] cache read failed for {owner}/{repo}: {err}", flush=True)
         return None
 
 
@@ -109,8 +110,8 @@ def _save_disk(owner, repo, data):
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         tmp.replace(p)
-    except Exception:
-        pass
+    except Exception as err:
+        print(f"[ghrepos] cache write failed for {owner}/{repo}: {err}", flush=True)
 
 
 def _fetch_tree(owner, repo):
@@ -278,7 +279,8 @@ def _read_text(path, limit=None):
         with open(path, "rb") as f:
             data = f.read(limit if limit is not None else -1)
         return data.decode(errors="replace")
-    except Exception:
+    except Exception as err:
+        print(f"[ghrepos] read failed for {path}: {err}", flush=True)
         return ""
 
 
@@ -286,8 +288,8 @@ def _parse_git_config(text):
     """Parse remote URLs from a git config: [(remote_name, url), ...]."""
     remotes = []
     current = None
-    for line in text.splitlines():
-        line = line.strip()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         m = re.match(r'^\[remote\s+"([^"]+)"\]\s*$', line)
         if m:
             current = m.group(1)
@@ -312,7 +314,8 @@ def _follow_gitdir(git_path):
     # .git file: "gitdir: <path>"
     try:
         content = p.read_text(errors="replace").strip()
-    except Exception:
+    except Exception as err:
+        print(f"[ghrepos] gitdir read failed for {git_path}: {err}", flush=True)
         return None
     m = re.match(r"gitdir:\s*(.+)$", content)
     if not m:
@@ -336,8 +339,8 @@ def _follow_gitdir(git_path):
             cfg = os.path.join(common_dir, "config")
             if os.path.isfile(cfg):
                 return cfg
-    except Exception:
-        pass
+    except Exception as err:
+        print(f"[ghrepos] commondir follow failed for {git_path}: {err}", flush=True)
     cfg = os.path.join(gitdir, "config")
     return cfg if os.path.isfile(cfg) else None
 
@@ -376,10 +379,13 @@ def _add_repo(result, owner, repo, entry):
 def _scan_flake_lock(path, result):
     try:
         data = json.loads(pathlib.Path(path).read_text())
-    except Exception:
+    except Exception as err:
+        print(f"[ghrepos] flake.lock read failed for {path}: {err}", flush=True)
         return
 
     def walk(node):
+        if not isinstance(node, (dict, list)):
+            return
         if isinstance(node, dict):
             if node.get("type") == "github" and node.get("owner") and node.get("repo"):
                 owner, repo = str(node["owner"]), str(node["repo"])
@@ -392,7 +398,8 @@ def _scan_flake_lock(path, result):
                     )
             for v in node.values():
                 walk(v)
-        elif isinstance(node, list):
+            return
+        if isinstance(node, list):
             for v in node:
                 walk(v)
 
@@ -401,8 +408,8 @@ def _scan_flake_lock(path, result):
 
 def _scan_gitmodules(path, result):
     text = _read_text(path, 300000)
-    for line in text.splitlines():
-        line = line.strip()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         if "=" not in line:
             continue
         k, v = line.split("=", 1)
@@ -455,7 +462,8 @@ def index(roots, max_depth=6):
     def handle_file(path, name):
         try:
             st = os.lstat(path)
-        except OSError:
+        except OSError as err:
+            print(f"[ghrepos] stat failed for {path}: {err}", flush=True)
             return
         if not os.path.isfile(path):
             # could be symlink to file; allow regular file reads by path
@@ -471,7 +479,8 @@ def index(roots, max_depth=6):
         elif lname == "flake.nix" or lname.endswith(".nix"):
             try:
                 size = os.path.getsize(path)
-            except OSError:
+            except OSError as err:
+                print(f"[ghrepos] size failed for {path}: {err}", flush=True)
                 return
             # flake.nix always scanned; other *.nix up to 300 KB
             if lname != "flake.nix" and size > 300 * 1024:
@@ -479,8 +488,8 @@ def index(roots, max_depth=6):
             text = _read_text(path, 300 * 1024 + 1)
             _scan_nix_text(path, text, result)
 
-    for root in roots or []:
-        root = os.path.abspath(root)
+    for raw_root in roots or []:
+        root = os.path.abspath(raw_root)
         if truncated:
             break
         # os.walk with manual pruning
@@ -582,8 +591,8 @@ def where(owner, repo, index_result):
 # ---------- the index the page asks: built in the background, kept on disk, refreshed every 10 minutes ----------
 
 INDEX_TTL = 600
-_bg = {"data": None, "t": 0.0, "running": False}
-_bg_lock = threading.Lock()
+_BG = {"data": None, "t": 0.0, "running": False}
+_BG_LOCK = threading.Lock()
 
 
 def index_roots():
@@ -603,26 +612,26 @@ def _rebuild():
         tmp = f.with_suffix(".tmp")
         tmp.write_text(json.dumps(data))
         os.replace(tmp, f)
-        with _bg_lock:
-            _bg.update(data=data, t=time.time())
+        with _BG_LOCK:
+            _BG.update(data=data, t=time.time())
     finally:
-        with _bg_lock:
-            _bg["running"] = False
+        with _BG_LOCK:
+            _BG["running"] = False
 
 
 def where_cached(repo):
     """(locations, indexing): the clones and references of one of the user's repos from the latest index; starts
     a rebuild in the background when there is none yet or it is older than INDEX_TTL."""
-    with _bg_lock:
-        if _bg["data"] is None:
+    with _BG_LOCK:
+        if _BG["data"] is None:
             try:
                 f = _index_file()
-                _bg.update(data=json.loads(f.read_text()), t=f.stat().st_mtime)
-            except (OSError, ValueError):
-                pass
-        stale = _bg["data"] is None or time.time() - _bg["t"] > INDEX_TTL
-        if stale and not _bg["running"]:
-            _bg["running"] = True
+                _BG.update(data=json.loads(f.read_text()), t=f.stat().st_mtime)
+            except (OSError, ValueError) as err:
+                print(f"[ghrepos] index cache load failed: {err}", flush=True)
+        stale = _BG["data"] is None or time.time() - _BG["t"] > INDEX_TTL
+        if stale and not _BG["running"]:
+            _BG["running"] = True
             threading.Thread(target=_rebuild, daemon=True, name="glance-gh-index").start()
-        data, running = _bg["data"], _bg["running"]
+        data, running = _BG["data"], _BG["running"]
     return where(_gh_user(), repo, data), running and data is None

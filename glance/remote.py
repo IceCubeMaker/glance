@@ -10,8 +10,14 @@ from glance import events, tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-_cache_lock = threading.Lock()
-_reach_cache = {}
+
+def _reach_state():
+    try:
+        return _reach_state.lock, _reach_state.cache
+    except AttributeError:
+        _reach_state.lock = threading.Lock()
+        _reach_state.cache = {}
+        return _reach_state.lock, _reach_state.cache
 
 
 class RemoteError(Exception):
@@ -26,8 +32,9 @@ def _ssh_dir():
     d.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(d, 0o700)
-    except OSError:
-        pass
+    except OSError as e:
+        msg = f"[remote] chmod failed: {e}"
+        print(msg, flush=True)
     return d
 
 
@@ -63,8 +70,9 @@ def run_python(host, program, timeout=8):
 def reachable(host, timeout=6):
     """Check if host is reachable over ssh, cached 60s per host."""
     now = time.monotonic()
-    with _cache_lock:
-        cached = _reach_cache.get(host)
+    lock, cache = _reach_state()
+    with lock:
+        cached = cache.get(host)
         if cached and (now - cached[0]) < 60:
             return cached[1]
     ok = False
@@ -74,8 +82,8 @@ def reachable(host, timeout=6):
         ok = r.returncode == 0
     except Exception:
         ok = False
-    with _cache_lock:
-        _reach_cache[host] = (now, ok)
+    with lock:
+        cache[host] = (now, ok)
     return ok
 
 

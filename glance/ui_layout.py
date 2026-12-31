@@ -193,14 +193,16 @@ asyncio.run(main())
             pass
         # last json line/object
         findings = []
-        for line in reversed(out.splitlines()):
-            line = line.strip()
-            if line.startswith("["):
+        for raw_line in reversed(out.splitlines()):
+            candidate = raw_line.strip()
+            if candidate.startswith("["):
                 try:
-                    findings = json.loads(line)
+                    findings = json.loads(candidate)
                     break
-                except Exception:
-                    pass
+                except Exception as e:
+                    msg = str(e)
+                    print(f"[ui_layout] json parse skipped: {msg}", flush=True)
+                    continue
         if code != 0 and not findings:
             return {"ok": False, "skipped": [], "findings": [{"kind": "scanner-error", "message": out[-1000:]}]}
         hard = [f for f in findings if f.get("kind") in {"overlap", "text-clipped", "container-escape", "degenerate-box", "horizontal-overflow", "off-viewport"}]
@@ -208,8 +210,9 @@ asyncio.run(main())
     finally:
         try:
             pathlib.Path(tmp).unlink()
-        except Exception:
-            pass
+        except Exception as e:
+            msg = f"[ui_layout] temp cleanup failed: {e}"
+            print(msg, flush=True)
 
 
 def format_findings(result: dict[str, Any], limit: int = 40) -> str:

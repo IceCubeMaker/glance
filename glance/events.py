@@ -52,8 +52,9 @@ class Session:
                 if line.strip():
                     try:
                         self.events.append(_clean(json.loads(line)))
-                    except ValueError:
-                        pass
+                    except ValueError as e:
+                        msg = f"[events] bad event line: {e}"
+                        print(msg, flush=True)
 
     def save_meta(self):
         with self.cond:
@@ -96,15 +97,21 @@ class Session:
         return [e for e in self.events if e.get("phase") == "start" and e.get("id") not in ended]
 
 
-_sessions = {}
-_lock = threading.Lock()
+def _session_state():
+    try:
+        return _session_state.lock, _session_state.sessions
+    except AttributeError:
+        _session_state.lock = threading.Lock()
+        _session_state.sessions = {}
+        return _session_state.lock, _session_state.sessions
 
 
 def create(meta, sid=None):
     sid = sid or time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
-    with _lock:
+    lock, sessions = _session_state()
+    with lock:
         s = Session(sid, meta)
-        _sessions[sid] = s
+        sessions[sid] = s
         return s
 
 
@@ -120,12 +127,13 @@ def _clean(ev):
 def get(sid):
     if not sid or "/" in sid or sid.startswith("."):
         return None
-    with _lock:
-        if sid not in _sessions:
+    lock, sessions = _session_state()
+    with lock:
+        if sid not in sessions:
             if not (state_dir() / "sessions" / sid / "meta.json").exists():
                 return None
-            _sessions[sid] = Session(sid)
-        return _sessions[sid]
+            sessions[sid] = Session(sid)
+        return sessions[sid]
 
 
 def list_sessions():
@@ -137,6 +145,7 @@ def list_sessions():
             if m.exists():
                 try:
                     out.append(json.loads(m.read_text()))
-                except ValueError:
-                    pass
+                except ValueError as e:
+                    msg = f"[events] bad meta.json in {d}: {e}"
+                    print(msg, flush=True)
     return sorted(out, key=lambda m: m.get("created", 0), reverse=True)

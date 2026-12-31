@@ -25,6 +25,7 @@
     title="on: it becomes a task the agent keeps working on until it is done (you review it). Off: it just runs it once and stops, no task"><input
     type="checkbox" id="astask" checked> as a task</label></form>
   <button id="stop" hidden title="stop the agent">Stop</button>
+  <button id="org-top" title="organisation">Org</button>
   <div id="legend"></div>
 </header>
 
@@ -36,9 +37,29 @@
       <button id="map-fit" title="the whole PC">Whole PC</button>
       <button id="dock-toggle" title="servers, devices on the network, Bluetooth, USB and GitHub repos">Devices</button>
       <button id="map-agent" title="the selected agent's folder">Agent</button>
+      <button id="map-org" title="organisation">Org</button>
       <button id="map-in" title="zoom in">+</button><button id="map-out" title="zoom out">−</button>
     </div>
     <div id="map-hint"><span class="desk">W A S D move · Q / E zoom · scroll to zoom · drag to move · double-click a folder · click to select</span><span class="touch">drag to move · pinch to zoom · tap to select · double-tap a folder</span></div>
+
+    <div id="org" hidden>
+      <div class="org-close" title="close organisation view">×</div>
+      <div class="org-cols">
+        <div class="org-col proj-col">
+          <h3>Projects</h3>
+          <div id="org-projects"></div>
+        </div>
+        <div class="org-col role-col">
+          <h3>Roles</h3>
+          <div id="org-roles"></div>
+        </div>
+        <div class="org-col agent-col">
+          <h3>Agents</h3>
+          <div id="org-agents"></div>
+        </div>
+      </div>
+    </div>
+
     <div id="dock" hidden></div>
     <div id="selpanel" hidden></div>
     <div id="map-start" hidden></div>

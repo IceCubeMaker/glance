@@ -27,8 +27,8 @@ def _mounts():
                 parts = line.split()
                 if len(parts) > 2 and parts[2] in VIRTUAL_FS:
                     virtual.add(parts[1].replace("\\040", " "))
-    except OSError:
-        pass
+    except OSError as e:
+        print(f"[fsview] mounts read failed: {e}", flush=True)
     return net, virtual
 
 
@@ -44,8 +44,8 @@ import time as _time
 
 CACHE = pathlib.Path(os.path.expanduser("~/.cache/glance/sizes.json"))
 # newest request first: the folder you are looking at now is measured before ones queued minutes ago
-_sizes, _sizes_lock, _jobs, _queued = {}, _threading.Lock(), _queue.LifoQueue(), set()
-_started = [False]
+_SIZES, _SIZES_LOCK, _JOBS, _QUEUED = {}, _threading.Lock(), _queue.LifoQueue(), set()
+_STARTED = [False]
 SKIP = ("/proc", "/sys", "/dev", "/run")
 KEEP_DEPTH = 2
 CACHE_MAX = 200_000
@@ -56,24 +56,24 @@ def _load_cache():
         if CACHE.stat().st_size > 50_000_000:   # an old, oversized cache: start over
             return
         data = _json.loads(CACHE.read_text())
-        with _sizes_lock:
-            _sizes.update(data)
-    except (OSError, ValueError):
-        pass
+        with _SIZES_LOCK:
+            _SIZES.update(data)
+    except (OSError, ValueError) as e:
+        print(f"[fsview] cache load failed: {e}", flush=True)
 
 
 def _save_cache():
     try:
         CACHE.parent.mkdir(parents=True, exist_ok=True)
         tmp = CACHE.with_suffix(".tmp")
-        with _sizes_lock:   # copy under the lock, write without it (listings must never wait on the disk)
-            snap = dict(_sizes)
+        with _SIZES_LOCK:   # copy under the lock, write without it (listings must never wait on the disk)
+            snap = dict(_SIZES)
         if len(snap) > CACHE_MAX:   # keep the shallowest folders
             snap = dict(sorted(snap.items(), key=lambda kv: kv[0].count("/"))[:CACHE_MAX])
         tmp.write_text(_json.dumps(snap))
         tmp.replace(CACHE)
-    except OSError:
-        pass
+    except OSError as e:
+        print(f"[fsview] cache save failed: {e}", flush=True)
 
 
 def _measure(top, net, virtual):
@@ -83,6 +83,8 @@ def _measure(top, net, virtual):
     base_depth = top.rstrip("/").count("/")
 
     def walk(d):
+        if not os.path.isdir(d):
+            return 0
         try:
             total = os.lstat(d).st_blocks * 512   # the folder itself, as du counts it
         except OSError:
@@ -107,56 +109,56 @@ def _measure(top, net, virtual):
                             if len(seen) < 500_000:
                                 seen.add(key)
                         total += st.st_blocks * 512
-        except OSError:
-            pass
+        except OSError as e:
+            print(f"[fsview] measure walk failed for {d}: {e}", flush=True)
         if d.count("/") - base_depth <= KEEP_DEPTH:
             totals[d] = total
         return total
     walk(top)
-    with _sizes_lock:
-        _sizes.update(totals)
+    with _SIZES_LOCK:
+        _SIZES.update(totals)
     return totals.get(top, 0)
 
 
 def _worker():
     try:
         os.setpriority(os.PRIO_PROCESS, _threading.get_native_id(), 19)   # this thread only: be nice to the desktop
-    except (OSError, AttributeError):
-        pass
+    except (OSError, AttributeError) as e:
+        print(f"[fsview] setpriority failed: {e}", flush=True)
     last_save = _time.time()
     _load_cache()
     while True:
-        path = _jobs.get()
+        path = _JOBS.get()
         net, virtual = _mounts()
-        if path not in _sizes:
+        if path not in _SIZES:
             _measure(path, net, virtual)
-        with _sizes_lock:
-            _queued.discard(path)
-        if _time.time() - last_save > 10 or _jobs.empty():
+        with _SIZES_LOCK:
+            _QUEUED.discard(path)
+        if _time.time() - last_save > 10 or _JOBS.empty():
             _save_cache()
             last_save = _time.time()
 
 
 def size_of(path):
     """Known size of a folder, or None (then it is queued for measuring)."""
-    if not _started[0]:
-        _started[0] = True
+    if not _STARTED[0]:
+        _STARTED[0] = True
         _threading.Thread(target=_worker, daemon=True, name="glance-du").start()
-    with _sizes_lock:
-        if path in _sizes:
-            return _sizes[path]
-        if path not in _queued:
-            _queued.add(path)
-            _jobs.put(path)
+    with _SIZES_LOCK:
+        if path in _SIZES:
+            return _SIZES[path]
+        if path not in _QUEUED:
+            _QUEUED.add(path)
+            _JOBS.put(path)
     return None
 
 
 def forget(path):
     """Drop cached sizes at and below `path` and above it (after files changed there)."""
-    with _sizes_lock:
+    with _SIZES_LOCK:
         pre = path.rstrip("/") + "/"
-        for k in [k for k in _sizes if k == path or k.startswith(pre) or pre.startswith(k.rstrip("/") + "/")]:
-            del _sizes[k]
+        for k in [k for k in _SIZES if k == path or k.startswith(pre) or pre.startswith(k.rstrip("/") + "/")]:
+            del _SIZES[k]
 
 
 def _count(path):
@@ -167,7 +169,8 @@ def _count(path):
                 n += 1
                 if n >= COUNT_CAP:
                     break
-    except OSError:
+    except OSError as err:
+        print(f"[fsview] count failed for {path}: {err}", flush=True)
         return None
     return n
 

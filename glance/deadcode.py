@@ -27,7 +27,8 @@ def _stat_key(path):
     try:
         st = os.stat(path)
         return (st.st_mtime_ns, st.st_size)
-    except OSError:
+    except OSError as e:
+        print(f"[deadcode] stat failed: {e}", flush=True)
         return None
 
 def _cache_get(path, checker):
@@ -461,7 +462,8 @@ def _class_name_for_line(root, rel, line):
     try:
         src = (pathlib.Path(root) / rel).read_text(errors="replace")
         tree = ast.parse(src)
-    except Exception:
+    except Exception as e:
+        print(f"[deadcode] class-name lookup failed: {e}", flush=True)
         return None
     # find the smallest class containing the line
     best = None
@@ -477,7 +479,8 @@ def _class_has_base_attr(root, rel, class_name, attr_name):
     try:
         src = (pathlib.Path(root) / rel).read_text(errors="replace")
         tree = ast.parse(src)
-    except Exception:
+    except Exception as e:
+        print(f"[deadcode] class-attribute lookup failed: {e}", flush=True)
         return False
     imports = {}
     for node in ast.walk(tree):
@@ -507,7 +510,8 @@ def _is_testcase_class(root, rel, class_name):
     try:
         src = (pathlib.Path(root) / rel).read_text(errors="replace")
         tree = ast.parse(src)
-    except Exception:
+    except Exception as e:
+        print(f"[deadcode] testcase-class lookup failed: {e}", flush=True)
         return False
     imports = {}
     for node in ast.walk(tree):
@@ -980,7 +984,8 @@ def parse_file_header(path):
 def _read_text(path):
     try:
         return pathlib.Path(path).read_text(errors="replace")
-    except OSError:
+    except OSError as e:
+        print(f"[deadcode] read failed: {e}", flush=True)
         return ""
 
 def _mask_c_like(src, keep_newlines=True):
@@ -4686,7 +4691,8 @@ def _python_functions(path):
     try:
         src = pathlib.Path(path).read_text(errors='replace')
         tree = ast.parse(src)
-    except Exception:
+    except Exception as e:
+        print(f"[deadcode] python-functions parse failed: {e}", flush=True)
         return []
     out=[]
     for node in ast.walk(tree):

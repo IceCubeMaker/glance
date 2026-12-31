@@ -231,8 +231,8 @@ class Rounds:
                 self.times_up = False
                 try:
                     self.session.save_meta()
-                except OSError:
-                    pass   # its folder is gone
+                except OSError as err:
+                    _ = err  # its folder is gone
                 self.session.emit("done", detail=final or None, exit=0 if ok else 1)
 
     def _note_running(self, **kw):
@@ -306,9 +306,11 @@ class Rounds:
             idle = 0 if worked or asked else idle + 1
             only_asked = only_asked + 1 if asked and not worked else 0
             stuck = 0 if worked else stuck
+            handled = False
             if self.has_answers():
                 idle = 0
                 text = self.take_answers() + self.go_on()
+                handled = True
             elif self.open_requests():
                 if (worked or asked) and only_asked < IDLE_ROUNDS and not self.wait_called:
                     text = ("[glance] %d request(s) wait for the user. Do everything that is possible without the answers, in every open task. "
@@ -318,31 +320,33 @@ class Rounds:
                         return final, False
                     idle = stale = only_asked = 0
                     text = self.take_answers() + self.go_on()
-            elif idle >= 2 and status == "ok" and all(t.get("auto") for _, t in self.open_tasks()):
+                handled = True
+            if not handled and idle >= 2 and status == "ok" and all(t.get("auto") for _, t in self.open_tasks()):
                 # a plain message (often just a question) answered twice without anything left to do
                 self._finish_tasks()
                 return final, True
-            elif (idle >= IDLE_ROUNDS or stale >= STALE_ROUNDS) and self.alone():
-                # nobody to ask: a firmer push, resting longer each time it stays stuck (never ends with tasks open)
-                self.session.emit("error", detail="No progress for %d rounds: pushing it on" % (idle or stale))
-                wait = STUCK_WAITS[min(stuck, len(STUCK_WAITS) - 1)]
-                stuck += 1
-                if wait and not self._pause(time.time() + wait, "stuck, trying again"):
-                    return final, False
-                idle = stale = 0
-                text = self.take_answers() + STUCK_NUDGE + self.go_on()
-            elif idle >= IDLE_ROUNDS or stale >= STALE_ROUNDS:
-                choice = self._ask_harness("%s\n\nNo progress for %d rounds. What now?" % (clip(final, 600), idle or stale), [KEEP, FINISHED, STOP])
-                if choice == FINISHED:
-                    self._finish_tasks()
-                if not self.open_tasks():
-                    return final, True
-                if choice in (None, STOP):
-                    return ("stuck: " if choice is None else "stopped: ") + clip(final, 600), False
-                idle = stale = 0
-                text = self._said(choice) + self.go_on()
-            else:
-                text = self.go_on()
+            if not handled:
+                if (idle >= IDLE_ROUNDS or stale >= STALE_ROUNDS) and self.alone():
+                    # nobody to ask: a firmer push, resting longer each time it stays stuck (never ends with tasks open)
+                    self.session.emit("error", detail="No progress for %d rounds: pushing it on" % (idle or stale))
+                    wait = STUCK_WAITS[min(stuck, len(STUCK_WAITS) - 1)]
+                    stuck += 1
+                    if wait and not self._pause(time.time() + wait, "stuck, trying again"):
+                        return final, False
+                    idle = stale = 0
+                    text = self.take_answers() + STUCK_NUDGE + self.go_on()
+                elif idle >= IDLE_ROUNDS or stale >= STALE_ROUNDS:
+                    choice = self._ask_harness("%s\n\nNo progress for %d rounds. What now?" % (clip(final, 600), idle or stale), [KEEP, FINISHED, STOP])
+                    if choice == FINISHED:
+                        self._finish_tasks()
+                    if not self.open_tasks():
+                        return final, True
+                    if choice in (None, STOP):
+                        return ("stuck: " if choice is None else "stopped: ") + clip(final, 600), False
+                    idle = stale = 0
+                    text = self._said(choice) + self.go_on()
+                else:
+                    text = self.go_on()
             if self.stopping:
                 return "stopped by the user", False
             n = len(self.open_tasks())

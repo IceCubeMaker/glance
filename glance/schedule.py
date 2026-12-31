@@ -144,5 +144,7 @@ def run_forever():
                 tick([(s, lambda sch, s=s: agent.run_schedule(s.id, sch)) for s in agent.agent_sessions() if s.meta.get("schedules")])
             except Exception as e:
                 print("schedule: %s: %s" % (type(e).__name__, e), flush=True)
+                time.sleep(TICK)
+                continue
             time.sleep(TICK)
     threading.Thread(target=loop, daemon=True, name="glance-schedule").start()

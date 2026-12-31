@@ -71,7 +71,8 @@ def _language(v):
 def _json_list(text):
     try:
         data = json.loads(text or "")
-    except ValueError:
+    except ValueError as e:
+        print(f"[world] json list parse failed: {e}", flush=True)
         return None
     return data if isinstance(data, list) else None
 
@@ -98,7 +99,8 @@ def parse_tailscale(text):
     """Tailnet peers except this machine: linux peers are servers, others are devices."""
     try:
         data = json.loads(text or "")
-    except ValueError:
+    except ValueError as e:
+        print(f"[world] tailscale parse failed: {e}", flush=True)
         return []
     if not isinstance(data, dict) or not isinstance(data.get("Peer"), dict):
         return []
@@ -167,7 +169,8 @@ def _uri_host(uri):
         return ""
     try:
         return urllib.parse.urlsplit(uri).hostname or ""
-    except ValueError:
+    except ValueError as err:
+        print(f"[world] bad printer uri {uri!r}: {err}", flush=True)
         return ""
 
 
@@ -297,7 +300,8 @@ def _run(cmd):
     try:
         r = subprocess.run(cmd, timeout=TIMEOUT, capture_output=True, text=True)
         return r.stdout if r.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as err:
+        print(f"[world] command failed {cmd!r}: {err}", flush=True)
         return ""
 
 
@@ -311,7 +315,8 @@ def _mounts_text():
     try:
         with open("/proc/mounts") as f:
             return f.read()
-    except OSError:
+    except OSError as err:
+        print(f"[world] mounts read failed: {err}", flush=True)
         return ""
 
 
@@ -330,7 +335,8 @@ def _answers(host, port):
     try:
         socket.create_connection((host, port), timeout=1).close()
         return True
-    except OSError:
+    except OSError as err:
+        print(f"[world] {host}:{port} not reachable: {err}", flush=True)
         return False
 
 

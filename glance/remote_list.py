@@ -50,8 +50,9 @@ def _mounts():
                 fstype = parts[2]
                 if fstype in NET_FS or fstype.startswith("fuse"):
                     net.add(mnt)
-    except OSError:
-        pass
+    except OSError as e:
+        msg = f"[remote_list] mounts read failed: {e}"
+        print(msg, flush=True)
     return net
 
 
@@ -74,7 +75,8 @@ def _count(path):
                 n += 1
                 if n >= COUNT_CAP:
                     return n
-    except OSError:
+    except OSError as e:
+        print(f"[remote_list] scandir failed: {e}", flush=True)
         return None
     return n
 

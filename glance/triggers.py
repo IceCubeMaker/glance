@@ -25,7 +25,13 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "
 SIGNALS = {"file": ("changed", "deleted"), "folder": ("changed", "file_added", "file_removed"), "device": ("online", "offline")}
 DEVICE_TICK = 15
 DEVICE_PATH = re.compile(r"^@/(devices/[a-z]+|servers)/[^/]+$")
-_snaps = {}   # (session id, trigger id) -> {path: mtime_ns}, or {"online": bool} for a device
+def _snaps():
+    """(session id, trigger id) -> {path: mtime_ns}, or {"online": bool} for a device."""
+    try:
+        return _snaps.data
+    except AttributeError:
+        _snaps.data = {}
+        return _snaps.data
 
 
 def kind_of(path):
@@ -51,16 +57,18 @@ def clean(items, old=(), grants=(), now=None):
         path, text = t.get("path"), t.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("a trigger needs what the agent should do")
-        if isinstance(path, str) and DEVICE_PATH.match(path):
+        path_is_str = isinstance(path, str)
+        if path_is_str and DEVICE_PATH.match(path):
             kind = "device"
-        elif isinstance(path, str) and path.startswith("/"):
+        elif path_is_str and path.startswith("/"):
             p = pathlib.Path(os.path.normpath(path))
             if tools.is_hidden(p):
                 raise ValueError("%s is protected" % p)
             if not p.exists():
                 raise ValueError("%s does not exist" % p)
             norm = tools.normalize_grants(list(grants))
-            if not (tools.grant_for(p, norm) or tools.grant_for(p.resolve(), norm)):
+            candidates = (p, p.resolve())
+            if not any(tools.grant_for(candidate, norm) for candidate in candidates):
                 raise ValueError("the agent cannot read %s: give it access on the map first" % p)
             path, kind = str(p), kind_of(str(p))
         else:
@@ -99,12 +107,13 @@ def scan(path):
     if not os.path.isdir(path):
         return out
     stack = [path]
-    while stack and len(out) < MAX_FILES:
+    full = len(out) >= MAX_FILES
+    while stack and not full:
         d = stack.pop()
         try:
             with os.scandir(d) as it:
                 for e in it:
-                    if len(out) >= MAX_FILES:
+                    if full:
                         break
                     try:
                         if e.is_dir(follow_symlinks=False):
@@ -113,10 +122,11 @@ def scan(path):
                                 stack.append(e.path)
                         elif e.is_file(follow_symlinks=False):
                             out[e.path] = e.stat(follow_symlinks=False).st_mtime_ns
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+                        full = len(out) >= MAX_FILES
+                    except OSError as err:
+                        _ = err  # skip entries that disappear or are unreadable
+        except OSError as err:
+            _ = err  # skip folders that disappear or are unreadable
     return out
 
 
@@ -132,10 +142,12 @@ def writers(paths, sessions, now, within=120):
     for s in sessions:
         starts = {}
         for e in s.events[-400:]:
-            if e.get("phase") == "start" and e.get("kind") == "write":
-                starts[e.get("id")] = e
-            elif e.get("phase") == "end" and e.get("id") in starts and not e.get("exit") and now - e.get("ts", 0) <= within:
-                st = starts[e["id"]]
+            phase = e.get("phase")
+            eid = e.get("id")
+            if phase == "start" and e.get("kind") == "write":
+                starts[eid] = e
+            elif phase == "end" and eid in starts and not e.get("exit") and now - e.get("ts", 0) <= within:
+                st = starts[eid]
                 p = st.get("path") or (e.get("data") or {}).get("path")
                 if p in want:
                     out[p] = s.id
@@ -156,7 +168,13 @@ def tick(sessions, start, now=None):
                 s.save_meta()
 
 
-_dev_last = {}   # (session id, trigger id) -> when its device was last looked at
+def _dev_last():
+    """(session id, trigger id) -> when its device was last looked at."""
+    try:
+        return _dev_last.data
+    except AttributeError:
+        _dev_last.data = {}
+        return _dev_last.data
 
 
 def emitted(t, old, new):
@@ -176,22 +194,22 @@ def emitted(t, old, new):
 def _one(s, t, sessions, start, now, memo=None):
     key = (s.id, t["id"])
     if not t.get("on"):
-        _snaps.pop(key, None)
+        _snaps().pop(key, None)
         return
     if t["path"].startswith("@"):   # a device: online / offline
-        if now - _dev_last.get(key, 0) >= DEVICE_TICK:
-            _dev_last[key] = now
+        if now - _dev_last().get(key, 0) >= DEVICE_TICK:
+            _dev_last()[key] = now
             state = device_online(t["path"], memo if memo is not None else {})
-            old = _snaps.get(key)
+            old = _snaps().get(key)
             if state is not None:
-                _snaps[key] = {"online": state}
+                _snaps()[key] = {"online": state}
                 if old is not None and old["online"] != state and t.get("signal") == ("online" if state else "offline"):
                     t["due"] = {"changed": [t["path"]], "by": None, "ts": now}
                     s.save_meta()
     else:
         new = scan(t["path"])
-        old = _snaps.get(key)
-        _snaps[key] = new
+        old = _snaps().get(key)
+        _snaps()[key] = new
         if old is None:   # first look (or glance restarted): nothing to compare with yet
             return
         changed = emitted(t, old, new)

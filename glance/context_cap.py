@@ -21,7 +21,8 @@ def _get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
             data = resp.read()
         obj = json.loads(data.decode("utf-8", errors="ignore"))
         return obj if isinstance(obj, dict) else None
-    except Exception:
+    except Exception as e:
+        print(f"[context_cap] props probe failed: {e}", flush=True)
         return None
 
 

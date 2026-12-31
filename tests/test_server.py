@@ -16,7 +16,12 @@ class Server(unittest.TestCase):
         os.environ["GLANCE_STATE"] = cls.tmp.name
         from glance import events, server
 
-        events._sessions.clear()
+        if hasattr(events, "_session_state"):
+            lock, sessions = events._session_state()
+            with lock:
+                sessions.clear()
+        else:
+            events._sessions.clear()
         cls.events, cls.server = events, server
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.httpd.daemon_threads = True
@@ -47,6 +52,20 @@ class Server(unittest.TestCase):
         s = self.events.create({"title": "t", "root": self.tmp.name})
         s.emit("start")
         return s
+
+    def test_static_assets_served(self):
+        """Core web assets referenced by index.html must be served (not 404)."""
+        for path in ("/web/map.js", "/web/style.css", "/web/app.js", "/web/icons.js"):
+            status, body = self.req("GET", path)
+            self.assertEqual(status, 200, f"{path} returned {status}")
+            self.assertTrue(len(body) > 100, f"{path} body too small")
+
+    def test_overview_endpoint_returns_200(self):
+        """Overview must not crash (regression: agent.runners refactor broke it)."""
+        status, body = self.req("GET", "/api/overview")
+        self.assertEqual(status, 200, f"/api/overview returned {status}: {body[:200]}")
+        data = json.loads(body)
+        self.assertIsInstance(data, list)
 
     def test_host_and_origin_checked(self):
         """DNS rebinding: a page on another name pointing at 127.0.0.1 must not reach the API."""

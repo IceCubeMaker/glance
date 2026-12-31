@@ -20,7 +20,14 @@ MAX_FILES, MAX_SIZE, MAX_EDGES = 3000, 512 * 1024, 4000
 EXTS = {".nix": "nix", ".lua": "lua", ".py": "py", ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js", ".ts": "js",
         ".tsx": "js", ".c": "c", ".h": "c", ".cc": "c", ".cpp": "c", ".hpp": "c", ".sh": "sh", ".bash": "sh",
         ".html": "html", ".htm": "html"}
-_cache = {}   # file -> (mtime_ns, [references as written])
+
+
+def _cache():
+    try:
+        return _cache.data
+    except AttributeError:
+        _cache.data = {}   # file -> (mtime_ns, [references as written])
+        return _cache.data
 
 NIX_PATH = re.compile(r"(?<![\w.$/-])(\.\.?/[\w./+-]+)")
 LUA_REQ = re.compile(r"""\brequire\s*\(?\s*["']([\w./-]+)["']""")
@@ -49,7 +56,8 @@ def project_root(path):
 
 def code_files(root):
     out, stack = [], [root]
-    while stack and len(out) < MAX_FILES:
+    room_left = MAX_FILES - len(out)
+    while stack and room_left > 0:
         d = stack.pop()
         try:
             with os.scandir(d) as it:
@@ -60,10 +68,13 @@ def code_files(root):
                                 stack.append(e.path)
                         elif e.is_file(follow_symlinks=False) and os.path.splitext(e.name)[1].lower() in EXTS:
                             out.append(e.path)
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+                    except OSError as e:
+                        msg = f"[refs] walk entry error: {e}"
+                        print(msg, flush=True)
+        except OSError as e:
+            msg = f"[refs] walk dir error: {e}"
+            print(msg, flush=True)
+        room_left = MAX_FILES - len(out)
     return out[:MAX_FILES]
 
 
@@ -72,8 +83,10 @@ def raw_refs(path):
     try:
         st = os.stat(path)
     except OSError:
-        return []
-    hit = _cache.get(path)
+        empty = []
+        return empty
+    cache = _cache()
+    hit = cache.get(path)
     if hit and hit[0] == st.st_mtime_ns:
         return hit[1]
     refs = []
@@ -105,9 +118,9 @@ def raw_refs(path):
             refs = [("path", m) for m in SH_SRC.findall(text) if "$" not in m]
         elif lang == "html":
             refs = [("path", m) for m in HTML_REF.findall(text) if not m.startswith("//")]
-    if len(_cache) > 20000:
-        _cache.clear()
-    _cache[path] = (st.st_mtime_ns, refs)
+    if len(cache) > 20000:
+        cache.clear()
+    cache[path] = (st.st_mtime_ns, refs)
     return refs
 
 

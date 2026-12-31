@@ -1321,7 +1321,445 @@ async function boot() {
   }, 1000);
   const want = Q.get("session") || (OV.find(s => s.active) || {}).id || null;
   switchSession(want);
-  if (!want) $("#new").click();
 }
 
+// ---- Organisation view ----
+const orgOpenKey = "glance-org-open";
+let org = {projects:{}, roles:{}, desks:{}, seats:{}, tasks:{}, agents:{}, messages:[]};
+let orgAgents = {};
+let orgPollInterval = null;
+
+function orgOpen() { return document.body.classList.contains("org-open"); }
+
+async function refreshOrg() {
+  try {
+    const r = await fetch("/api/org");
+    if (!r.ok) return;
+    const d = await r.json();
+    org = d.org || org;
+    orgAgents = d.agents || {};
+  } catch (e) { /* ignore */ }
+}
+
+async function orgAct(op, args) {
+  const r = await post("/api/org", {op, args});
+  if (!r.ok) { flash((r.data && r.data.error) || "error"); return r; }
+  if (r.data && r.data.org) { org = r.data.org; if (r.data.agents) orgAgents = r.data.agents; }
+  // also refresh agents map from GET when POST didn't include it
+  if (!(r.data && r.data.agents)) {
+    try { const g = await (await fetch("/api/org")).json(); orgAgents = g.agents || orgAgents; org = g.org || org; } catch(e) {}
+  }
+  renderOrg();
+  return r;
+}
+
+function startOrgPoll() {
+  if (orgPollInterval) return;
+  orgPollInterval = setInterval(async () => {
+    if (!orgOpen()) return;
+    if (document.activeElement && document.activeElement.closest("#org")) return;
+    await refreshOrg();
+    renderOrg();
+  }, 2000);
+}
+function stopOrgPoll() {
+  if (orgPollInterval) { clearInterval(orgPollInterval); orgPollInterval = null; }
+}
+
+function escAttr(s) { return esc(s).replace(/"/g, "&quot;"); }
+
+function renderOrg() {
+  renderOrgProjects();
+  renderOrgRoles();
+  renderOrgAgents();
+}
+
+function renderOrgProjects() {
+  const el = $("#org-projects");
+  const projects = org.projects || {};
+  const desks = org.desks || {};
+  const seats = org.seats || {};
+  const roles = org.roles || {};
+  const tasks = org.tasks || {};
+  const agents = org.agents || {};
+  let html = "";
+  for (const [pid, proj] of Object.entries(projects)) {
+    const projDesks = (proj.desks || []).map(id => desks[id]).filter(Boolean);
+    let desksHtml = "";
+    for (const desk of projDesks) {
+      const deskSeats = Object.values(seats).filter(s => s.desk === desk.id);
+      let seatsHtml = "";
+      for (const seat of deskSeats) {
+        const role = roles[seat.role];
+        const occupant = seat.agent ? (agents[seat.agent] || {}) : null;
+        const who = occupant ? esc(occupant.title || seat.agent) : '<span class="dim">empty</span>';
+        seatsHtml += `<div class="seat-row"><span class="role">${esc(role ? role.name : "?")}</span><span class="who">${who}</span><button class="del-seat" data-sid="${seat.id}" data-pid="${pid}">×</button></div>`;
+      }
+      const roleOpts = Object.values(roles).map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+      desksHtml += `<div class="desk" data-did="${desk.id}"><div class="desk-hd"><input class="inline-edit desk-name" data-did="${desk.id}" value="${escAttr(desk.name||'')}" placeholder="desk name"><button class="del-desk" data-did="${desk.id}" data-pid="${pid}">×</button></div><div class="seats">${seatsHtml || '<div class="dim">no seats</div>'}</div><div class="add-seat-row"><select class="new-seat-role" data-did="${desk.id}">${roleOpts}</select><button class="add-seat-btn" data-did="${desk.id}">Add seat</button></div></div>`;
+    }
+    // tasks
+    let taskHtml = "";
+    for (const [tid, task] of Object.entries(tasks)) {
+      if (task.project !== pid) continue;
+      const state = task.state || "open";
+      const role = roles[task.role] || {};
+      const ag = agents[task.agent] || {};
+      taskHtml += `<div class="task-row" data-tid="${tid}"><span class="task-title">${esc(task.title||"")}</span><span class="badge ${esc(state)}">${esc(state)}</span><span class="dim">${esc(role.name||"")}</span>${task.agent ? `<span class="dim">${esc(ag.title||task.agent)}</span>` : ""}<button class="task-del" data-tid="${tid}" data-pid="${pid}">×</button></div>`;
+    }
+    // tests
+    const tests = proj.tests || [];
+    const testsHtml = tests.map((t, i) => `<div class="test-row"><span class="test-name">${esc(t.name||"")}</span> <span class="test-command dim">${esc(t.command||"")}</span> <button class="del-test" data-pid="${pid}" data-tidx="${i}">×</button></div>`).join("");
+    let lastHtml = "";
+    if (proj.last_test) {
+      const lt = proj.last_test;
+      const res = (lt.results || []).map(r => `<div class="test-res ${r.ok ? "ok" : "bad"}">${r.ok ? "✓" : "✗"} ${esc(r.name||"")}${r.output ? ` <span class="dim">${esc((r.output||"").slice(0,120))}</span>` : ""}</div>`).join("");
+      lastHtml = `<div class="last-result">${lt.ok ? "✓" : "✗"} last run <div class="test-results">${res}</div></div>`;
+    }
+    const taskRoleOpts = Object.values(roles).map(r => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+    html += `<div class="proj-card card" data-pid="${pid}">
+      <div class="hd"><input class="inline-edit proj-name" data-pid="${pid}" value="${escAttr(proj.name||"")}" placeholder="project name"></div>
+      <input class="inline-edit proj-desc" data-pid="${pid}" value="${escAttr(proj.description||"")}" placeholder="description">
+      <div class="dim">Root: <input class="inline-edit proj-root" data-pid="${pid}" value="${escAttr(proj.root||"")}" placeholder="/path/to/project" style="width:70%"></div>
+      <div class="tests"><strong>Tests</strong><div class="tests-list">${testsHtml}</div>
+        <div class="add-test-row"><input class="add-test-name" data-pid="${pid}" placeholder="test name"><input class="add-test-cmd" data-pid="${pid}" placeholder="command"><button class="add-test-btn" data-pid="${pid}">Add</button></div>
+        <button class="run-tests" data-pid="${pid}">Run tests</button>${lastHtml}
+      </div>
+      <div class="desks"><strong>Desks</strong>${desksHtml || '<div class="dim">no desks</div>'}
+        <div class="add-desk-row"><input class="new-desk-name" data-pid="${pid}" placeholder="new desk name"><button class="add-desk-btn" data-pid="${pid}">Add desk</button></div>
+      </div>
+      <div class="tasks"><strong>Tasks</strong>${taskHtml || '<div class="dim">no tasks</div>'}
+        <div class="add-task-row"><input class="new-task-title" data-pid="${pid}" placeholder="task title"><input class="new-task-text" data-pid="${pid}" placeholder="task text"><select class="new-task-role" data-pid="${pid}">${taskRoleOpts}</select><button class="add-task-btn" data-pid="${pid}">Add task</button></div>
+      </div>
+      <button class="del-project" data-pid="${pid}">Delete project</button>
+    </div>`;
+  }
+  html += `<div class="add-project card"><strong>New project</strong>
+    <input id="new-proj-name" placeholder="name"><input id="new-proj-desc" placeholder="description"><input id="new-proj-root" placeholder="root folder">
+    <button id="add-project-btn">Add project</button></div>`;
+  el.innerHTML = html;
+}
+
+
+function renderOrgRoles() {
+  const el = $("#org-roles");
+  const roles = org.roles || {};
+  const perms = ["read","write","run","web","spawn","ask_user","assign"];
+  const permInfo = (window.__orgPerms || {});
+  let html = "";
+  for (const [rid, role] of Object.entries(roles)) {
+    const pset = new Set(role.permissions || []);
+    const checks = perms.map(p => `<label class="perm" title="${esc(permInfo[p]||p)}"><input type="checkbox" class="perm-toggle" data-rid="${rid}" data-perm="${p}" ${pset.has(p)?"checked":""}>${esc(p)}</label>`).join("");
+    const open = role.open != null ? `<span class="dim">${role.open} open</span>` : "";
+    html += `<div class="role-card card" data-rid="${rid}">
+      <div class="hd"><input class="inline-edit role-name" data-rid="${rid}" value="${escAttr(role.name||"")}" placeholder="role name"> ${open}</div>
+      <input class="inline-edit role-desc" data-rid="${rid}" value="${escAttr(role.description||"")}" placeholder="description">
+      <div class="permissions">${checks}</div>
+      <button class="del-role" data-rid="${rid}">Delete role</button>
+    </div>`;
+  }
+  html += `<div class="add-role card"><strong>New role</strong>
+    <input id="new-role-name" placeholder="name"><input id="new-role-desc" placeholder="description">
+    <div class="permissions">${perms.map(p=>`<label class="perm" title="${esc(permInfo[p]||p)}"><input type="checkbox" class="new-role-perm" data-perm="${p}">${esc(p)}</label>`).join("")}</div>
+    <button id="add-role-btn">Add role</button></div>`;
+  el.innerHTML = html;
+}
+
+function renderOrgAgents() {
+  const el = $("#org-agents");
+  const agents = org.agents || {};
+  const roles = org.roles || {};
+  const seats = org.seats || {};
+  const desks = org.desks || {};
+  // union: all live agents plus any org-only agents
+  const ids = new Set([...Object.keys(orgAgents || {}), ...Object.keys(agents)]);
+  let html = "";
+  for (const sid of ids) {
+    const agent = agents[sid] || {id: sid, roles: [], seat: null, duty: false, keep_memory: false};
+    const live = orgAgents[sid] || {};
+    const title = live.title || agent.title || sid;
+    const provider = live.provider || "";
+    const model = live.model || "";
+    const busy = live.busy;
+    const inOrg = !!agents[sid];
+    // role chips
+    const chips = (agent.roles || []).map(rid => {
+      const r = roles[rid] || {};
+      const seat = Object.values(seats).find(s => s.agent === sid && s.role === rid);
+      const d = seat ? (desks[seat.desk] || {}) : null;
+      const where = seat ? ` @ ${d.name||"?"}` : " (free)";
+      return `<span class="seat-chip" data-rid="${rid}" data-sid="${sid}"><span class="role">${esc(r.name||rid)}</span><span class="dim">${esc(where)}</span> <span class="chip-x revoke-role" data-rid="${rid}" data-sid="${sid}" title="revoke">×</span></span>`;
+    }).join("");
+    // seat info / select
+    let seatHtml = "";
+    if (agent.seat) {
+      const s = seats[agent.seat] || {};
+      const r = roles[s.role] || {};
+      const d = desks[s.desk] || {};
+      seatHtml = `<div class="seat-current">Seat: <strong>${esc(r.name||"?")}</strong> @ ${esc(d.name||"?")} <button class="stand-btn" data-sid="${sid}">Stand up</button></div>`;
+    } else {
+      const held = new Set(agent.roles || []);
+      const empty = Object.values(seats).filter(s => !s.agent && held.has(s.role));
+      if (held.size) {
+        const opts = empty.map(s => { const r=roles[s.role]||{}; const d=desks[s.desk]||{}; return `<option value="${s.id}">${esc(r.name||"?")} @ ${esc(d.name||"?")}</option>`; }).join("");
+        seatHtml = `<div class="seat-pick"><select class="seat-select" data-sid="${sid}"><option value="">-- pick a seat --</option>${opts}</select><button class="sit-btn" data-sid="${sid}">Sit</button></div>`;
+      } else {
+        seatHtml = `<div class="dim">No seat (grant a role first)</div>`;
+      }
+    }
+    // grant role select
+    const heldSet = new Set(agent.roles || []);
+    const grantable = Object.values(roles).filter(r => !heldSet.has(r.id));
+    const grantHtml = grantable.length ? `<div class="grant-role"><select class="grant-select" data-sid="${sid}"><option value="">grant role…</option>${grantable.map(r=>`<option value="${r.id}">${esc(r.name)}</option>`).join("")}</select></div>` : "";
+    const addBtn = !inOrg ? `<button class="add-to-org" data-sid="${sid}">Add to org</button>` : "";
+    const duty = agent.duty ? "checked" : "";
+    const keep = agent.keep_memory ? "checked" : "";
+    html += `<div class="agent-card card" data-sid="${sid}">
+      <div class="hd"><span class="agent-title">${esc(title)}</span> <span class="dim">${esc(provider)}${model?"/"+esc(model):""}</span> <span class="badge ${busy?"busy":"idle"}">${busy?"busy":"idle"}</span></div>
+      <div class="role-chips">${chips || '<span class="dim">no roles</span>'}</div>
+      ${grantHtml}
+      ${seatHtml}
+      <label class="toggle"><input type="checkbox" class="duty-toggle" data-sid="${sid}" ${duty}> On duty</label>
+      <label class="toggle"><input type="checkbox" class="keep-toggle" data-sid="${sid}" ${keep}> Keep memory when switching seats</label>
+      <div class="agent-actions">${addBtn}<button class="dup-btn" data-sid="${sid}">Duplicate</button>${inOrg ? `<button class="remove-org-btn" data-sid="${sid}">Remove from org</button>` : ""}</div>
+    </div>`;
+  }
+  if (!ids.size) html = '<p class="no-org">no agents</p>';
+  el.innerHTML = html;
+}
+
+function bindOrgEvents() {
+  const root = $("#org");
+  if (!root || root.__bound) return;
+  root.__bound = true;
+
+  root.addEventListener("click", async (e) => {
+    const t = e.target;
+    if (t.closest(".org-close")) {
+      document.body.classList.remove("org-open");
+      localStorage.setItem(orgOpenKey, "false");
+      stopOrgPoll();
+      return;
+    }
+    const addProj = t.closest("#add-project-btn");
+    if (addProj) {
+      const name = ($("#new-proj-name").value || "").trim();
+      const description = ($("#new-proj-desc").value || "").trim();
+      const rootp = ($("#new-proj-root").value || "").trim();
+      if (!name) { flash("project name is required"); return; }
+      await orgAct("create_project", {name, description, root: rootp, tests: []});
+      return;
+    }
+    const delProj = t.closest(".del-project");
+    if (delProj) { await orgAct("delete_project", {project_id: delProj.dataset.pid}); return; }
+
+    const addDesk = t.closest(".add-desk-btn");
+    if (addDesk) {
+      const pid = addDesk.dataset.pid;
+      const inp = root.querySelector(`.new-desk-name[data-pid="${CSS.escape(pid)}"]`);
+      const name = (inp ? inp.value : "").trim();
+      if (!name) { flash("desk name is required"); return; }
+      await orgAct("create_desk", {project_id: pid, name});
+      return;
+    }
+    const delDesk = t.closest(".del-desk");
+    if (delDesk) { await orgAct("delete_desk", {desk_id: delDesk.dataset.did}); return; }
+
+    const addSeat = t.closest(".add-seat-btn");
+    if (addSeat) {
+      const did = addSeat.dataset.did;
+      const sel = root.querySelector(`.new-seat-role[data-did="${CSS.escape(did)}"]`);
+      const role_id = sel ? sel.value : "";
+      if (!role_id) { flash("pick a role"); return; }
+      await orgAct("create_seat", {desk_id: did, role_id});
+      return;
+    }
+    const delSeat = t.closest(".del-seat");
+    if (delSeat) { await orgAct("delete_seat", {seat_id: delSeat.dataset.sid}); return; }
+
+    const addRole = t.closest("#add-role-btn");
+    if (addRole) {
+      const name = ($("#new-role-name").value || "").trim();
+      const description = ($("#new-role-desc").value || "").trim();
+      if (!name) { flash("role name is required"); return; }
+      const perms = Array.from(root.querySelectorAll(".new-role-perm:checked")).map(x=>x.dataset.perm);
+      await orgAct("create_role", {name, description, permissions: perms});
+      return;
+    }
+    const delRole = t.closest(".del-role");
+    if (delRole) { await orgAct("delete_role", {role_id: delRole.dataset.rid}); return; }
+
+    const addTask = t.closest(".add-task-btn");
+    if (addTask) {
+      const pid = addTask.dataset.pid;
+      const title = (root.querySelector(`.new-task-title[data-pid="${CSS.escape(pid)}"]`)?.value || "").trim();
+      const text = (root.querySelector(`.new-task-text[data-pid="${CSS.escape(pid)}"]`)?.value || "").trim();
+      const role_id = root.querySelector(`.new-task-role[data-pid="${CSS.escape(pid)}"]`)?.value || "";
+      if (!title) { flash("task title is required"); return; }
+      if (!role_id) { flash("pick a role for the task"); return; }
+      await orgAct("create_task", {project_id: pid, role_id, title, text});
+      return;
+    }
+    const delTask = t.closest(".task-del");
+    if (delTask) { await orgAct("delete_task", {task_id: delTask.dataset.tid}); return; }
+
+    const addTest = t.closest(".add-test-btn");
+    if (addTest) {
+      const pid = addTest.dataset.pid;
+      const name = (root.querySelector(`.add-test-name[data-pid="${CSS.escape(pid)}"]`)?.value || "").trim();
+      const command = (root.querySelector(`.add-test-cmd[data-pid="${CSS.escape(pid)}"]`)?.value || "").trim();
+      if (!name || !command) { flash("test name and command are required"); return; }
+      const proj = (org.projects||{})[pid];
+      if (!proj) return;
+      const tests = (proj.tests || []).slice();
+      tests.push({name, command});
+      await orgAct("update_project", {project_id: pid, tests});
+      return;
+    }
+    const delTest = t.closest(".del-test");
+    if (delTest) {
+      const pid = delTest.dataset.pid;
+      const idx = +delTest.dataset.tidx;
+      const proj = (org.projects||{})[pid];
+      if (!proj) return;
+      const tests = (proj.tests || []).slice();
+      tests.splice(idx, 1);
+      await orgAct("update_project", {project_id: pid, tests});
+      return;
+    }
+    const runTests = t.closest(".run-tests");
+    if (runTests) {
+      runTests.disabled = true;
+      const old = runTests.textContent;
+      runTests.textContent = "Running…";
+      await orgAct("run_project_tests", {project_id: runTests.dataset.pid});
+      runTests.textContent = old;
+      runTests.disabled = false;
+      return;
+    }
+
+    const addToOrg = t.closest(".add-to-org");
+    if (addToOrg) { await orgAct("add_agent", {agent_id: addToOrg.dataset.sid}); return; }
+    const removeOrg = t.closest(".remove-org-btn");
+    if (removeOrg) { await orgAct("remove_agent", {agent_id: removeOrg.dataset.sid}); return; }
+    const dupBtn = t.closest(".dup-btn");
+    if (dupBtn) { await orgAct("duplicate", {agent_id: dupBtn.dataset.sid}); return; }
+    const standBtn = t.closest(".stand-btn");
+    if (standBtn) { await orgAct("stand", {agent_id: standBtn.dataset.sid}); return; }
+    const sitBtn = t.closest(".sit-btn");
+    if (sitBtn) {
+      const sid = sitBtn.dataset.sid;
+      const sel = root.querySelector(`.seat-select[data-sid="${CSS.escape(sid)}"]`);
+      const seat_id = sel ? sel.value : "";
+      if (!seat_id) { flash("pick a seat"); return; }
+      await orgAct("sit", {agent_id: sid, seat_id});
+      return;
+    }
+    const revoke = t.closest(".revoke-role");
+    if (revoke) { await orgAct("revoke_role", {agent_id: revoke.dataset.sid, role_id: revoke.dataset.rid}); return; }
+  });
+
+  root.addEventListener("change", async (e) => {
+    const t = e.target;
+    if (t.classList.contains("grant-select")) {
+      const role_id = t.value;
+      const agent_id = t.dataset.sid;
+      if (!role_id) return;
+      await orgAct("grant_role", {agent_id, role_id});
+      return;
+    }
+    if (t.classList.contains("duty-toggle")) {
+      const sid = t.dataset.sid;
+      if (!(org.agents||{})[sid]) await orgAct("add_agent", {agent_id: sid});
+      await orgAct("set_duty", {agent_id: sid, value: t.checked});
+      return;
+    }
+    if (t.classList.contains("keep-toggle")) {
+      const sid = t.dataset.sid;
+      if (!(org.agents||{})[sid]) await orgAct("add_agent", {agent_id: sid});
+      await orgAct("set_keep_memory", {agent_id: sid, keep: t.checked});
+      return;
+    }
+    if (t.classList.contains("perm-toggle")) {
+      const rid = t.dataset.rid;
+      const role = (org.roles||{})[rid];
+      if (!role) return;
+      const perms = Array.from(root.querySelectorAll(`.perm-toggle[data-rid="${CSS.escape(rid)}"]:checked`)).map(x=>x.dataset.perm);
+      await orgAct("update_role", {role_id: rid, permissions: perms});
+      return;
+    }
+  });
+
+  // commit inline edits on blur/change (Enter)
+  root.addEventListener("focusout", async (e) => {
+    const t = e.target;
+    if (!(t instanceof HTMLInputElement)) return;
+    if (t.classList.contains("proj-name") || t.classList.contains("proj-desc") || t.classList.contains("proj-root")) {
+      const pid = t.dataset.pid;
+      const proj = (org.projects||{})[pid];
+      if (!proj) return;
+      const name = (root.querySelector(`.proj-name[data-pid="${CSS.escape(pid)}"]`)?.value || "").trim();
+      const description = (root.querySelector(`.proj-desc[data-pid="${CSS.escape(pid)}"]`)?.value || "");
+      const rootp = (root.querySelector(`.proj-root[data-pid="${CSS.escape(pid)}"]`)?.value || "").trim();
+      if (!name) return;
+      if (name === proj.name && description === (proj.description||"") && rootp === (proj.root||"")) return;
+      await orgAct("update_project", {project_id: pid, name, description, root: rootp});
+      return;
+    }
+    if (t.classList.contains("role-name") || t.classList.contains("role-desc")) {
+      const rid = t.dataset.rid;
+      const role = (org.roles||{})[rid];
+      if (!role) return;
+      const name = (root.querySelector(`.role-name[data-rid="${CSS.escape(rid)}"]`)?.value || "").trim();
+      const description = (root.querySelector(`.role-desc[data-rid="${CSS.escape(rid)}"]`)?.value || "");
+      if (!name) return;
+      if (name === role.name && description === (role.description||"")) return;
+      await orgAct("update_role", {role_id: rid, name, description});
+      return;
+    }
+    if (t.classList.contains("desk-name")) {
+      const did = t.dataset.did;
+      const desk = (org.desks||{})[did];
+      if (!desk) return;
+      const name = t.value.trim();
+      if (!name || name === desk.name) return;
+      await orgAct("rename_desk", {desk_id: did, name});
+      return;
+    }
+  });
+}
+
+async function openOrg() {
+  document.body.classList.add("org-open");
+  const el = $("#org"); if (el) el.hidden = false;
+  localStorage.setItem(orgOpenKey, "true");
+  await refreshOrg();
+  renderOrg();
+  startOrgPoll();
+}
+function closeOrg() {
+  document.body.classList.remove("org-open");
+  const el = $("#org"); if (el) el.hidden = true;
+  localStorage.setItem(orgOpenKey, "false");
+  stopOrgPoll();
+}
+
+function setupOrg() {
+  bindOrgEvents();
+  const btn = $("#map-org");
+  if (btn) btn.onclick = async () => {
+    if (orgOpen()) closeOrg(); else await openOrg();
+  };
+  const top = $("#org-top");
+  if (top) top.onclick = async () => {
+    if (orgOpen()) closeOrg(); else await openOrg();
+  };
+  // fetch permissions for tooltips
+  fetch("/api/org").then(r=>r.json()).then(d => { window.__orgPerms = d.permissions || {}; if (d.org) { org = d.org; orgAgents = d.agents||{}; } if (orgOpen()) { renderOrg(); startOrgPoll(); } }).catch(()=>{});
+  if (localStorage.getItem(orgOpenKey) === "true") {
+    openOrg().catch(()=>{});
+  }
+}
+
+setupOrg();
 boot();

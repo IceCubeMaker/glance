@@ -23,6 +23,7 @@ echo "== install";run python3 tests/e2e_install.py http://127.0.0.1:47797 /tmp/g
 echo "== preview"; serve; run python3 tests/e2e_preview.py http://127.0.0.1:47797 /tmp/glance-all/preview
 echo "== models"; serve; run python3 tests/e2e_models.py http://127.0.0.1:47797 /tmp/glance-all/models
 echo "== tasks"; serve; run python3 tests/e2e_tasks.py http://127.0.0.1:47797 /tmp/glance-all/tasks testbox tb-1
+echo "== org"; serve; run python3 tests/e2e_org.py http://127.0.0.1:47797 /tmp/glance-all/org
 echo "== ui glitches"; serve; run python3 tests/e2e_ui_glitches.py http://127.0.0.1:47797 /tmp/glance-all/glitches
 echo "== thought"; serve --replay fixtures/think.jsonl --instant; run python3 tests/e2e_thought.py http://127.0.0.1:47797 /tmp/glance-all/thought
 echo "== live"; serve; rm -rf /tmp/glance-all/scratch && mkdir -p /tmp/glance-all/scratch && git -C /tmp/glance-all/scratch init -q && echo s > /tmp/glance-all/scratch/README.md

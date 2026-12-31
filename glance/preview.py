@@ -40,9 +40,9 @@ def _real(path):
 
 def _under_mount(path, mounts):
     p = os.path.abspath(path)
-    for m in mounts:
-        m = os.path.abspath(m)
-        if p == m or p.startswith(m.rstrip("/") + "/"):
+    for mount in mounts:
+        abs_mount = os.path.abspath(mount)
+        if p == abs_mount or p.startswith(abs_mount.rstrip("/") + "/"):
             return True
     return False
 
@@ -113,8 +113,8 @@ def text_preview(path, max_bytes=65536, max_lines=400):
         lines = lines[:max_lines]
         truncated = True
     out = []
-    for line in lines:
-        line = line.expandtabs(4)
+    for raw_line in lines:
+        line = raw_line.expandtabs(4)
         if len(line) > 400:
             line = line[:400]
             truncated = True
@@ -149,13 +149,12 @@ def _parse_hunk_new_lines(diff):
             line_no += 1
         elif line.startswith("-") and not line.startswith("---"):
             continue
-        elif line.startswith(" ") or line == "":
+        if line.startswith(" ") or line == "":
             line_no += 1
         elif line.startswith("\\"):
             continue
-        else:
-            # unknown line in hunk; keep going cautiously
-            continue
+        # unknown line in hunk; keep going cautiously
+        continue
 
 
 def marks(path, events_list):
@@ -285,8 +284,8 @@ def _office_to_pdf(path, thumbs):
                 for n in os.listdir(tmpdir):
                     os.unlink(os.path.join(tmpdir, n))
                 os.rmdir(tmpdir)
-            except Exception:
-                pass
+            except Exception as err:
+                print(f"[preview] office temp cleanup failed: {err}", flush=True)
             raise
 
 
@@ -359,8 +358,8 @@ def thumbnail(path, max_px=800):
                     for n in os.listdir(tmpdir):
                         os.unlink(os.path.join(tmpdir, n))
                     os.rmdir(tmpdir)
-                except Exception:
-                    pass
+                except Exception as err:
+                    print(f"[preview] office temp cleanup failed: {err}", flush=True)
         else:
             raise tools.ToolError("cannot show this file")
         os.replace(tmp, str(out))
@@ -369,8 +368,8 @@ def thumbnail(path, max_px=800):
         try:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        except Exception:
-            pass
+        except Exception as err:
+            print(f"[preview] thumb temp cleanup failed: {err}", flush=True)
         raise
 
 

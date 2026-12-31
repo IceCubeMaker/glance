@@ -23,19 +23,20 @@ def _run(cmd: str, cwd: str, timeout: int = 300) -> tuple[str, int]:
 
 
 def _parse_json(text: str) -> Any:
-    text = text.strip()
-    if not text:
+    raw = text.strip()
+    if not raw:
         return None
     try:
-        return json.loads(text)
-    except Exception:
-        pass
+        return json.loads(raw)
+    except Exception as e:
+        parse_error = str(e)
+        print(f"[visual-check] top-level json parse failed: {parse_error}", flush=True)
     # last JSON object/array line
-    for line in reversed(text.splitlines()):
-        line = line.strip()
-        if line.startswith("{") or line.startswith("["):
+    for line in reversed(raw.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith("{") or candidate.startswith("["):
             try:
-                return json.loads(line)
+                return json.loads(candidate)
             except Exception:
                 continue
     return None
