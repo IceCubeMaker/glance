@@ -1,5 +1,5 @@
 {
-  description = "glance: an AI agent harness that shows what the agents do as pictures (zoomable map, tasks, action icons)";
+  description = "glance: an AI agent harness that shows what agents do";
 
   inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
 

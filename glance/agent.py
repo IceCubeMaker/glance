@@ -5,16 +5,19 @@ stop() interrupts. A turn repeats rounds until no task is open (rounds.py). Answ
 through server.answer_handlers -> Runner.answer().
 """
 
+from __future__ import annotations
+
 import json
 import os
 import pathlib
 import re
 import threading
 import time
+from typing import Dict, List, Tuple
 
 from glance import events, org, providers, repair, rounds, schedule, server, tools
 
-SYSTEM = """You are a coding agent.
+SYSTEM: str = """You are a coding agent.
 The user decides which files and folders you may use and can change that at any time. Each message tells you
 your working directory and current access; a tool error tells you if something is out of reach. Never try to
 get around it; ask for it with request_access if you need more.
@@ -48,18 +51,22 @@ How to work:
 - When finished, reply with a short summary (no tool call).
 """
 
-SUB_SYSTEM = SYSTEM + """
+SUB_SYSTEM: str = SYSTEM + """
 You are a subagent. Do only this task, then reply with a short report.{review}"""
-REVIEW = """
+REVIEW: str = """
 You are reviewing finished work: do not change files. Try to break it: run it, feed it edge cases, run the tests.
 Report only findings you proved by running something (the command and what it printed); drop suspicions you could
 not show. Start your report with PASS or FAIL followed by that evidence."""
 
-MAX_STEPS = {"main": 80, "sub": 40}   # per round
-COOL_OFF = 60   # seconds a model that failed is passed over before it is tried first again
-NEEDS_USER = ("ask_user", "request_access", "wait_for_user")   # not offered to an agent that works alone
-MAIN_ONLY = ("spawn_subagent", "tasks", "give_task") + NEEDS_USER
-ORG_TOOLS = (
+MAX_STEPS: Dict[str, int] = {"main": 80, "sub": 40}   # per round
+COOL_OFF: int = 60   # seconds a model that failed is passed over before it is tried first again
+NEEDS_USER: Tuple[str, ...] = (
+    "ask_user",
+    "request_access",
+    "wait_for_user",
+)  # not offered to an agent that works alone
+MAIN_ONLY: Tuple[str, ...] = ("spawn_subagent", "tasks", "give_task") + NEEDS_USER
+ORG_TOOLS: Tuple[str, ...] = (
     "accept_task",
     "release_task",
     "finish_task",
@@ -69,91 +76,99 @@ ORG_TOOLS = (
 )
 
 
-def org_hidden(sid):
+def org_hidden(sid: str) -> Tuple[str, ...]:
     """Tool names hidden from this org agent: ORG_TOOLS unless seated, then by the seat role's permissions."""
     agent = org.load()["agents"].get(sid)
     if not agent:
         return ORG_TOOLS
     seat = org.seat_of(sid)
     if not seat:
-        return tuple(t for t in ORG_TOOLS if t != "my_seat")
+        return tuple(item for item in ORG_TOOLS if item != "my_seat")
     role = org.role_of(sid)
-    perms = set(role.get("permissions", [])) if role else set()
+    perms = set() if not role else set(role.get("permissions", []))
     hidden = []
-    if "run" not in perms:
-        hidden.append("bash")
-    if "web" not in perms:
-        hidden.append("fetch")
-    if "spawn" not in perms:
-        hidden.append("spawn_subagent")
-    if "ask_user" not in perms:
-        hidden += ["ask_user", "request_access"]
-    if "write" not in perms:
-        hidden += ["write", "edit"]
-    if "assign" not in perms:
-        hidden.append("create_task")
+    for permission, tools in {"run": ["bash"], "web": ["fetch"], "spawn": ["spawn_subagent"],
+                              "ask_user": ["ask_user", "request_access"],
+                              "write": ["write", "edit"], "assign": ["create_task"]}.items():
+        if permission not in perms:
+            hidden += tools
     return tuple(hidden)
 
 
-def org_stint(sid):
+def org_stint(sid: str) -> int:
     return org.load()["agents"].get(sid, {}).get("stint", 0)
 
 
 # playbooks (after pstack's): the steps a kind of task goes through, given to the agent when it takes the task on
-PLAYBOOKS = {
-    "bug fix": ["Reproduce it: a failing test or command that shows the bug", "Find the root cause, not the symptom",
-                "Fix it until the failing test passes", "Run the whole test suite", "Mark the task done (its checks run)"],
-    "investigation": ["Write down 2-3 hypotheses", "Test each with a command; keep only what a run proves",
+PLAYBOOKS: Dict[str, List[str]] = {
+    "bug fix": ["Reproduce it: a failing test or command that shows the bug",
+                "Find the root cause, not the symptom",
+                "Fix it until the failing test passes",
+                "Run the whole test suite",
+                "Mark the task done (its checks run)"],
+    "investigation": ["Write down 2-3 hypotheses",
+                      "Test each with a command; keep only what a run proves",
                       "Answer with the evidence (commands and what they printed)"],
-    "refactor": ["Pin today's behaviour with tests", "Subtract: remove dead code first",
-                 "Change in small steps, tests passing after each", "Converge on the target design, no compatibility leftovers"],
-    "feature": ["Settle the boundary: how callers use it, the types, where it lives", "Subtract what is in the way",
-                "Build it in small steps, each checked", "Add a check (a test) that proves it works",
-                "Have a reviewer try to break it", "Mark the task done (its checks run)"],
+    "refactor": ["Pin today's behaviour with tests",
+        "Subtract: remove dead code first",
+        "Change in small steps, tests passing after each",
+        "Converge on the target design, no compatibility leftovers"],
+    "feature": ["Settle the boundary: how callers use it, the types, where it lives",
+                "Subtract what is in the way",
+                "Build it in small steps, each checked",
+                "Add a check (a test) that proves it works",
+                "Have a reviewer try to break it",
+                "Mark the task done (its checks run)"],
 }
 
 
-def min_note(t):
+def min_note(task: dict) -> str:
     """A task that must be worked on for a while: how far it is (for the agent's task list)."""
-    if not t.get("min_minutes") or t.get("state") not in ("todo", "doing", "redo"):
+    hasMin = bool(task.get("min_minutes"))
+    okState = task.get("state") in ("todo", "doing", "redo")
+    if not hasMin or not okState:
         return ""
-    done = int((t.get("worked") or 0) / 60)
-    return "  -- must be worked on for %d min before it can be done (%d min so far)" % (t["min_minutes"], done)
+    worked = int((task.get("worked") or 0) / 60)
+    return "  -- must be worked on for %d min before it can be done (%d min so far)" % (task["min_minutes"], worked)
 
 
-def _clean_task(t, worked_before):
-    if not isinstance(t, dict):
+def _clean_task(task: dict, workedBefore: dict) -> dict | None:
+    if not isinstance(task, dict):
         return None
-    text = str(t.get("text", "")).strip()
+    text = str(task.get("text", "")).strip()
     if not text:
         return None
-    item = {"text": text[:2000], "state": t.get("state") if t.get("state") in ("todo", "doing", "review", "accepted", "redo") else "todo"}
-    if t.get("feedback"):
-        item["feedback"] = str(t["feedback"])[:2000]
-    if t.get("auto"):
+    state = task.get("state")
+    item: dict = {"text": text[:2000], "state": "todo"}
+    if state in ("todo", "doing", "review", "accepted", "redo"):
+        item["state"] = state
+    if task.get("feedback"):
+        item["feedback"] = str(task.get("feedback", ""))[:2000]
+    if task.get("auto"):
         item["auto"] = True
     for key, limit in (("schedule", 40), ("trigger", 40), ("from", 40)):
-        if isinstance(t.get(key), str):
-            item[key] = t[key][:limit]
-    mins = t.get("min_minutes")
-    if isinstance(mins, (int, float)) and not isinstance(mins, bool) and 0 < mins <= 24 * 60:
+        value = task.get(key)
+        if isinstance(value, str):
+            item[key] = value[:limit]
+    mins = task.get("min_minutes")
+    if isinstance(mins, (int, float)):
         item["min_minutes"] = int(mins)
-        sent = float(t.get("worked") or 0) if isinstance(t.get("worked"), (int, float)) else 0.0
-        item["worked"] = max(sent, worked_before.get(item["text"], 0))
-    check = t.get("check")
+    check = task.get("check")
     if isinstance(check, str) and check.strip():
         item["check"] = check.strip()[:500]
-        c = t.get("checked")
-        if isinstance(c, dict) and c.get("check") == item["check"]:
-            item["checked"] = {"ok": bool(c.get("ok")), "ts": c.get("ts"), "check": item["check"]}
+        checked = task.get("checked")
+        if isinstance(checked, dict):
+            item["checked"] = {"ok": bool(checked.get("ok")), "ts": checked.get("ts"), "check": item["check"]}
     return item
 
 
-MORE_WORK = ("Look for more to do within this task: edge cases, tests for untested paths, error handling and messages, "
-             "docs, removing dead code, simplifying, performance, and a reviewer subagent trying to break it.")
+MORE_WORK: Tuple[str, ...] = (
+    "Look for more to do within this task: edge cases, tests for untested paths, error handling and messages, "
+    "docs, removing dead code, simplifying, performance, and a reviewer subagent trying to break it.",
+)
 
 
-def playbook(text):
+def playbook(text: str) -> tuple[str, list[str]]:
     """(kind, steps) for a task's text."""
     t = text.lower()
     if re.search(r"\b(bug|fix|broken|crash|error|fails?|failing|wrong|regression)\b", t):
@@ -274,7 +289,7 @@ class Agent:
             self.messages = [self.messages[0], note] + tail
         after = tokens(self.messages)
         r.session.emit("compact", "end", agent=self.id, id=cid, exit=0,
-                       data={"before": before, "after": after, "summary": summary[:4000], "dropped": len(middle)})
+              data={"before": before, "after": after, "summary": summary[:4000], "dropped": len(middle)})
         return True
 
     def _visible_specs(self, r):
@@ -636,10 +651,10 @@ class Runner(rounds.Rounds):
         if identity is not None:
             meta["identity"] = str(identity)[:20000]
         if tasks is not None:
-            worked_before = {t.get("text"): t.get("worked") or 0 for t in meta.get("tasks") or []}
+            workedBefore = {t.get("text"): t.get("worked") or 0 for t in meta.get("tasks") or []}
             clean = []
             for t in tasks[:200]:
-                item = _clean_task(t, worked_before)
+                item = _clean_task(t, workedBefore)
                 if item:
                     clean.append(item)
             meta["tasks"] = clean

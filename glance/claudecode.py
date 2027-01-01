@@ -1,14 +1,11 @@
-import ipaddress
 import json
 import os
 import pathlib
 import re
 import shutil
-import socket
 import subprocess
 import threading
 import time
-import urllib.parse
 from glance import agent, deadcode, org, providers, tools
 from glance.classify import classify_command, classify_tool, one_way
 TOOLS = ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'WebFetch', 'WebSearch', 'Task', 'TodoWrite', 'NotebookEdit']
@@ -46,18 +43,6 @@ def _mcp_reply(mid, result=None, error=None):
 def subscription_env():
     return {k: v for k, v in os.environ.items() if k not in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL')}
 
-def local_host(host):
-    h = (host or '').strip('[]').lower()
-    if h in ('localhost', '') or h.endswith(('.local', '.lan', '.internal', '.ts.net', '.localhost')):
-        return True
-    try:
-        ips = [ipaddress.ip_address(h)]
-    except ValueError:
-        try:
-            ips = [ipaddress.ip_address(a[4][0].split('%')[0]) for a in socket.getaddrinfo(h, None)]
-        except (OSError, ValueError, UnicodeError):
-            return False
-    return any((ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified or (ip in ipaddress.ip_network('100.64.0.0/10')) for ip in ips))
 GLOB_CHARS = set('*?[]{}')
 
 def literal(path):
@@ -515,20 +500,14 @@ class ClaudeCodeRunner(agent.Runner):
                     why = None
                 elif why or rule == 'ask':
                     detail = why or 'the user wants to be asked before %s runs' % ', '.join(which)
-                    ans = tools.ask(ctx, 'gate', {'icon': classify_command(cmd), 'target': cmd, 'detail': detail, 'data': {'request': 'command', 'cwd': str(self.root)}})
+                    ans = tools.ask(ctx, 'gate', tools.gate_fields('command', cmd, detail, args.get('description'),
+                                                                  icon=classify_command(cmd), cwd=str(self.root)))
                     if ans.get('decision') != 'approve':
                         return 'the user denied this command (%s). Do not work around it' % detail
                     if tid:
                         (self.unboxed if why else self.approved)[tid] = cmd
             elif name == 'WebFetch':
-                url = str(args.get('url') or '')
-                if '\\' in url or '@' in url.split('?', 1)[0].split('#', 1)[0]:
-                    return 'URLs with a backslash or user@ are not fetched (parsers disagree on their host)'
-                if urllib.parse.urlsplit(url).scheme not in ('http', 'https'):
-                    return 'only http and https URLs are fetched'
-                host = urllib.parse.urlsplit(url).hostname or ''
-                if not host or local_host(host):
-                    return '%s is this PC or the local network, which agents cannot reach' % (host or 'that address')
+                tools.web_host(str(args.get('url') or ''))
         except (tools.ToolError, tools.Queued) as e:
             return str(e)
         if ag == 'main':
@@ -618,7 +597,7 @@ class ClaudeCodeRunner(agent.Runner):
         name, args = (req.get('tool_name'), req.get('input') or {})
         if name == 'SandboxNetworkAccess':
             host = str(args.get('host') or '')
-            if local_host(host):
+            if tools.local_host(host):
                 return {'behavior': 'deny', 'message': 'glance: %s is this PC or the local network, which agents cannot reach' % host}
             return {'behavior': 'allow', 'updatedInput': args}
         why = self.decision(name, args, tid=req.get('tool_use_id'))

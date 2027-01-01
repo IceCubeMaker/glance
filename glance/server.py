@@ -225,23 +225,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self.send(400, {"error": str(e)})
             return self.send(200, {"name": name, "models": models})
-        if path == "/api/file":
-            p = pathlib.Path(q.get("path") or "").expanduser()
-            if not str(p):
-                return self.send(400, {"error": "missing path"})
-            try:
-                p = p.resolve()
-            except Exception:
-                return self.send(400, {"error": "bad path"})
-            if not p.exists() or not p.is_file():
-                return self.send(404, {"error": "file not found"})
-            if p.stat().st_size > 2_000_000:
-                return self.send(400, {"error": "file too large"})
-            try:
-                text = p.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                return self.send(400, {"error": "not a text file"})
-            return self.send(200, {"path": str(p), "text": text})
         if path == "/api/org":
             from glance import agent, org
 
@@ -1364,17 +1347,26 @@ def overview():
             for e in evs:
                 if e.get("kind") == "claim" and e.get("phase") == "start":
                     end = ends.get(e.get("id"))
+                    data = e.get("data") or {}
+                    answers = ((end or {}).get("data") or {}).get("decisions") or []
                     talks.append(
                         {
-                            "file": (e.get("data") or {}).get("file"),
-                            "to": [
-                                t["id"] for t in (e.get("data") or {}).get("to", [])
-                            ],
+                            "file": data.get("file"),
+                            "to": [t["id"] for t in data.get("to", [])],
                             "ts": end["ts"] if end else e["ts"],
                             "pending": end is None,
                             "granted": bool(
                                 end and (end.get("data") or {}).get("granted")
                             ),
+                            "text": (data.get("reason") or "")[:400],
+                            "answer": [
+                                {
+                                    "title": a.get("title"),
+                                    "decision": a.get("decision"),
+                                    "reason": (a.get("reason") or "")[:300],
+                                }
+                                for a in answers[:3]
+                            ],
                         }
                     )
 

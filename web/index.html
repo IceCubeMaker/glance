@@ -167,7 +167,7 @@
         </button>
         <aside id="plan-wrap">
           <div class="sheet-bar">
-            <span>Agent</span>
+            <span>Inspector</span>
             <button
               id="agent-sheet-close"
               type="button"
@@ -176,27 +176,79 @@
               ✕
             </button>
           </div>
-          <div id="agent-panel" hidden data-text-clip-ok></div>
-          <svg id="plan"></svg>
+          <div class="rp-tabs" role="tablist" aria-label="Right panel">
+            <button
+              class="rptab on"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-rtab="inspector"
+            >
+              Inspector
+            </button>
+            <button
+              class="rptab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-rtab="output"
+            >
+              Output
+            </button>
+          </div>
+          <div class="rtab-pane" id="rtab-inspector" role="tabpanel">
+            <div id="agent-panel" hidden data-text-clip-ok></div>
+            <svg id="plan"></svg>
+          </div>
+          <div class="rtab-pane" id="rtab-output" role="tabpanel" hidden>
+            <div id="agent-output" data-text-clip-ok></div>
+          </div>
         </aside>
         <section id="tiles"></section>
       </main>
     </div>
     <div id="org" hidden>
-      <div class="org-close" title="close organisation view">×</div>
-      <div class="org-cols">
-        <div class="org-col proj-col">
-          <h3>Projects</h3>
-          <div id="org-projects"></div>
+      <header class="org-top">
+        <span class="org-brand">
+          <svg class="ic"><use href="#i-delegate" /></svg>
+          Organisation
+        </span>
+        <span class="org-hint">drag to pan · scroll to zoom</span>
+        <span class="org-tools">
+          <button class="org-zoom" type="button" data-z="out" title="zoom out">
+            −
+          </button>
+          <button class="org-zoom" type="button" data-z="fit" title="fit the whole chart">
+            Fit
+          </button>
+          <button class="org-zoom" type="button" data-z="in" title="zoom in">
+            +
+          </button>
+          <button class="org-close" type="button" title="close organisation view">
+            ×
+          </button>
+        </span>
+      </header>
+      <div class="org-body">
+        <div id="org-stage">
+          <div id="org-canvas">
+            <div id="org-projects"></div>
+          </div>
         </div>
-        <div class="org-col role-col">
-          <h3>Roles</h3>
-          <div id="org-roles"></div>
-        </div>
-        <div class="org-col agent-col">
-          <h3>Agents</h3>
-          <div id="org-agents"></div>
-        </div>
+        <aside class="org-rail">
+          <section class="org-pane" id="org-detail-pane">
+            <h3 id="org-detail-hd">Details</h3>
+            <div id="org-detail"></div>
+          </section>
+          <section class="org-pane">
+            <h3>Roles</h3>
+            <div id="org-roles"></div>
+          </section>
+          <section class="org-pane">
+            <h3>Agents</h3>
+            <div id="org-agents"></div>
+          </section>
+        </aside>
       </div>
     </div>
     <dialog id="newdlg">
@@ -308,6 +360,7 @@
     <script src="/web/preview.js"></script>
     <script src="/web/map.js"></script>
     <script src="/web/needs.js"></script>
+    <script src="/web/orgmap.js"></script>
     <script src="/web/app.js"></script>
   </body>
 </html>

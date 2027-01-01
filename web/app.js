@@ -17,6 +17,18 @@ const Q = new URLSearchParams(location.search);
 const BOOT = window.GLANCE_BOOT || null;
 const UPTO = Q.has("upto") ? +Q.get("upto") : Infinity;
 const COMMAND_KINDS = new Set(["run", "rebuild", "download", "test", "commit"]);
+// every kind a tool call can have (see glance/events.py TOOL_KINDS)
+const TOOL_KINDS = new Set([
+  "explore",
+  "write",
+  "run",
+  "rebuild",
+  "download",
+  "test",
+  "review",
+  "commit",
+  "delegate",
+]);
 const AGENT_COLOURS = [
   "var(--accent)",
   "var(--teal)",
@@ -336,6 +348,8 @@ function overlay() {
         }),
       );
   }
+  const titleOf = {};
+  for (const s of agents) titleOf[s.id] = s.title || s.id;
   for (const s of agents)
     for (const k of s.talks || [])
       for (const to of k.to) {
@@ -347,6 +361,11 @@ function overlay() {
           pending: k.pending,
           granted: k.granted,
           ts: k.ts,
+          from: s.id,
+          fromTitle: s.title || s.id,
+          toTitle: titleOf[to] || to,
+          text: k.text || "",
+          answer: k.answer || [],
         });
       }
   // file triggers: a wire from the watched file to its agent; a spark along it when it fires (from the agent that
@@ -827,19 +846,28 @@ function renderAgentPanel(force) {
     ...new Set(OV.filter((x) => !x.closed && x.group).map((x) => x.group)),
   ];
   const others = OV.filter((x) => !x.closed && x.id !== s.id);
-  box.innerHTML = `<input class="title" value="${esc(s.title)}" title="name">
-    <label class="grouprow">Group <input class="group" list="group-names" value="${esc(s.group || "")}" placeholder="none: type a name to group agents in the left bar" autocomplete="off">
-      <datalist id="group-names">${groupNames.map((g) => `<option value="${esc(g)}">`).join("")}</datalist></label>
-    <div class="models"><span>Models</span><div class="medit"></div></div>
+  box.innerHTML = `<div class="hd">
+      <input class="title" value="${esc(s.title)}" title="name">
+      <label class="grouprow"><span class="lbl">Group</span> <input class="group" list="group-names" value="${esc(s.group || "")}" placeholder="no group" autocomplete="off">
+        <datalist id="group-names">${groupNames.map((g) => `<option value="${esc(g)}">`).join("")}</datalist></label>
+    </div>
+    <section class="sec">
+      <h4 class="sec-hd">Model</h4>
+      <div class="models"><div class="medit"></div></div>
+    </section>
     ${
       others.length
-        ? `<div class="cantask" title="which agents this one may give tasks to (with its give_task tool)"><span>May give tasks to</span>
-      ${others.map((o) => `<button class="chip${(s.can_task || []).includes(o.id) ? " on" : ""}" data-to="${esc(o.id)}" style="--c:${colourOf(o)}">${esc(o.title || o.id)}</button>`).join("")}</div>`
+        ? `<section class="sec"><h4 class="sec-hd">May give tasks to</h4><div class="cantask" title="which agents this one may give tasks to (with its give_task tool)">
+      ${others.map((o) => `<button class="chip${(s.can_task || []).includes(o.id) ? " on" : ""}" data-to="${esc(o.id)}" style="--c:${colourOf(o)}">${esc(o.title || o.id)}</button>`).join("")}</div></section>`
         : ""
     }
-    <label>Identity <textarea class="identity" rows="3" placeholder="who this agent is and what it is for">${esc(s.identity || "")}</textarea></label>
+    <section class="sec">
+      <h4 class="sec-hd">Identity</h4>
+      <textarea class="identity" rows="3" placeholder="who this agent is and what it is for">${esc(s.identity || "")}</textarea>
+    </section>
     ${recordHtml(s)}
-    <div class="tasks-hd">Tasks${s.current_task ? ` <small>on #${s.current_task}</small>` : ""}</div>
+    <section class="sec tasks-sec">
+    <h4 class="sec-hd">Tasks${s.current_task ? ` <small>on #${s.current_task}</small>` : ""}</h4>
     <ol class="tasks">${(s.tasks || [])
       .map(
         (t, i) => `<li class="t-${t.state}" data-i="${i}">
@@ -879,12 +907,15 @@ function renderAgentPanel(force) {
         <ul>${s.task_changes[i].map((c, j) => `<li><a href="#" data-diff="${j}" title="${esc(c.path)}">${esc(c.path.split("/").pop())}</a>${c.new ? " <em>new</em>" : ""} <span class="add">+${c.adds}</span> <span class="del">−${c.dels}</span> <button class="mini" data-show="${j}" title="show on the map">map</button></li>`).join("")}</ul></details>`
           : ""
       }
-      ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input class="fbtext" placeholder="what should change?"><input class="fbcheck" placeholder="check that proves it is fixed (optional), e.g. pytest tests/test_login.py"><button>Send back</button></form>` : ""}</span>
+      ${t.state === "review" ? `<span class="rv"><button class="yes" data-acc>Accept</button><button data-redo>Redo…</button></span><form class="fb" hidden><input class="fbtext" placeholder="what should change?"><input class="fbcheck" placeholder="check that proves it is fixed (optional), e.g. pytest tests/test_login.py"><button>Send back</button></form>` : ""}
       <button class="del" title="remove">✕</button></li>`,
       )
       .join("")}</ol>
-    <div class="gates" title="commands every task must pass before it counts as done: lint, type check, tests (glance runs them when the agent crosses a task off)">
-      <div class="gh2">Checks for every task <button class="mini" data-gates>edit…</button></div>
+    <form class="add-task"><textarea rows="2" placeholder="New task… (Enter adds, Shift+Enter new line)"></textarea><div class="add-row"><button type="submit">Add</button></div></form>
+    </section>
+    <section class="sec">
+      <h4 class="sec-hd">Checks for every task <button class="mini" data-gates>edit…</button></h4>
+      <div class="gates" title="commands every task must pass before it counts as done: lint, type check, tests (glance runs them when the agent crosses a task off)">
       ${
         (s.gates || [])
           .map((g) => {
@@ -894,7 +925,12 @@ function renderAgentPanel(force) {
           .join("") ||
         `<small>none: add lint, type checks or tests that every task must pass</small>`
       }</div>
-    <form class="add-task"><textarea rows="2" placeholder="New task… (Enter adds, Shift+Enter new line)"></textarea><div class="add-row"><button type="submit">Add</button></div></form>
+    </section>
+    <section class="sec">
+      <h4 class="sec-hd">Schedule</h4>
+      ${settingsHtml(s)}
+    </section>
+    <section class="sec run-sec">
     ${
       s.deadline
         ? `<div class="timeleft">${iconSvg("wait-command", "k-run")} stops at ${fmtTime(s.deadline)} · ${Math.max(0, Math.round((s.deadline - Date.now() / 1000) / 60))} min left
@@ -904,7 +940,8 @@ function renderAgentPanel(force) {
     <div class="btns"><button class="save" hidden>Save</button>
       <select class="for" title="stop it automatically after this long"><option value="0">no time limit</option><option value="15">for 15 min</option>
         <option value="30">for 30 min</option><option value="60">for 1 hour</option><option value="120">for 2 hours</option><option value="240">for 4 hours</option></select>
-      <button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>${settingsHtml(s)}`;
+      <button class="yes" data-work ${s.status === "working" ? "disabled" : ""} title="${s.status === "working" ? "the agent is working" : ""}">Work on tasks</button></div>
+    </section>`;
   const medit = box.querySelector(".medit");
   if (medit)
     modelEditor(
@@ -3337,10 +3374,14 @@ async function loadEditorFile(path) {
   if (inp) inp.value = path;
   if (st) st.textContent = 'Loading…';
   try {
-    const r = await fetch('/api/file?path=' + encodeURIComponent(path));
+    const root = projectRoot();
+    const url =
+      '/api/file?path=' + encodeURIComponent(path) +
+      (root ? '&root=' + encodeURIComponent(root) : '');
+    const r = await fetch(url);
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'failed to load');
-    if (ta) ta.value = d.text || '';
+    if (ta) ta.value = d.content || '';
     if (st) st.textContent = `Opened ${d.path}`;
   } catch (e) {
     if (st) st.textContent = `Error: ${e.message || e}`;
@@ -3478,6 +3519,7 @@ function render() {
   renderControls();
   renderChat(false);
   syncDock();
+  renderOutput();
 }
 
 function applyTheme(c) {
@@ -3670,120 +3712,11 @@ function escAttr(s) {
   return esc(s).replace(/"/g, "&quot;");
 }
 
-function renderSidebarOrg() {
-  const box = document.getElementById('sidebar-org-body');
-  if (!box) return;
-  const projects = (org && org.projects) ? org.projects : {};
-  const desks = (org && org.desks) ? org.desks : {};
-  const seats = (org && org.seats) ? org.seats : {};
-  const roles = (org && org.roles) ? org.roles : {};
-  const agents = (org && org.agents) ? org.agents : {};
-  const pids = Object.keys(projects);
-  if (!pids.length) { box.innerHTML = '<p class="muted">No projects yet.</p>'; return; }
-  box.innerHTML = pids.map(pid => {
-    const p = projects[pid];
-    const pdesks = (p.desks || []).map(id => desks[id]).filter(Boolean);
-    const desksHtml = pdesks.length ? pdesks.map(d => {
-      const dseats = Object.values(seats).filter(s => s.desk === d.id);
-      const seatsHtml = dseats.length ? dseats.map(s => {
-        const role = roles[s.role];
-        const agent = s.agent ? (agents[s.agent] || (window.orgAgents||{})[s.agent] || {}) : null;
-        const aname = agent ? (agent.title || agent.name || s.agent) : 'empty';
-        return `<div class="sorg-seat"><span class="role">${esc(role ? role.name : 'seat')}</span><span class="agent">${esc(aname)}</span></div>`;
-      }).join('') : '<div class="sorg-empty">No seats</div>';
-      return `<div class="sorg-desk"><div class="name">${esc(d.name || 'Desk')}</div>${seatsHtml}</div>`;
-    }).join('') : '<div class="sorg-desk"><div class="sorg-empty">No desks</div></div>';
-    return `<div class="sorg-project"><div class="name">${esc(p.name || 'Project')}</div>${desksHtml}</div>`;
-  }).join('');
-}
-
 function renderOrg() {
-  renderSidebarOrg();
-  renderOrgProjects();
+  renderOrgChart();
+  renderOrgDetail();
   renderOrgRoles();
   renderOrgAgents();
-}
-
-function renderOrgProjects() {
-  const el = $("#org-projects");
-  const projects = org.projects || {};
-  const desks = org.desks || {};
-  const seats = org.seats || {};
-  const roles = org.roles || {};
-  const tasks = org.tasks || {};
-  const agents = org.agents || {};
-  let html = "";
-  for (const [pid, proj] of Object.entries(projects)) {
-    const projDesks = (proj.desks || []).map((id) => desks[id]).filter(Boolean);
-    let desksHtml = "";
-    for (const desk of projDesks) {
-      const deskSeats = Object.values(seats).filter((s) => s.desk === desk.id);
-      let seatsHtml = "";
-      for (const seat of deskSeats) {
-        const role = roles[seat.role];
-        const occupant = seat.agent ? agents[seat.agent] || {} : null;
-        const who = occupant
-          ? esc(occupant.title || seat.agent)
-          : '<span class="dim">empty</span>';
-        seatsHtml += `<div class="seat-row"><span class="role">${esc(role ? role.name : "?")}</span><span class="who">${who}</span><button class="del-seat" data-sid="${seat.id}" data-pid="${pid}">×</button></div>`;
-      }
-      const roleOpts = Object.values(roles)
-        .map((r) => `<option value="${r.id}">${esc(r.name)}</option>`)
-        .join("");
-      desksHtml += `<div class="desk" data-did="${desk.id}"><div class="desk-hd"><input class="inline-edit desk-name" data-did="${desk.id}" value="${escAttr(desk.name || "")}" placeholder="desk name"><button class="del-desk" data-did="${desk.id}" data-pid="${pid}">×</button></div><div class="seats">${seatsHtml || '<div class="dim">no seats</div>'}</div><div class="add-seat-row"><select class="new-seat-role" data-did="${desk.id}">${roleOpts}</select><button class="add-seat-btn" data-did="${desk.id}">Add seat</button></div></div>`;
-    }
-    // tasks
-    let taskHtml = "";
-    for (const [tid, task] of Object.entries(tasks)) {
-      if (task.project !== pid) continue;
-      const state = task.state || "open";
-      const role = roles[task.role] || {};
-      const ag = agents[task.agent] || {};
-      taskHtml += `<div class="task-row" data-tid="${tid}"><span class="task-title">${esc(task.title || "")}</span><span class="badge ${esc(state)}">${esc(state)}</span><span class="dim">${esc(role.name || "")}</span>${task.agent ? `<span class="dim">${esc(ag.title || task.agent)}</span>` : ""}<button class="task-del" data-tid="${tid}" data-pid="${pid}">×</button></div>`;
-    }
-    // tests
-    const tests = proj.tests || [];
-    const testsHtml = tests
-      .map(
-        (t, i) =>
-          `<div class="test-row"><span class="test-name">${esc(t.name || "")}</span> <span class="test-command dim">${esc(t.command || "")}</span> <button class="del-test" data-pid="${pid}" data-tidx="${i}">×</button></div>`,
-      )
-      .join("");
-    let lastHtml = "";
-    if (proj.last_test) {
-      const lt = proj.last_test;
-      const res = (lt.results || [])
-        .map(
-          (r) =>
-            `<div class="test-res ${r.ok ? "ok" : "bad"}">${r.ok ? "✓" : "✗"} ${esc(r.name || "")}${r.output ? ` <span class="dim">${esc((r.output || "").slice(0, 120))}</span>` : ""}</div>`,
-        )
-        .join("");
-      lastHtml = `<div class="last-result">${lt.ok ? "✓" : "✗"} last run <div class="test-results">${res}</div></div>`;
-    }
-    const taskRoleOpts = Object.values(roles)
-      .map((r) => `<option value="${r.id}">${esc(r.name)}</option>`)
-      .join("");
-    html += `<div class="proj-card card" data-pid="${pid}">
-      <div class="hd"><input class="inline-edit proj-name" data-pid="${pid}" value="${escAttr(proj.name || "")}" placeholder="project name"></div>
-      <input class="inline-edit proj-desc" data-pid="${pid}" value="${escAttr(proj.description || "")}" placeholder="description">
-      <div class="dim">Root: <input class="inline-edit proj-root" data-pid="${pid}" value="${escAttr(proj.root || "")}" placeholder="/path/to/project" style="width:70%"></div>
-      <div class="tests"><strong>Tests</strong><div class="tests-list">${testsHtml}</div>
-        <div class="add-test-row"><input class="add-test-name" data-pid="${pid}" placeholder="test name"><input class="add-test-cmd" data-pid="${pid}" placeholder="command"><button class="add-test-btn" data-pid="${pid}">Add</button></div>
-        <button class="run-tests" data-pid="${pid}">Run tests</button>${lastHtml}
-      </div>
-      <div class="desks"><strong>Desks</strong>${desksHtml || '<div class="dim">no desks</div>'}
-        <div class="add-desk-row"><input class="new-desk-name" data-pid="${pid}" placeholder="new desk name"><button class="add-desk-btn" data-pid="${pid}">Add desk</button></div>
-      </div>
-      <div class="tasks"><strong>Tasks</strong>${taskHtml || '<div class="dim">no tasks</div>'}
-        <div class="add-task-row"><input class="new-task-title" data-pid="${pid}" placeholder="task title"><input class="new-task-text" data-pid="${pid}" placeholder="task text"><select class="new-task-role" data-pid="${pid}">${taskRoleOpts}</select><button class="add-task-btn" data-pid="${pid}">Add task</button></div>
-      </div>
-      <button class="del-project" data-pid="${pid}">Delete project</button>
-    </div>`;
-  }
-  html += `<div class="add-project card"><strong>New project</strong>
-    <input id="new-proj-name" placeholder="name"><input id="new-proj-desc" placeholder="description"><input id="new-proj-root" placeholder="root folder">
-    <button id="add-project-btn">Add project</button></div>`;
-  el.innerHTML = html;
 }
 
 function renderOrgRoles() {
@@ -4239,6 +4172,7 @@ async function openOrg() {
   await refreshOrg();
   if (seq !== orgOpenSeq || !orgOpen()) return;
   renderOrg();
+  orgFit();
   startOrgPoll();
 }
 function closeOrg() {
@@ -4252,6 +4186,7 @@ function closeOrg() {
 
 function setupOrg() {
   bindOrgEvents();
+  setupOrgMap();
   const btn = $("#map-org");
   if (btn)
     btn.onclick = async () => {
@@ -4297,40 +4232,62 @@ function setupRightTabs() {
   });
 }
 
-function renderOutput() {
-  const box = document.getElementById('agent-output');
-  if (!box) return;
-  const evs = (typeof S !== 'undefined' && Array.isArray(S.events)) ? S.events : [];
-  const items = [];
-  for (const ev of evs) {
-    if (!ev || ev.phase === 'end') continue;
-    if (ev.kind === 'say') {
-      const text = (ev.data && (ev.data.text || ev.data.message)) || ev.detail || '';
-      if (text) items.push({cls:'say', label:'Agent', text:String(text)});
-    } else if (ev.kind === 'user') {
-      const text = (ev.data && (ev.data.text || ev.data.message)) || ev.detail || '';
-      if (text) items.push({cls:'user', label:'You', text:String(text)});
-    } else if (COMMAND_KINDS.has(ev.kind)) {
-      const label = NAMES[ev.kind] || ev.kind;
-      const detail = ev.detail || (ev.data && (ev.data.cmd || ev.data.command || ev.data.path || ev.data.title)) || '';
-      items.push({cls:'tool', label, text: detail ? String(detail) : label});
-    } else if (ev.kind === 'error') {
-      const text = ev.detail || (ev.data && ev.data.message) || 'error';
-      items.push({cls:'tool', label:'Error', text:String(text)});
-    }
+// The Output tab: everything the selected agent has said and done, newest last.
+// Events are {kind, agent, detail, target} — a user message is kind "say" with agent "user".
+function outputRow(ev, s) {
+  if (ev.kind === "say") {
+    if (!ev.detail) return null;
+    const mine = ev.agent === "user";
+    const who =
+      mine ? "You" : ev.agent && ev.agent !== "main" ? ev.agent : s.title || "Agent";
+    return { cls: mine ? "user" : "say", who, text: String(ev.detail) };
   }
-  const last = items.slice(-120);
+  if (ev.kind === "error") {
+    return {
+      cls: "err",
+      who: "Error",
+      text: String(ev.detail || (ev.data && ev.data.message) || "error"),
+    };
+  }
+  if (ev.kind === "think") return null;
+  if (!TOOL_KINDS.has(ev.kind)) return null;
+  const label = NAMES[ev.kind] || ev.kind;
+  const what = ev.detail || ev.target || "";
+  return {
+    cls: "tool",
+    who: label,
+    text: what ? String(what) : label,
+    icon: ev.icon || ev.kind,
+  };
+}
+function renderOutput() {
+  const box = document.getElementById("agent-output");
+  if (!box) return;
+  const s = current();
+  const evs = S && Array.isArray(S.events) ? S.events : [];
+  const rows = [];
+  for (const ev of evs) {
+    if (!ev || ev.phase === "end") continue;
+    const row = outputRow(ev, s || {});
+    if (row) rows.push(row);
+  }
+  const last = rows.slice(-200);
   if (!last.length) {
-    box.innerHTML = '<p class="muted">No output yet for this agent.</p>';
+    box.innerHTML = '<p class="out-empty">No output yet for this agent.</p>';
     return;
   }
-  box.innerHTML = last.map(m => `<div class="msg ${m.cls}"><span class="meta">${esc(m.label)}</span>${esc(m.text)}</div>`).join('');
-  const pane = document.getElementById('rtab-output');
+  box.innerHTML = last
+    .map((r) => {
+      if (r.cls === "say" || r.cls === "user")
+        return `<div class="out-msg out-${r.cls}"><span class="out-who">${esc(r.who)}</span><span class="out-text">${esc(r.text)}</span></div>`;
+      const ic = r.cls === "err" ? "error" : r.icon || "run";
+      return `<div class="out-row out-${r.cls}">${iconSvg(ic, "out-ic k-" + esc(ic))}<span class="out-label">${esc(r.who)}</span><span class="out-text">${esc(r.text)}</span></div>`;
+    })
+    .join("");
+  const pane = document.getElementById("rtab-output");
   if (pane && !pane.hidden) pane.scrollTop = pane.scrollHeight;
 }
 
-const _renderOutputHooked = true;
-function render() { _renderInner(); try { renderOutput(); } catch (e) { console.error(e); } }
 setupRightTabs();
 setupEditor();
 setupOrg();

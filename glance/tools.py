@@ -8,16 +8,20 @@ ctx: Ctx(session, agent, root, spawn, waiter)
 import difflib
 import fnmatch
 import html
+import http.client
+import ipaddress
 import os
 import pathlib
 import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from glance import agent, classify, deadcode, events, org, providers
@@ -82,8 +86,12 @@ SPECS = [
      "parameters": _obj({"path": S, "old": S, "new": S, "replace_all": {"type": "boolean"}, "reason": S}, ["path", "old", "new"])},
     {"name": "bash", "description": "Run a shell command in the project directory. Commands that cannot be undone "
                                     "(deleting recursively, pushing, sending, powering off) need the user's approval: you are told "
-                                    "when it is given, then run the same command again.",
-     "parameters": _obj({"command": S, "timeout": {"type": "integer", "description": "seconds, default 120, max 600"}}, ["command"])},
+                                    "when it is given, then run the same command again. Such a command needs a reason: one "
+                                    "sentence on what it is for; the user sees it with the request, and without it the "
+                                    "command is refused.",
+     "parameters": _obj({"command": S, "timeout": {"type": "integer", "description": "seconds, default 120, max 600"},
+                         "reason": {"type": "string", "description": "what the command is for; needed when the user "
+                                                                     "has to approve it"}}, ["command"])},
     {"name": "fetch", "description": "Download a web page or file over HTTP(S) and return its text.",
      "parameters": _obj({"url": S}, ["url"])},
     {"name": "plan", "description": "Set or update your plan: the full list of steps with their state. Call it at the start and "
@@ -193,7 +201,9 @@ if shutil.which("mirage-look"):
                   "'remote' = the screen of the machine running the Mirage service (the user allows screen looks once per agent).",
                   "parameters": _obj({"path": S, "screen": {"type": "string", "enum": ["this", "remote"]},
                                       "read": {"type": "boolean"}, "region": {"type": "array", "items": {"type": "integer"},
-                                                                              "description": "x, y, width, height in pixels"}}, [])})
+                                                                              "description": "x, y, width, height in pixels"},
+                                      "reason": {"type": "string", "description": "what you want to see there, for the user's "
+                                                                                  "approval of a screen look"}}, [])})
 SPEC_NAMES = {s["name"] for s in SPECS}
 
 
@@ -294,8 +304,22 @@ class Queued(Exception):
     """The tool needs the user: its request is in the queue, the agent goes on with something else."""
 
 
+REASON_NEEDED = ("a permission request has to say what it is for: the user was not asked and nothing ran. Call again "
+                 "with a reason: one sentence on what this is for and why the user should allow it. glance's tools "
+                 "take it as the `reason` argument, Claude Code's Bash as `description`.")
+
+
+def reason_of(fields):
+    """The agent's own explanation of what a permission request is for, or None."""
+    reason = (fields.get("data") or {}).get("reason")
+    return reason.strip() if isinstance(reason, str) and reason.strip() else None
+
+
 def ask(ctx, kind, fields):
-    """The user's answer to a gate/ask; raises Queued while it is open, ToolError when nobody will answer."""
+    """The user's answer to a gate/ask; raises Queued while it is open, ToolError when nobody will answer.
+    A permission request (kind "gate") without the agent's reason never reaches the user."""
+    if kind == "gate" and not reason_of(fields):
+        raise ToolError(REASON_NEEDED)
     ans = ctx.waiter(kind, fields) if ctx.waiter else {"decision": "deny"}
     if ans.get("queued"):
         raise Queued(queued_text(ans["queued"], ctx.agent == "main"))
@@ -314,6 +338,12 @@ def queued_text(n, main=True):
 
 def clip(text, n):
     return text if len(text) <= n else text[:n] + "\n… (%d more characters)" % (len(text) - n)
+
+
+def gate_fields(request, target, detail, reason, **data):
+    """The event fields of a permission request: target = what, detail = the risk, data.reason = what it is for."""
+    return {"target": target, "detail": detail,
+            "data": dict(data, request=request, reason=clip((reason or "").strip(), 500))}
 
 
 def _need(a, key, msg=None):
@@ -1775,7 +1805,7 @@ def t_bash(ctx, a):
         why, approved, repo_ok = None, True, True
     if why or rule == "ask":
         detail = why or "the user wants to be asked before %s runs" % ", ".join(which)
-        answer = ask(ctx, "gate", {"target": cmd, "detail": detail, "data": {"request": "command", "cwd": str(ctx.root)}})
+        answer = ask(ctx, "gate", gate_fields("command", cmd, detail, a.get("reason"), cwd=str(ctx.root)))
         if answer.get("decision") != "approve":
             return "The user denied this command (%s). Do not try to get around it; ask or continue without it." % detail, True
         approved = bool(why)   # only a one-way command runs outside the sandbox once approved
@@ -1852,18 +1882,104 @@ def t_bash(ctx, a):
     return text, err
 
 
+def local_host(host):
+    """True for this PC or the local network: agents may not reach it (its own server would hand out files)."""
+    name = (host or "").strip("[]").lower()
+    if not name or name == "localhost":
+        return True
+    if name.endswith((".local", ".lan", ".internal", ".ts.net", ".localhost")):
+        return True
+    try:
+        addresses = [ipaddress.ip_address(name)]
+    except ValueError:
+        try:
+            addresses = [ipaddress.ip_address(info[4][0].split("%")[0]) for info in socket.getaddrinfo(name, None)]
+        except (OSError, ValueError, UnicodeError):
+            return False
+    return any(address.is_private or address.is_loopback or address.is_link_local
+               or address.is_reserved or address.is_unspecified
+               or address in ipaddress.ip_network("100.64.0.0/10") for address in addresses)
+
+
+def web_host(url):
+    """The host a URL goes to, refusing the forms parsers disagree about (user@host, backslash)."""
+    head = url.split("?", 1)[0].split("#", 1)[0]
+    if "\\" in head or "@" in head:
+        raise ToolError("URLs with a backslash or user@ are not fetched (parsers disagree on their host)")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ToolError("only http(s) URLs")
+    host = parts.hostname or ""
+    if local_host(host):
+        raise ToolError("%s is this PC or the local network, which agents cannot reach" % (host or "that address"))
+    return host
+
+
+def _check_peer(sock):
+    """Refuse a connection whose peer is this PC, however the name resolved."""
+    address = sock.getpeername()[0]
+    if local_host(address):
+        raise ToolError("%s is this PC or the local network, which agents cannot reach" % address)
+
+
+class _CheckedPeer:
+    """Checks the address it actually connected to, so a name that only resolves to this PC at connect time is refused."""
+
+    def connect(self):
+        super().connect()
+        try:
+            _check_peer(self.sock)
+        except ToolError:
+            self.close()
+            raise
+
+
+class _GuardedHTTPConnection(_CheckedPeer, http.client.HTTPConnection):
+    pass
+
+
+class _GuardedHTTPSConnection(_CheckedPeer, http.client.HTTPSConnection):
+    pass
+
+
+class _GuardedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_GuardedHTTPConnection, req)
+
+
+class _GuardedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_GuardedHTTPSConnection, req)
+
+
+class _NoLocalRedirects(urllib.request.HTTPRedirectHandler):
+    """A public URL must not redirect the agent onto this PC (the glance server serves any file)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = urllib.parse.urlsplit(newurl).hostname or ""
+        if local_host(host):
+            from_host = urllib.parse.urlsplit(req.full_url).hostname or "the address"
+            raise ToolError("%s redirects to %s, this PC or the local network" % (from_host, host or "that address"))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _web_opener():
+    return urllib.request.build_opener(_GuardedHTTPHandler, _GuardedHTTPSHandler, _NoLocalRedirects)
+
+
 def t_fetch(ctx, a):
     def go():
         url = a.get("url") or ""
-        if not re.match(r"^https?://", url):
-            raise ToolError("only http(s) URLs")
+        web_host(url)
         req = urllib.request.Request(url, headers={"User-Agent": "glance/0.1"})
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with _web_opener().open(req, timeout=30) as r:
                 raw = r.read(400_000)
                 ctype = r.headers.get("Content-Type", "")
         except urllib.error.HTTPError as e:
             return "HTTP %d" % e.code, True, {"status": e.code}
+        except ToolError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise ToolError("fetch failed: %s" % getattr(e, "reason", e))
         text = raw.decode(errors="replace")
@@ -1885,8 +2001,9 @@ def t_look(ctx, a):
             raise ToolError("screen is 'this' or 'remote'")
         # a screen shows more than the agent's grants: the user allows it once per agent
         if not ctx.session.meta.get("screen_ok"):
-            ans = ask(ctx, "gate", {"icon": "explore", "target": "screen: " + screen, "data": {"request": "screen"},
-                                    "detail": "wants to look at %s screen" % ("this PC's" if screen == "this" else "the remote machine's")})
+            ans = ask(ctx, "gate", gate_fields("screen", "screen: " + screen,
+                                               "wants to look at %s screen" % ("this PC's" if screen == "this" else "the remote machine's"),
+                                               a.get("reason"), icon="explore"))
             if ans.get("decision") != "approve":
                 raise ToolError("the user did not allow looking at the screen")
             ctx.session.meta["screen_ok"] = True
@@ -2032,8 +2149,8 @@ def t_request_access(ctx, a):
     g = check_grant(ctx.root / os.path.expanduser(path), mode)
     if grant_for(pathlib.Path(g["path"]), ctx.grants(), write=mode == "rw"):
         return "You already have this access to %s." % g["path"], False
-    ans = ask(ctx, "gate", {"icon": "access", "target": g["path"], "detail": clip(reason.strip(), 1000),
-                            "data": {"request": "access", "path": g["path"], "mode": mode}})
+    ans = ask(ctx, "gate", gate_fields("access", g["path"], clip(reason.strip(), 1000), reason,
+                                       icon="access", path=g["path"], mode=mode))
     if ans.get("decision") != "approve":
         return "The user denied access to %s. Do not work around it." % g["path"], True
     return "You now have %s access to %s." % ("read+write" if ans.get("mode") == "rw" else "read-only", g["path"]), False

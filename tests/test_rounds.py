@@ -146,7 +146,7 @@ class RoundsTest(unittest.TestCase):
         self.assertIn("The user says: try the other parser", self.model.seen[3][0])
 
     def test_tasks_finished_by_the_user_end_the_wait(self):
-        for replies in ([Reply("hm")] * 3, [call("bash", command="git push"), call("wait_for_user"), Reply("waiting")]):
+        for replies in ([Reply("hm")] * 3, [call("bash", command="git push", reason="push the fix to the remote"), call("wait_for_user"), Reply("waiting")]):
             s, r = self.start(replies, ["one"])
             self.until(lambda: r.waiting_user, "waiting")
             self.agent.review(s.id, 1, True)
@@ -225,7 +225,7 @@ class RoundsTest(unittest.TestCase):
 
     def test_stopping_at_the_first_request_is_not_accepted(self):
         """It ends its message right after asking: it is sent back to the task that needs no answer before it may wait."""
-        s, r = self.start([call("bash", command="git push"), Reply("I need your approval"),
+        s, r = self.start([call("bash", command="git push", reason="push the fix to the remote"), Reply("I need your approval"),
                            call("write", path="b.txt", content="x"), DONE[2](), Reply("second done"), Reply("nothing left"),
                            DONE[1](), Reply("done")], ["push", "write b.txt"])
         self.until(lambda: r.waiting_user, "waiting")
@@ -237,7 +237,7 @@ class RoundsTest(unittest.TestCase):
     def test_answers_arrive_together(self):
         self.rounds.ANSWER_QUIET = 5
         s, r = self.start([call("ask_user", question="Colour?"), call("ask_user", question="Size?"),
-                           call("bash", command="git push"), call("wait_for_user"), Reply("waiting"), DONE[1](), Reply("done")], ["one"])
+                           call("bash", command="git push", reason="push the fix to the remote"), call("wait_for_user"), Reply("waiting"), DONE[1](), Reply("done")], ["one"])
         self.until(lambda: r.waiting_user, "waiting")
         seen = len(self.model.seen)
         self.assertEqual([n["kind"] for n in self.server.overview()[0]["needs"]], ["ask", "ask", "gate"])
@@ -275,8 +275,8 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual([q["target"] for q in r.open_requests()], ["rm -rf build other", "rm -rf build"])
 
     def test_the_same_request_is_one_card_and_a_no_stays_a_no(self):
-        s, r = self.start([call("bash", command="git push"), call("bash", command="git push"), call("wait_for_user"), Reply("waiting"),
-                           call("bash", command="git push"), DONE[1](), Reply("done")], ["one"])
+        s, r = self.start([call("bash", command="git push", reason="push the fix to the remote"), call("bash", command="git push", reason="push the fix to the remote"), call("wait_for_user"), Reply("waiting"),
+                           call("bash", command="git push", reason="push the fix to the remote"), DONE[1](), Reply("done")], ["one"])
         self.until(lambda: r.waiting_user, "waiting")
         self.reply(s, 1, decision="deny")
         self.finish(s)
@@ -288,7 +288,7 @@ class RoundsTest(unittest.TestCase):
         self.assertIn("nothing is waiting", self.model.seen[1][0])
 
     def test_requests_left_at_the_end_are_withdrawn(self):
-        s, r = self.start([call("bash", command="git push"), DONE[1](), Reply("done without it")], ["one"])
+        s, r = self.start([call("bash", command="git push", reason="push the fix to the remote"), DONE[1](), Reply("done without it")], ["one"])
         self.assertEqual(self.finish(s)["exit"], 0)
         gate = [e for e in s.events if e["kind"] == "gate"][-1]
         self.assertEqual((gate["phase"], gate["data"].get("withdrawn")), ("end", True))

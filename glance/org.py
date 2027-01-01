@@ -1899,7 +1899,7 @@ def reject_task(task_id: str, reasons: list[dict[str, str]] | tuple[dict[str, st
             if rejections >= 3:
                 target["state"] = "blocked"
                 target["agent"] = target.get("builder") or target.get("agent")
-                q = add_question(
+                q = ask(
                     target["project"], by or target.get("builder") or "system",
                     f"Task {target['id']} rejected {rejections} times. Last reasons:\n{target['findings']}",
                     unblock_task=target["id"],

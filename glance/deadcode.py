@@ -1443,7 +1443,7 @@ def _html_check(root, files):
             _add_problem(problems, rel, line, "html-attr-value-double-quotes", "attr", "attribute values must use double quotes", "html")
             break
         # attr-value-not-empty
-        for m in re.finditer(r'\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)\s*=\s*(?:""|'')', text):
+        for m in re.finditer(r'''\s([A-Za-z_:][A-Za-z0-9_:\-\.]*)\s*=\s*(?:""|'')''', text):
             aname = m.group(1).lower()
             # alt="" is allowed for decorative images; value="" may be intentional for buttons/inputs
             if aname in ('alt','value','content','action'):
@@ -2670,6 +2670,27 @@ def _swift_untyped(root, files):
 _CAMEL_RE = re.compile(r'^_?[a-z][a-zA-Z0-9]*$')
 _PASCAL_RE = re.compile(r'^[A-Z][a-zA-Z0-9]*$')
 _CONST_RE = re.compile(r'^[A-Z][A-Z0-9_]*$')
+_SNAKE_RE = re.compile(r'^_*[a-z][a-z0-9_]*$')
+
+
+def _is_snake(name):
+    # PEP 8 style for Python variables, parameters and members
+    return bool(_SNAKE_RE.match(name))
+
+
+def _is_py_const(name):
+    # private module constants keep their leading underscore: `_CACHE`
+    return bool(re.match(r'^_*[A-Z][A-Z0-9_]*$', name))
+
+
+def _is_py_local(name):
+    # Python locals/params/members: snake_case (PEP 8); camelCase is tolerated too
+    return _is_snake(name) or bool(_CAMEL_RE.match(name))
+
+
+def _is_py_global(name):
+    # Python module-level names: snake_case, ALL_CAPS constants or PascalCase classes
+    return _is_snake(name) or _is_py_const(name) or _is_pascal(name)
 
 def _is_camel(name):
     return name == '_' or bool(_CAMEL_RE.match(name))
@@ -2715,18 +2736,16 @@ def _python_naming(root, files):
                 nm = node.target.id
                 if _is_final_annotation(node.annotation):
                     module_consts.add(nm)
-                    if not _is_const_name(nm):
+                    if not _is_py_const(nm):
                         _add_problem(problems, rel, node.lineno, "naming", nm, "constant name must be ALL_CAPS", "naming")
                 else:
                     # module-level annotated variable (not Final) -> global naming
                     if not (nm.startswith('__') and nm.endswith('__')) and nm not in {'__all__','__slots__'}:
                         module_globals.add(nm)
                         if _is_const_name(nm):
-                            # all caps but not Final => treated as constant by convention? prompt says
-                            # "Python module-level names annotated `Final` (typing.Final) or written in all capitals: must match..."
                             module_consts.add(nm)
-                        elif not _is_pascal(nm):
-                            _add_problem(problems, rel, node.lineno, "naming", nm, "global variable must start with a capital letter (PascalCase)", "naming")
+                        elif not _is_py_global(nm):
+                            _add_problem(problems, rel, node.lineno, "naming", nm, "global variable must be snake_case, ALL_CAPS or PascalCase", "naming")
             elif isinstance(node, ast.Assign):
                 names=[]
                 for t in node.targets: _collect_names(t,names)
@@ -2738,11 +2757,8 @@ def _python_naming(root, files):
                     module_assigns[nm] = module_assigns.get(nm, 0) + 1
                     if _is_const_name(nm):
                         module_consts.add(nm)
-                        if not _is_const_name(nm):
-                            _add_problem(problems, rel, node.lineno, "naming", nm, "constant name must be ALL_CAPS", "naming")
-                    else:
-                        if not _is_pascal(nm):
-                            _add_problem(problems, rel, node.lineno, "naming", nm, "global variable must start with a capital letter (PascalCase)", "naming")
+                    elif not _is_py_global(nm):
+                        _add_problem(problems, rel, node.lineno, "naming", nm, "global variable must be snake_case, ALL_CAPS or PascalCase", "naming")
         # reassigned constants
         for nm, count in module_assigns.items():
             if nm in module_consts and count > 1:
@@ -2781,19 +2797,17 @@ def _python_naming(root, files):
             def _func(self, node):
                 # params are local
                 args = node.args
-                for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                params = list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)
+                for arg in params:
                     if arg.arg in {'self', 'cls'}:
                         continue
                     # skip if it's part of override of framework method? hard; but prompt says
                     # "parameters' own names" are checked except overrides of framework methods like Godot _ready(delta)
-                    if not _is_camel(arg.arg):
-                        _add_problem(problems, rel, arg.lineno or node.lineno, "naming", arg.arg, "local variable/parameter must be camelCase starting with a lowercase letter", "naming")
-                if args.vararg and args.vararg.arg not in ('self','cls'):
-                    if not _is_camel(args.vararg.arg):
-                        _add_problem(problems, rel, node.lineno, "naming", args.vararg.arg, "local variable/parameter must be camelCase starting with a lowercase letter", "naming")
-                if args.kwarg and args.kwarg.arg not in ('self','cls'):
-                    if not _is_camel(args.kwarg.arg):
-                        _add_problem(problems, rel, node.lineno, "naming", args.kwarg.arg, "local variable/parameter must be camelCase starting with a lowercase letter", "naming")
+                    if not _is_py_local(arg.arg):
+                        _add_problem(problems, rel, arg.lineno or node.lineno, "naming", arg.arg, "parameter must be snake_case starting with a lowercase letter", "naming")
+                for extra in (args.vararg, args.kwarg):
+                    if extra and extra.arg not in ('self', 'cls') and not _is_py_local(extra.arg):
+                        _add_problem(problems, rel, node.lineno, "naming", extra.arg, "parameter must be snake_case starting with a lowercase letter", "naming")
                 self.func_depth += 1
                 self.generic_visit(node)
                 self.func_depth -= 1
@@ -2803,47 +2817,40 @@ def _python_naming(root, files):
                 self.class_depth -= 1
             def visit_Name(self, node):
                 return
+            def _local_target(self, target, lineno):
+                # locals bound inside functions: snake_case (PEP 8)
+                if self.func_depth <= 0:
+                    return
+                names = []
+                _collect_names(target, names)
+                for nm in names:
+                    if nm == '_' or (nm.startswith('__') and nm.endswith('__')):
+                        continue
+                    if not _is_py_local(nm):
+                        _add_problem(problems, rel, lineno, "naming", nm, "local variable must be snake_case starting with a lowercase letter", "naming")
             def visit_Assign(self, node):
-                # local variables inside functions
-                if self.func_depth > 0:
-                    names=[]
-                    for t in node.targets: _collect_names(t,names)
-                    for nm in names:
-                        if nm == '_' or nm.startswith('__') and nm.endswith('__'):
-                            continue
-                        if not _is_camel(nm):
-                            _add_problem(problems, rel, node.lineno, "naming", nm, "local variable must be camelCase starting with a lowercase letter", "naming")
+                for t in node.targets:
+                    self._local_target(t, node.lineno)
                 self.generic_visit(node)
             def visit_AnnAssign(self, node):
-                if self.func_depth > 0 and isinstance(node.target, ast.Name):
-                    nm=node.target.id
-                    if not (nm.startswith('__') and nm.endswith('__')) and not _is_camel(nm):
-                        _add_problem(problems, rel, node.lineno, "naming", nm, "local variable must be camelCase starting with a lowercase letter", "naming")
+                if isinstance(node.target, ast.Name):
+                    self._local_target(node.target, node.lineno)
                 self.generic_visit(node)
             def visit_For(self, node):
-                if self.func_depth > 0:
-                    names=[]; _collect_names(node.target, names)
-                    for nm in names:
-                        if nm != '_' and not _is_camel(nm):
-                            _add_problem(problems, rel, node.lineno, "naming", nm, "local variable must be camelCase starting with a lowercase letter", "naming")
+                self._local_target(node.target, node.lineno)
                 self.generic_visit(node)
             def visit_AsyncFor(self, node):
                 self.visit_For(node)
             def visit_With(self, node):
-                if self.func_depth > 0:
-                    for item in node.items:
-                        if item.optional_vars:
-                            names=[]; _collect_names(item.optional_vars,names)
-                            for nm in names:
-                                if nm != '_' and not _is_camel(nm):
-                                    _add_problem(problems, rel, node.lineno, "naming", nm, "local variable must be camelCase starting with a lowercase letter", "naming")
+                for item in node.items:
+                    if item.optional_vars:
+                        self._local_target(item.optional_vars, node.lineno)
                 self.generic_visit(node)
             def visit_AsyncWith(self, node):
                 self.visit_With(node)
             def visit_ExceptHandler(self, node):
-                if self.func_depth > 0 and node.name:
-                    if node.name != '_' and not _is_camel(node.name):
-                        _add_problem(problems, rel, node.lineno, "naming", node.name, "local variable must be camelCase starting with a lowercase letter", "naming")
+                if self.func_depth > 0 and node.name and node.name != '_' and not _is_py_local(node.name):
+                    _add_problem(problems, rel, node.lineno, "naming", node.name, "local variable must be snake_case starting with a lowercase letter", "naming")
                 self.generic_visit(node)
             def visit_comprehension(self, node):
                 # handled via generic
@@ -2859,49 +2866,40 @@ def _python_naming(root, files):
             def _comp(self, node):
                 if self.func_depth > 0:
                     for gen in node.generators:
-                        names=[]; _collect_names(gen.target,names)
-                        for nm in names:
-                            if nm != '_' and not _is_camel(nm):
-                                _add_problem(problems, rel, node.lineno, "naming", nm, "local variable must be camelCase starting with a lowercase letter", "naming")
+                        self._local_target(gen.target, node.lineno)
                 self.generic_visit(node)
         Visitor().visit(tree)
         # class/instance member variables (self.x) and class-body vars
+        def _member_bad(nm):
+            if nm.startswith('__') and nm.endswith('__'):
+                return False
+            # class-body constants (ALL_CAPS) and snake_case members are both fine
+            return not (_is_py_local(nm) or _is_const_name(nm))
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 for item in node.body:
+                    targets = []
                     if isinstance(item, ast.Assign):
-                        names=[]
-                        for t in item.targets: _collect_names(t,names)
-                        for nm in names:
-                            if nm.startswith('__') and nm.endswith('__'):
-                                continue
-                            # class member follows local rule too (per prompt)
-                            if _is_const_name(nm):
-                                # could be constant-like; but prompt says "member variables ... follow the local rule too"
-                                _add_problem(problems, rel, item.lineno, "naming", nm, "member variable must be camelCase starting with a lowercase letter", "naming")
-                            elif not _is_camel(nm):
-                                _add_problem(problems, rel, item.lineno, "naming", nm, "member variable must be camelCase starting with a lowercase letter", "naming")
+                        for t in item.targets:
+                            _collect_names(t, targets)
                     elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                        nm=item.target.id
-                        if not (nm.startswith('__') and nm.endswith('__')):
-                            if not _is_camel(nm):
-                                _add_problem(problems, rel, item.lineno, "naming", nm, "member variable must be camelCase starting with a lowercase letter", "naming")
+                        targets = [item.target.id]
+                    for nm in targets:
+                        if _member_bad(nm):
+                            _add_problem(problems, rel, item.lineno, "naming", nm, "member variable must be snake_case starting with a lowercase letter", "naming")
         # self.x assignments inside methods
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.Assign):
-                        for t in sub.targets:
-                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == 'self':
-                                nm = t.attr
-                                if not nm.startswith('__') and not _is_camel(nm):
-                                    _add_problem(problems, rel, sub.lineno, "naming", nm, "member variable must be camelCase starting with a lowercase letter", "naming")
-                    elif isinstance(sub, ast.AnnAssign):
-                        t=sub.target
-                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == 'self':
-                            nm=t.attr
-                            if not nm.startswith('__') and not _is_camel(nm):
-                                _add_problem(problems, rel, sub.lineno, "naming", nm, "member variable must be camelCase starting with a lowercase letter", "naming")
+                        attrs = [t for t in sub.targets if isinstance(t, ast.Attribute)]
+                    elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute):
+                        attrs = [sub.target]
+                    else:
+                        continue
+                    for t in attrs:
+                        if isinstance(t.value, ast.Name) and t.value.id == 'self' and _member_bad(t.attr):
+                            _add_problem(problems, rel, sub.lineno, "naming", t.attr, "member variable must be snake_case starting with a lowercase letter", "naming")
     return problems
 
 def _gdscript_naming(root, files):
@@ -3075,16 +3073,15 @@ def _c_like_naming(root, files, kind):
                 if m and brace_depth == 0:
                     decl, name, rest = m.group(1), m.group(2), m.group(3)
                     if decl == 'const':
-                        if not _is_const_name(name):
-                            # could be arrow function assigned to const? If it's a function, don't flag as constant naming
-                            if not re.search(r'=>|function\b', rest):
-                                _add_problem(problems, rel, i, "naming", name, "constant name must be ALL_CAPS", "naming")
+                        # js uses `const` for every binding, not just constants: camelCase,
+                        # PascalCase and ALL_CAPS are all idiomatic script-level names
+                        if not (_is_camel(name) or _is_const_name(name) or _is_pascal(name)):
+                            _add_problem(problems, rel, i, "naming", name, "module-level const must be camelCase, PascalCase or ALL_CAPS", "naming")
                     else:
-                        # global var
-                        if _is_const_name(name):
-                            _add_problem(problems, rel, i, "naming", name, "global variable must not be ALL_CAPS unless it is a constant", "naming")
-                        elif not _is_pascal(name):
-                            _add_problem(problems, rel, i, "naming", name, "global variable must start with a capital letter (PascalCase)", "naming")
+                        # module-level `let`/`var` in a browser script: camelCase is the
+                        # JS convention; ALL_CAPS or PascalCase are fine too
+                        if not (_is_camel(name) or _is_pascal(name) or _is_const_name(name)):
+                            _add_problem(problems, rel, i, "naming", name, "global variable must be camelCase, PascalCase or ALL_CAPS", "naming")
                 # local declarations
                 if m and brace_depth > 0:
                     decl, name = m.group(1), m.group(2)
@@ -3608,14 +3605,13 @@ def _layout_check(root, files, kind):
                 elif indent_unit[0] == 'space' and '\t' in lead:
                     _add_problem(problems, rel, idx, "layout", "<indent>", "mixed tabs and spaces in indentation", "layout")
                 else:
-                    # check multiple
-                    if indent_unit[0] == 'space':
+                    # check multiple; a hanging indent under an open bracket aligns to the
+                    # bracket, so it is not a multiple of the indent unit by design
+                    continuation = bracket_depth > 0
+                    if indent_unit[0] == 'space' and not continuation:
                         nspaces = len(lead.replace('\t',''))
                         if indent_unit[1] and nspaces % indent_unit[1] != 0:
                             _add_problem(problems, rel, idx, "layout", "<indent>", f"indentation must be a multiple of {indent_unit[1]} spaces", "layout")
-                    elif indent_unit[0] == 'tab':
-                        # tabs only ok
-                        pass
             # brace/indent structure checks
             ml = mlines[idx-1] if idx-1 < len(mlines) else ''
             stripped = ml.strip()
@@ -3646,49 +3642,40 @@ def _layout_check(root, files, kind):
                         # so else/catch/finally after } is also bad per prompt
                         pass
                     if after:
-                        # allow }; }) });
+                        # allow }; }) }); and, in K&R languages, `} else {`
                         if re.match(r'^[\)\];,]+\s*(?://.*)?$', after):
+                            pass
+                        elif kind in KN_R_KINDS and re.match(
+                            r'^(else|catch|finally|while)\b', after
+                        ):
                             pass
                         else:
                             _add_problem(problems, rel, idx, "layout", "}", "code after closing brace must start on a new line", "layout")
 
-            # opening brace on own line for blocks (C-like, not Go/Python/GDScript)
-            if kind in ('js','ts','tsx','c','cpp','csharp','java','rust','kotlin','swift','php'):
-                # detect block opening brace at end of line that is not alone
-                if '{' in stripped:
-                    # is this a block brace? heuristic: if line contains control keywords or function/class decl
-                    is_block = bool(re.search(r'\b(if|else|for|while|do|switch|try|catch|finally|match|namespace|class|struct|enum|impl|trait|interface|fn|func|function|def)\b', stripped))
-                    # also method signatures like "name(...) {"
-                    if not is_block and re.search(r'\)\s*(?::\s*[^{]+)?\s*\{$', stripped):
-                        is_block = True
-                    # also "else {" "try {"
-                    if is_block:
-                        # brace must be alone on its own line
-                        if stripped != '{':
-                            # allow inline object literal? no - object literals are not blocks; but heuristic may misdetect
-                            # exempt if it looks like object/array literal assignment: "= {" or ": {" or "return {"
-                            if re.search(r'(=|:|return|=>|\()\s*\{', stripped) and not re.search(r'\b(if|for|while|switch|catch|function|fn|class|struct|enum|impl|trait|interface)\b', stripped):
-                                # likely object literal - exempt
-                                pass
-                            else:
-                                # check if { is at end and there's other code before it on same line
-                                # "if (x) {" -> bad
-                                # "}{ else {" style not here
-                                # if line ends with { and has other stuff before it
-                                if stripped.endswith('{') and stripped != '{':
-                                    _add_problem(problems, rel, idx, "layout", "{", "block opening brace must be alone on its own line", "layout")
-                # track brace stack for closing alignment
-                # count braces
+            # opening brace on own line for blocks (Allman-style languages only;
+            # js/ts follow K&R, so `if (x) {` is their normal style)
+            if kind in ALLMAN_KINDS and '{' in stripped:
+                is_block = bool(re.search(r'\b(if|else|for|while|do|switch|try|catch|finally|match|namespace|class|struct|enum|impl|trait|interface|fn|func|function|def)\b', stripped))
+                # also method signatures like "name(...) {"
+                if not is_block and re.search(r'\)\s*(?::\s*[^{]+)?\s*\{$', stripped):
+                    is_block = True
+                if is_block and stripped != '{':
+                    # object literals are not blocks: "= {", ": {", "return {", "({"
+                    object_literal = re.search(r'(=|:|return|=>|\()\s*\{', stripped) and not re.search(
+                        r'\b(if|for|while|switch|catch|function|fn|class|struct|enum|impl|trait|interface)\b',
+                        stripped,
+                    )
+                    if not object_literal and stripped.endswith('{'):
+                        _add_problem(problems, rel, idx, "layout", "{", "block opening brace must be alone on its own line", "layout")
+
+            # track brace stack for closing alignment (all brace languages)
+            if kind not in ('python','gdscript','go'):
                 opens = stripped.count('{')
                 closes = stripped.count('}')
-                # adjust for closes that were already popped
-                # This is rough; good enough for basic cases.
-                # push opens
                 for _ in range(opens):
-                    # determine block level; if this is a block opening line, the body should be one level deeper
                     brace_stack.append((cur_level, idx))
-                # we already popped one close above if stripped.startswith('}'); handle others
-                extra_closes = closes - (1 if stripped.startswith('}') and kind not in ('python','gdscript','go') else 0)
+                # one close was already popped above when the line starts with '}'
+                extra_closes = closes - (1 if stripped.startswith('}') else 0)
                 for _ in range(max(0, extra_closes)):
                     if brace_stack: brace_stack.pop()
 
@@ -6607,6 +6594,15 @@ def check(root, paths=None, max_function_lines=None, max_complexity=None, max_ne
     return {"problems": problems, "skipped": sk}
 
 
+def _rule_histogram(problems):
+    counts = {}
+    for p in problems:
+        key = (p.get("kind") or "?", p.get("tool") or "?")
+        counts[key] = counts.get(key, 0) + 1
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ", ".join(f"{kind}/{tool}: {n}" for (kind, tool), n in ordered)
+
+
 def format(result, limit=60):
     problems = result.get("problems") or []
     skipped = result.get("skipped") or []
@@ -6630,6 +6626,7 @@ def format(result, limit=60):
             break
     if len(problems) > limit:
         lines.append(f"... and {len(problems) - limit} more problems")
+        lines.append("by rule: " + _rule_histogram(problems))
     if not problems:
         lines.append("no syntax errors or dead code found")
     for s in skipped:
@@ -6637,6 +6634,11 @@ def format(result, limit=60):
     return "\n".join(lines)
 
 GATE_KINDS = {"test", "rebuild", "run"}
+
+# Languages whose house style is K&R (brace on the same line); the Allman
+# "brace alone on its own line" rule is wrong for them.
+KN_R_KINDS = {"js", "ts", "tsx"}
+ALLMAN_KINDS = {"c", "cpp", "csharp", "java", "rust", "kotlin", "swift", "php"}
 
 def gate_enabled(session_meta, project):
     # either False turns it off

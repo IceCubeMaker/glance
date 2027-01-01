@@ -19,7 +19,7 @@ function requestHtml(n) {
     };
   }
   return {
-    what: `<b>${esc(n.detail || "one-way door")}</b><code>${esc(n.target)}</code>${d.request === "command" ? `<span class="why">runs once, with your full rights</span>` : ""}`,
+    what: `<b>${esc(n.detail || "one-way door")}</b><code>${esc(n.target)}</code>${d.reason ? `<span class="why">for: ${esc(d.reason)}</span>` : ""}${d.request === "command" ? `<span class="why">runs once, with your full rights</span>` : ""}`,
     btns: `<button class="yes" data-d="approve">${iconSvg("done")}Approve</button><button class="no" data-d="deny">${iconSvg("error")}Deny</button>`,
   };
 }
@@ -167,7 +167,7 @@ function settingsHtml(s) {
       <div class="btns"><button type="button" data-cancel>Cancel</button><button class="yes">Save</button></div></form>`
     : `<button class="sched-new">+ Schedule</button>`;
   return `<label class="alone"><input type="checkbox" ${s.no_questions ? "checked" : ""}><span>Never ask me<small>It decides itself. Commands that can't be undone and access it doesn't have are refused.</small></span></label>
-    <div class="tasks-hd">Schedule</div>${rows ? `<ul class="scheds">${rows}</ul>` : ""}${form}`;
+    ${rows ? `<ul class="scheds">${rows}</ul>` : ""}${form}`;
 }
 
 function wireSettings(box, s) {

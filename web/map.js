@@ -728,39 +728,40 @@ function createMap(canvas, hooks) {
     placeCache.clear();
     centreCache.clear();
     const ov = hooks.overlay();
+    overlayTaken = [];
     drawNode(viewRoot(), 0, ov);
     placeLabels();
     if (!scopeRoot) drawDevices();
     else devHits.length = 0;
     drawTrails(ov);
-    drawTalks(ov);
     if (!scopeRoot) drawLinks();
     drawRefs();
+    const cursors = ov.cursors;
+    // agents claim their boxes here, before any bubble or badge is placed, so bubbles, thought
+    // clouds, command slots and file-op badges are all laid out around them
+    const spots = placeAgents(cursors);
+    drawTalks(ov);
     drawTriggers(ov);
     drawFileOps(ov);
     let moving = false;
     let hasActive = false;
-    const cursors = ov.cursors;
     if (cursors)
       for (let ci = 0; ci < cursors.length; ci++) {
         const c = cursors[ci];
+        const spot = spots.get(c.id);
+        if (!spot) continue;
         if (!c.idle) hasActive = true;
-        const n = placeOf(c.path);
-        if (!n) continue;
-        const r = screenRect(n);
-        const at = glide(c.id, n);
+        const { cx, cy, dx, dy, at, arrow, subs, r } = spot;
         if (at.moving) moving = true;
-        let cx = (at.x - cam.x) * cam.k,
-          cy = (at.y - cam.y) * cam.k;
         const tr = at.trail;
         if (tr.length > 1) {
-          let px = (tr[0].x - cam.x) * cam.k,
-            py = (tr[0].y - cam.y) * cam.k;
+          let px = (tr[0].x - cam.x) * cam.k + dx,
+            py = (tr[0].y - cam.y) * cam.k + dy;
           const idleA = c.idle ? 0.6 : 1;
           for (let i = 1; i <= tr.length; i++) {
             const p = i < tr.length ? tr[i] : null;
-            const nx = p ? (p.x - cam.x) * cam.k : cx;
-            const ny = p ? (p.y - cam.y) * cam.k : cy;
+            const nx = p ? (p.x - cam.x) * cam.k + dx : cx;
+            const ny = p ? (p.y - cam.y) * cam.k + dy : cy;
             const f = i / tr.length;
             g.globalAlpha = 0.55 * f * idleA;
             g.beginPath();
@@ -776,14 +777,10 @@ function createMap(canvas, hooks) {
           g.globalAlpha = 1;
           g.lineCap = "butt";
         }
-        if (cx < 0 || cy < 0 || cx > cw || cy > ch) {
-          if (c.idle) continue;
-          const ex = Math.max(24, Math.min(cw - 24, cx)),
-            ey = Math.max(24, Math.min(ch - 24, cy)),
-            ang = Math.atan2(cy - ey, cx - ex);
+        if (arrow) {
           g.save();
-          g.translate(ex, ey);
-          g.rotate(ang);
+          g.translate(arrow[0] + dx, arrow[1] + dy);
+          g.rotate(arrow[2]);
           g.globalAlpha = c.idle ? 0.55 : 1;
           g.beginPath();
           g.moveTo(22, 0);
@@ -793,49 +790,34 @@ function createMap(canvas, hooks) {
           g.fillStyle = c.colour;
           g.fill();
           g.restore();
-          cx = ex;
-          cy = ey;
         }
-        const subs = c.subs;
-        if (subs)
-          for (let si = 0; si < subs.length; si++) {
-            const sb = subs[si];
-            const m = sb.path && placeOf(sb.path);
-            let sx = cx,
-              sy = cy;
-            if (m) {
-              const q = screenRect(m);
-              sx = q[0] + q[2] / 2;
-              sy = q[1] + q[3] / 2;
-            }
-            if (!m || Math.hypot(sx - cx, sy - cy) < 30) {
-              const a = -Math.PI / 4 + (si * Math.PI) / 3.5;
-              sx = cx + 46 * Math.cos(a);
-              sy = cy + 46 * Math.sin(a);
-            }
-            g.globalAlpha = sb.active ? 0.9 : 0.35;
+        const subList = c.subs || [];
+        for (let si = 0; si < subList.length; si++) {
+          const sb = subList[si];
+          const [sx, sy] = subs[si];
+          g.globalAlpha = sb.active ? 0.9 : 0.35;
+          g.beginPath();
+          g.moveTo(cx, cy);
+          g.lineTo(sx, sy);
+          g.strokeStyle = c.colour;
+          g.lineWidth = 1.5;
+          g.setLineDash([4, 4]);
+          g.lineDashOffset = sb.active ? -now / 60 : 0;
+          g.stroke();
+          g.setLineDash([]);
+          g.lineDashOffset = 0;
+          if (sb.role === "review") {
             g.beginPath();
-            g.moveTo(cx, cy);
-            g.lineTo(sx, sy);
-            g.strokeStyle = c.colour;
-            g.lineWidth = 1.5;
-            g.setLineDash([4, 4]);
-            g.lineDashOffset = sb.active ? -now / 60 : 0;
+            g.arc(sx, sy, 14, 0, Math.PI * 2);
             g.stroke();
-            g.setLineDash([]);
-            g.lineDashOffset = 0;
-            if (sb.role === "review") {
-              g.beginPath();
-              g.arc(sx, sy, 14, 0, Math.PI * 2);
-              g.stroke();
-            }
-            g.beginPath();
-            g.arc(sx, sy, 11, 0, Math.PI * 2);
-            g.fillStyle = pal.bg;
-            g.fill();
-            g.stroke();
-            drawIcon(sb.icon || "delegate", sx, sy, 14, c.colour);
           }
+          g.beginPath();
+          g.arc(sx, sy, 11, 0, Math.PI * 2);
+          g.fillStyle = pal.bg;
+          g.fill();
+          g.stroke();
+          drawIcon(sb.icon || "delegate", sx, sy, 14, c.colour);
+        }
         g.globalAlpha = c.idle ? 0.55 : 1;
         if (!c.idle) {
           g.beginPath();
@@ -856,10 +838,11 @@ function createMap(canvas, hooks) {
           g.font = "600 11px system-ui, sans-serif";
           g.textBaseline = "middle";
           const tw = g.measureText(c.label).width + 8;
+          const tag = placeBubble(cx - tw / 2, cy - 38, tw, 16, overlayTaken);
           g.fillStyle = c.colour;
-          g.fillRect(cx - tw / 2, cy - 36, tw, 15);
+          g.fillRect(tag[0], tag[1], tw, 15);
           g.fillStyle = "#140c0a";
-          g.fillText(c.label, cx - tw / 2 + 4, cy - 28);
+          g.fillText(c.label, tag[0] + 4, tag[1] + 8);
         }
         g.globalAlpha = 1;
         if (!c.idle) {
@@ -971,8 +954,9 @@ function createMap(canvas, hooks) {
       g.font = "11px ui-monospace, monospace";
       g.textBaseline = "middle";
       const tw = g.measureText(line + secs).width + 12;
-      const bx = cx + 24,
-        by = cy + 20 + idx * 22;
+      const slot = placeBubble(cx + 24, cy + 20 + idx * 22, tw, 18, overlayTaken),
+        bx = slot[0],
+        by = slot[1];
       g.fillStyle = pal.bg;
       g.fillRect(bx, by, tw, 18);
       g.strokeStyle = k.running ? c.colour : k.ok ? "#a6e3a1" : "#f38ba8";
@@ -1016,10 +1000,15 @@ function createMap(canvas, hooks) {
       w = Math.round(iw * k),
       h = Math.round(ih * k),
       head = 18;
-    let bx = cx - 34 - w,
-      by = cy - (h + head) / 2;
-    bx = Math.max(4, Math.min(bx, cw - w - 4));
-    by = Math.max(4, Math.min(by, ch - h - head - 4));
+    const slot = placeBubble(
+        cx - 34 - w,
+        cy - (h + head) / 2,
+        w,
+        h + head,
+        overlayTaken,
+      ),
+      bx = slot[0],
+      by = slot[1];
     g.strokeStyle = c.colour;
     g.lineWidth = 1.5;
     g.beginPath();
@@ -1065,6 +1054,7 @@ function createMap(canvas, hooks) {
     }
   }
   let labels = [];
+  let overlayTaken = [];
   function boxesHit(a, b) {
     return (
       a[0] < b[0] + b[2] &&
@@ -1072,6 +1062,101 @@ function createMap(canvas, hooks) {
       a[1] < b[1] + b[3] &&
       b[1] < a[1] + a[3]
     );
+  }
+  // every agent icon and every bubble claims a box: later ones pick the nearest free spot,
+  // so two agents on the same file never sit on top of each other
+  const SPOTS = 8;
+  function boxFree(box, taken) {
+    for (let i = 0; i < taken.length; i++)
+      if (boxesHit(box, taken[i])) return false;
+    return true;
+  }
+  function claimBox(box, taken) {
+    if (!boxFree(box, taken)) return null;
+    taken.push(box);
+    return box;
+  }
+  // reserve space for something already drawn (an arc, an icon, a badge) so later placements avoid it
+  function reserveBox(x, y, w, h) {
+    overlayTaken.push([x, y, w, h]);
+  }
+  function fitIn(px, py, w, h) {
+    return [
+      Math.max(2, Math.min(cw - w - 2, px)),
+      Math.max(2, Math.min(ch - h - 2, py)),
+    ];
+  }
+  // near rings stay inside the view; past them a box may sit outside it, where the user can pan
+  const RINGS = 6;
+  // A box of w*h whose preferred top-left is (x, y): there if free, else the nearest free spot,
+  // spiralling outwards until one is found. It never returns an overlapping box, so two agents on
+  // the same file, and every bubble beside them, stay apart however crowded the view gets.
+  function placeBubble(x, y, w, h, taken) {
+    const first = fitIn(x, y, w, h);
+    const here = [first[0], first[1], w, h];
+    if (claimBox(here, taken)) return here;
+    for (let ri = 1; ; ri++) {
+      const rad = 42 * ri;
+      for (let si = 0; si < SPOTS; si++) {
+        const ang = (si * Math.PI * 2) / SPOTS + ri * 0.4;
+        const px = x + rad * Math.cos(ang),
+          py = y + rad * Math.sin(ang);
+        const at = ri <= RINGS ? fitIn(px, py, w, h) : [px, py];
+        const spot = claimBox([at[0], at[1], w, h], taken);
+        if (spot) return spot;
+      }
+    }
+  }
+  // centre a w*h box on (cx, cy)
+  function placeAround(cx, cy, w, h, taken) {
+    return placeBubble(cx - w / 2, cy - h / 2, w, h, taken);
+  }
+  // Resolve every agent circle and sub-agent chip to a screen spot before any of them is painted.
+  // Decor that cannot move (trigger marks, landed file badges) claims its box first; agents then take
+  // the nearest free spot, and bubbles/thoughts/command slots (placeBubble) dodge all of the above.
+  function placeAgents(cursors) {
+    const out = new Map();
+    for (const c of cursors || []) {
+      const n = placeOf(c.path);
+      if (!n) continue;
+      const at = glide(c.id, n);
+      let cx = (at.x - cam.x) * cam.k,
+        cy = (at.y - cam.y) * cam.k;
+      let arrow = null;
+      if (cx < 0 || cy < 0 || cx > cw || cy > ch) {
+        if (c.idle) continue;
+        const ex = Math.max(24, Math.min(cw - 24, cx)),
+          ey = Math.max(24, Math.min(ch - 24, cy));
+        arrow = [ex, ey, Math.atan2(cy - ey, cx - ex)];
+        cx = ex;
+        cy = ey;
+      }
+      const home = placeAround(cx, cy, 44, 44, overlayTaken);
+      const dx = home[0] + 22 - cx,
+        dy = home[1] + 22 - cy;
+      cx += dx;
+      cy += dy;
+      const subs = [];
+      (c.subs || []).forEach((sb, si) => {
+        const m = sb.path && placeOf(sb.path);
+        let sx = cx,
+          sy = cy;
+        if (m) {
+          const q = screenRect(m);
+          sx = q[0] + q[2] / 2;
+          sy = q[1] + q[3] / 2;
+        }
+        if (!m || Math.hypot(sx - cx, sy - cy) < 30) {
+          const a = -Math.PI / 4 + (si * Math.PI) / 3.5;
+          sx = cx + 46 * Math.cos(a);
+          sy = cy + 46 * Math.sin(a);
+        }
+        const box = placeAround(sx, sy, 26, 26, overlayTaken);
+        subs.push([box[0] + 13, box[1] + 13]);
+      });
+      out.set(c.id, { cx, cy, dx, dy, at, arrow, subs, r: screenRect(n) });
+    }
+    return out;
   }
   function placeLabels() {
     const placed = [];
@@ -1489,65 +1574,71 @@ function createMap(canvas, hooks) {
       g.globalAlpha = 1;
     }
   }
-  function drawThought(c, cx, cy) {
-    const text = c.thought.text.replace(/\s+/g, " ").trim();
-    if (!text) return;
-    const maxW = 300,
-      pad = 8,
-      lh = 16,
-      inner = maxW - 2 * pad,
-      MAXL = 6;
-    g.font =
-      (c.thought.kind === "think" ? "italic " : "") +
-      "12px system-ui, sans-serif";
+  // break text into lines no wider than maxW at the current font, at most maxLines; what is cut gets an ellipsis
+  function wrapText(text, maxW, maxLines) {
     const lines = [];
     let line = "",
       cut = false;
     for (const w of text.split(" ")) {
       const t = line ? line + " " + w : w;
-      if (g.measureText(t).width <= inner) {
+      if (g.measureText(t).width <= maxW) {
         line = t;
         continue;
       }
       if (line) lines.push(line);
       line = w;
-      if (lines.length === MAXL) {
+      if (lines.length === maxLines) {
         cut = true;
         break;
       }
     }
     if (!cut && line) lines.push(line);
-    const fit = (s) => {
-      while (s.length > 1 && g.measureText(s).width > inner)
+    const fitted = lines.map((s) => {
+      while (s.length > 1 && g.measureText(s).width > maxW)
         s = s.slice(0, -2) + "…";
       return s;
-    };
-    for (let i = 0; i < lines.length; i++) lines[i] = fit(lines[i]);
-    if (cut) lines[MAXL - 1] = fit(lines[MAXL - 1] + "…");
+    });
+    if (cut) {
+      let tail = fitted[fitted.length - 1];
+      while (tail.length > 1 && g.measureText(tail + "…").width > maxW)
+        tail = tail.slice(0, -2);
+      fitted[fitted.length - 1] = tail + "…";
+    }
+    return fitted;
+  }
+  // a note hanging off something at (ax, ay): wrapped text in a rounded panel with drop dots toward the anchor.
+  // Used for an agent's thought cloud and for the message an agent sends another one.
+  function drawNote(ax, ay, colour, text, italic) {
+    const maxW = 300,
+      pad = 8,
+      lh = 16;
+    g.font = (italic ? "italic " : "") + "12px system-ui, sans-serif";
+    const lines = wrapText(text, maxW - 2 * pad, 6);
+    if (!lines.length) return;
     const bw = Math.min(
         maxW,
         Math.max(...lines.map((l) => g.measureText(l).width)) + 2 * pad,
       ),
       bh = lines.length * lh + 2 * pad - 2;
-    let bx = cx + 24,
-      by = cy - 45 - bh;
-    const above = by >= 4;
-    if (!above) by = cy + 30;
-    bx = Math.max(4, Math.min(bx, cw - bw - 4));
-    by = Math.max(4, Math.min(by, ch - bh - 4));
+    let by = ay - 45 - bh;
+    if (by < 4) by = ay + 30;
+    const spot = placeBubble(ax + 24, by, bw, bh, overlayTaken);
+    const bx = spot[0];
+    by = spot[1];
+    const above = by + bh <= ay;
     g.fillStyle = pal.panel;
-    g.strokeStyle = c.colour;
+    g.strokeStyle = colour;
     g.lineWidth = 1.5;
-    const tx = Math.max(bx + 14, Math.min(cx, bx + bw - 14)),
+    const tx = Math.max(bx + 14, Math.min(ax, bx + bw - 14)),
       ty = above ? by + bh : by;
-    const d = Math.hypot(tx - cx, ty - cy) || 1;
+    const d = Math.hypot(tx - ax, ty - ay) || 1;
     [
       [0.0, 3],
       [0.4, 4.5],
     ].forEach(([f, rad]) => {
       const t = (20 + f * Math.max(0, d - 34)) / d;
       g.beginPath();
-      g.arc(cx + (tx - cx) * t, cy + (ty - cy) * t, rad, 0, Math.PI * 2);
+      g.arc(ax + (tx - ax) * t, ay + (ty - ay) * t, rad, 0, Math.PI * 2);
       g.fill();
       g.stroke();
     });
@@ -1556,8 +1647,14 @@ function createMap(canvas, hooks) {
     g.fill();
     g.stroke();
     g.fillStyle = pal.fg;
+    g.textAlign = "start";
     g.textBaseline = "top";
     lines.forEach((l, i) => g.fillText(l, bx + pad, by + pad + i * lh));
+  }
+  function drawThought(c, cx, cy) {
+    const text = c.thought.text.replace(/\s+/g, " ").trim();
+    if (!text) return;
+    drawNote(cx, cy, c.colour, text, c.thought.kind === "think");
   }
   function drawTalks(ov) {
     const t = performance.now() / 1000;
@@ -1598,6 +1695,18 @@ function createMap(canvas, hooks) {
         16,
         k.pending ? k.colour : k.granted ? "#a6e3a1" : "#f38ba8",
       );
+      reserveBox(cx - 13, cy - 13, 26, 26);
+      // zoomed in far enough that the two agents are well apart: spell the message out, the
+      // same way a thought cloud opens up when its agent's box is big enough
+      const spread = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (k.text && spread >= 240)
+        drawNote(
+          cx,
+          cy,
+          k.colour,
+          `${k.fromTitle || "agent"} → ${k.toTitle || "agent"}: ${k.text.replace(/\s+/g, " ").trim()}`,
+          false,
+        );
       g.globalAlpha = 1;
     }
     if ((ov.talks || []).some((k) => k.pending))
@@ -1808,11 +1917,13 @@ function createMap(canvas, hooks) {
       g.lineWidth = 1.5;
       g.stroke();
       drawIcon("trigger", a[0] - 10, a[1] - 10, 11, w.colour);
+      reserveBox(a[0] - 19, a[1] - 19, 18, 18);
       if (b && Math.hypot(b[0] - a[0], b[1] - a[1]) > 90) {
         g.font = "10px ui-monospace, monospace";
         g.textBaseline = "middle";
         g.fillStyle = w.colour;
         g.fillText(w.signal, a[0] + 2, a[1] - 10);
+        reserveBox(a[0] + 2, a[1] - 16, g.measureText(w.signal).width, 12);
       }
       g.globalAlpha = 1;
     }
@@ -2022,6 +2133,7 @@ function createMap(canvas, hooks) {
           14,
           o.colour,
         );
+        reserveBox(bx - 11, by - 11, 22, 22);
       }
       g.globalAlpha = 1;
     }
@@ -2454,6 +2566,7 @@ function createMap(canvas, hooks) {
       return n;
     },
     selected: () => sel,
+    overlayBoxes: () => overlayTaken.map((b) => b.slice()),
     nodeOf: (path) => nodes.get(path),
     rectOf: (path) => {
       const n = nodes.get(path);

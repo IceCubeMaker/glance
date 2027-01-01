@@ -355,25 +355,27 @@ class DeadCode(unittest.TestCase):
     # --- naming ---
 
     def test_python_naming_local_bad_and_good(self):
+        # PEP 8 is snake_case for Python locals; camelCase is tolerated, names like Bad_Name are not
         self.w("a.py", "def foo() -> int:\n    Bad_Name = 1\n    return Bad_Name\n")
         r = deadcode.check(self.root)
         self.assertTrue(any(p["kind"] == "naming" and p["name"] == "Bad_Name" for p in r["problems"]), r)
-        self.w("b.py", "def foo() -> int:\n    goodName = 1\n    return goodName\n")
+        self.w("b.py", "def foo() -> int:\n    good_name = 1\n    return good_name\n")
         r2 = deadcode.check(self.root)
         self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "naming" for p in r2["problems"]), r2)
 
     def test_python_global_and_constant_naming(self):
-        self.w("a.py", "bad_global: int = 1\n")
+        # module-level Python names follow PEP 8: snake_case, ALL_CAPS constants, PascalCase classes
+        self.w("a.py", "Bad_Global: int = 1\n")
         r = deadcode.check(self.root)
-        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "bad_global" for p in r["problems"]), r)
-        self.w("b.py", "GoodGlobal: int = 1\nMAX_SIZE: int = 1\n")
+        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "Bad_Global" for p in r["problems"]), r)
+        self.w("b.py", "GoodGlobal: int = 1\nMAX_SIZE: int = 1\nbad_global: int = 2\n")
         r2 = deadcode.check(self.root)
         self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "naming" for p in r2["problems"]), r2)
 
     def test_python_member_self_bad(self):
-        self.w("a.py", "class C:\n    def __init__(self) -> None:\n        self.max_size = 1\n")
+        self.w("a.py", "class C:\n    def __init__(self) -> None:\n        self.MaxSize = 1\n")
         r = deadcode.check(self.root)
-        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "max_size" for p in r["problems"]), r)
+        self.assertTrue(any(p["kind"] == "naming" and p["name"] == "MaxSize" for p in r["problems"]), r)
 
     def test_python_reassigned_constant_fails(self):
         self.w("a.py", "MAX_SIZE: int = 1\nMAX_SIZE = 2\n")
@@ -445,6 +447,49 @@ class DeadCode(unittest.TestCase):
         self.w("b.py", "def f(a: int, b: int) -> int:\n    return a + b\n")
         r2 = deadcode.check(self.root)
         self.assertFalse(any(p["file"] == "b.py" and p["kind"] == "layout" and "comma" in p["what"] for p in r2["problems"]), r2)
+
+    def test_hanging_indent_in_call_is_not_bad_indent(self):
+        # continuation lines under an open bracket line up with the bracket, not with a multiple of 4
+        self.w(
+            "a.py",
+            "def f() -> int:\n"
+            "    return max(\n"
+            "        1,\n"
+            "        2,\n"
+            "    )\n",
+        )
+        r = deadcode.check(self.root)
+        self.assertFalse(
+            [p for p in r["problems"] if p["file"] == "a.py" and "multiple of" in p["what"]],
+            r,
+        )
+
+    def test_bad_indent_outside_brackets_still_reported(self):
+        self.w("a.py", "def f() -> int:\n   x: int = 1\n   return x\n")
+        r = deadcode.check(self.root)
+        self.assertTrue(
+            [p for p in r["problems"] if p["file"] == "a.py" and "multiple of" in p["what"]],
+            r,
+        )
+
+    def test_js_knr_brace_and_camel_case_module_var(self):
+        # js house style is K&R: the brace on the `if` line is not a layout problem
+        self.w(
+            "a.js",
+            "const readText = 1;\n"
+            "let lastSeen = 2;\n"
+            "function f(x) {\n"
+            "  if (x) {\n"
+            "    return readText + lastSeen;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n",
+        )
+        r = deadcode.check(self.root)
+        self.assertFalse(
+            [p for p in r["problems"] if p["file"] == "a.js" and p["kind"] in ("layout", "naming")],
+            r,
+        )
 
 
 class GodotGuardrails(unittest.TestCase):
@@ -1726,6 +1771,14 @@ class HtmlGuardrails(unittest.TestCase):
     def test_html_void_self_closed_ok(self):
         self.w("a.html", self.base("<br>"))
         self.assertFalse(self.kinds("html-empty-tag-not-self-closed", file="a.html"))
+
+    def test_html_attr_value_not_empty_ok_for_filled_attrs(self):
+        self.w("a.html", self.base())
+        self.assertFalse(self.kinds("html-attr-value-not-empty", file="a.html"))
+
+    def test_html_attr_value_not_empty_bad(self):
+        self.w("a.html", self.base('<div id="">x</div>'))
+        self.assertTrue(self.kinds("html-attr-value-not-empty", name="id", file="a.html"))
 
 
 class JsTsGuardrails(unittest.TestCase):
