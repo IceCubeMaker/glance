@@ -1,47 +1,187 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#1a110f">
-<title>glance</title>
-<link rel="manifest" href="/web/manifest.webmanifest">
-<link rel="icon" href="/web/icon-192.png" type="image/png">
-<link rel="apple-touch-icon" href="/web/icon-apple-180.png">
-<link rel="stylesheet" href="/web/style.css">
-</head>
-<body>
-<div id="app">
-<aside id="agents">
-  <div class="ahd"><b>Agents</b><button id="new" title="start a new agent">+ New</button></div>
-  <section id="needs" hidden><div class="ph"></div><ul></ul></section>
-  <ul id="agent-list"></ul>
-</aside>
-<header id="top">
-  <button id="menu" title="agents" aria-label="agents">☰<span id="menu-badge" hidden></span></button>
-  <div id="status" title="what the agent is doing now"></div>
-  <div id="who"></div>
-  <form id="sayform" hidden><input id="say" placeholder="tell the agent…" autocomplete="off"><label class="astask"
-    title="on: it becomes a task the agent keeps working on until it is done (you review it). Off: it just runs it once and stops, no task"><input
-    type="checkbox" id="astask" checked> as a task</label></form>
-  <button id="stop" hidden title="stop the agent">Stop</button>
-  <button id="org-top" title="organisation">Org</button>
-  <div id="legend"></div>
-</header>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#211a19" />
+    <title>glance</title>
+    <link rel="manifest" href="/web/manifest.webmanifest" />
+    <link rel="icon" href="/web/icon-192.png" type="image/png" />
+    <link rel="apple-touch-icon" href="/web/icon-apple-180.png" />
+    <link rel="stylesheet" href="/web/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="agents">
+        <div class="ahd">
+          <b>Agents</b><button id="new" title="start a new agent">+ New</button>
+        </div>
+        <section id="needs" hidden>
+          <div class="ph"></div>
+          <ul></ul>
+        </section>
+        <ul id="agent-list"></ul>
+      </aside>
+      <header id="top">
+        <button id="menu" title="agents" aria-label="agents">
+          ☰<span id="menu-badge" hidden></span>
+        </button>
+        <div id="brand" aria-label="glance">glance</div>
+        <div id="project-switch-wrap">
+          <button
+            id="project-switch"
+            type="button"
+            aria-haspopup="true"
+            aria-expanded="false"
+            title="Switch project"
+          >
+            <svg class="ic pj-folder-ic" viewBox="0 0 24 24" aria-hidden="true">
+              <use href="#i-folder"></use>
+            </svg>
+            <span id="project-switch-name">Everything</span>
+            <svg class="ic pj-caret" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 9.5l6 6 6-6" />
+            </svg>
+          </button>
+          <div id="project-menu" role="menu" hidden>
+            <div class="pm-root" id="pm-root"></div>
+            <div class="pm-projects" id="pm-projects"></div>
+            <button
+              type="button"
+              class="pm-item pm-new"
+              id="pm-new"
+              role="menuitem"
+            >
+              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
+                <use href="#i-folder"></use>
+              </svg>
+              <span>New project…</span>
+            </button>
+            <div class="pm-sep"></div>
+            <button
+              type="button"
+              class="pm-item pm-arch"
+              id="pm-archived"
+              role="menuitemcheckbox"
+              aria-checked="false"
+            >
+              <span class="pm-box" id="pm-arch-box" aria-hidden="true"></span>
+              <span class="pm-arch-text"
+                >Archived agents (<span id="pm-arch-count">0</span>)</span
+              >
+            </button>
+          </div>
+        </div>
+        <div id="status" title="what the agent is doing now"></div>
+        <div id="who"></div>
+        <form id="sayform" hidden>
+          <input
+            id="say"
+            placeholder="tell the agent…"
+            autocomplete="off"
+          /><label
+            class="astask"
+            title="on: it becomes a task the agent keeps working on until it is done (you review it). Off: it just runs it once and stops, no task"
+            ><input type="checkbox" id="astask" checked /> as a task</label
+          >
+        </form>
+        <button id="stop" hidden title="stop the agent">Stop</button>
+        <button id="org-top" title="organisation">Org</button>
+        <div id="legend"></div>
+      </header>
 
-<main>
-  <section id="map-wrap">
-    <canvas id="map" tabindex="0"></canvas>
-    <div id="map-tools">
-      <button id="map-all" title="everything: devices, this PC, servers and GitHub repos">Everything</button>
-      <button id="map-fit" title="the whole PC">Whole PC</button>
-      <button id="dock-toggle" title="servers, devices on the network, Bluetooth, USB and GitHub repos">Devices</button>
-      <button id="map-agent" title="the selected agent's folder">Agent</button>
-      <button id="map-org" title="organisation">Org</button>
-      <button id="map-in" title="zoom in">+</button><button id="map-out" title="zoom out">−</button>
+      <main>
+        <section id="map-wrap">
+          <canvas id="map" tabindex="0"></canvas>
+          <div id="map-tools">
+            <button id="map-project" title="the selected project folder">
+              Project
+            </button>
+            <button
+              id="map-all"
+              title="everything: devices, this PC, servers and GitHub repos"
+            >
+              Everything
+            </button>
+            <button id="map-fit" title="the whole PC">Whole PC</button>
+            <button
+              id="dock-toggle"
+              title="servers, devices on the network, Bluetooth, USB and GitHub repos"
+            >
+              Devices
+            </button>
+            <button id="map-agent" title="the selected agent's folder">
+              Agent
+            </button>
+            <button id="map-org" title="organisation">Org</button>
+            <button id="map-in" title="zoom in">+</button
+            ><button id="map-out" title="zoom out">−</button>
+          </div>
+          <div id="map-hint">
+            <span class="desk"
+              >W A S D move · Q / E zoom · scroll to zoom · drag to move ·
+              double-click a folder · click to select</span
+            ><span class="touch"
+              >drag to move · pinch to zoom · tap to select · double-tap a
+              folder</span
+            >
+          </div>
+
+          <div id="dock" hidden></div>
+          <div id="selpanel" hidden></div>
+          <div id="map-start" hidden></div>
+          <div id="flash" hidden></div>
+        </section>
+        <section id="chat-dock" hidden aria-label="Agent chat">
+          <div id="dock-head">
+            <button
+              id="dock-back"
+              type="button"
+              hidden
+              aria-label="Back to chat"
+            >
+              Back
+            </button>
+            <span id="dock-dot" aria-hidden="true"></span>
+            <span id="dock-title">Chat</span>
+            <span id="dock-status"></span>
+            <span class="dock-spacer"></span>
+            <button id="dock-stop" type="button" hidden>Stop</button>
+            <button id="dock-activity" type="button">Activity</button>
+            <button id="dock-details" type="button">Details</button>
+            <button id="dock-close" type="button" aria-label="Close chat">
+              Close
+            </button>
+          </div>
+          <div id="chat-view">
+            <div id="chat-log" data-text-clip-ok></div>
+            <div id="chat-requests"></div>
+            <div id="chat-empty" hidden>Select an agent to chat with it.</div>
+          </div>
+          <div id="file-view" hidden></div>
+          <div id="chat-input-slot"></div>
+        </section>
+        <button id="chat-reopen" type="button" hidden aria-label="Open chat">
+          Chat
+        </button>
+        <aside id="plan-wrap">
+          <div class="sheet-bar">
+            <span>Agent</span>
+            <button
+              id="agent-sheet-close"
+              type="button"
+              aria-label="Close agent panel"
+            >
+              ✕
+            </button>
+          </div>
+          <div id="agent-panel" hidden data-text-clip-ok></div>
+          <svg id="plan"></svg>
+        </aside>
+        <section id="tiles"></section>
+      </main>
     </div>
-    <div id="map-hint"><span class="desk">W A S D move · Q / E zoom · scroll to zoom · drag to move · double-click a folder · click to select</span><span class="touch">drag to move · pinch to zoom · tap to select · double-tap a folder</span></div>
-
     <div id="org" hidden>
       <div class="org-close" title="close organisation view">×</div>
       <div class="org-cols">
@@ -59,35 +199,115 @@
         </div>
       </div>
     </div>
-
-    <div id="dock" hidden></div>
-    <div id="selpanel" hidden></div>
-    <div id="map-start" hidden></div>
-    <div id="flash" hidden></div>
-  </section>
-  <aside id="plan-wrap"><div id="agent-panel" hidden></div><svg id="plan"></svg></aside>
-  <section id="tiles"></section>
-</main>
-</div>
-<dialog id="newdlg">
-  <form id="newform" method="dialog">
-    <h2>New agent</h2>
-    <p class="hint">It starts with no access. Next you give it files and folders on the map, then its task.</p>
-    <label>Name <input name="title" placeholder="optional, e.g. docs writer" autocomplete="off"></label>
-    <label>Identity <textarea name="identity" rows="3" placeholder="optional: who it is and what it is for (editable later)"></textarea></label>
-    <div class="models" id="new-models"></div>
-    <p class="err" hidden></p>
-    <div class="btns"><button value="cancel" formnovalidate>Cancel</button><button class="yes" id="go" value="go">Create agent</button></div>
-  </form>
-</dialog>
-<div id="attention" hidden></div>
-<aside id="drawer" hidden></aside>
-<!--BOOT-->
-<script src="/web/icons.js"></script>
-<script src="/web/model3d.js"></script>
-<script src="/web/preview.js"></script>
-<script src="/web/map.js"></script>
-<script src="/web/needs.js"></script>
-<script src="/web/app.js"></script>
-</body>
+    <dialog id="newdlg">
+      <form id="newform" method="dialog">
+        <h2>New agent</h2>
+        <p class="hint">
+          It starts with no access. Next you give it files and folders on the
+          map, then its task.
+        </p>
+        <div class="new-proj-row" id="new-project-row" hidden>
+          <span class="new-proj-k">Project</span>
+          <span class="new-proj-v" id="new-project-text"></span>
+        </div>
+        <label
+          >Name
+          <input
+            name="title"
+            placeholder="optional, e.g. docs writer"
+            autocomplete="off"
+        /></label>
+        <label
+          >Identity
+          <textarea
+            name="identity"
+            rows="3"
+            placeholder="optional: who it is and what it is for (editable later)"
+          ></textarea>
+        </label>
+        <div class="models" id="new-models"></div>
+        <p class="err" hidden></p>
+        <div class="btns">
+          <button value="cancel" formnovalidate>Cancel</button
+          ><button class="yes" id="go" value="go">Create agent</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="projectdlg">
+      <form id="projectform" method="dialog">
+        <h2>New project</h2>
+        <p class="hint">
+          Pick a folder on this PC. Agents in the project can read and write
+          inside that folder. Empty folders work.
+        </p>
+        <label class="pj-name-field"
+          >Name
+          <input
+            id="proj-name"
+            name="name"
+            autocomplete="off"
+            placeholder="project name"
+        /></label>
+        <div class="pj-path-row">
+          <input
+            id="pick-path"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="/absolute/path/to/folder"
+            aria-label="Folder path"
+          />
+          <button type="button" id="pick-go" title="Load this folder">
+            Go
+          </button>
+        </div>
+        <div class="pick-bar">
+          <button
+            type="button"
+            id="pick-up"
+            class="pick-mini"
+            title="Up one level"
+          >
+            ↑ Up
+          </button>
+          <label class="pick-hidden"
+            ><input type="checkbox" id="pick-hidden" /> show hidden</label
+          >
+          <div class="pick-shortcuts" id="pick-shortcuts"></div>
+        </div>
+        <div
+          class="pick-list"
+          id="pick-list"
+          role="listbox"
+          aria-label="Folders"
+        ></div>
+        <div class="pick-selected">
+          <span class="pick-sel-k">Selected</span>
+          <code id="pick-selected-path">none yet</code>
+          <button type="button" class="pick-choose" id="pick-choose-current">
+            Choose this folder
+          </button>
+        </div>
+        <p class="err" id="proj-err" hidden></p>
+        <div class="btns">
+          <button type="button" class="pj-browse" id="proj-browse">
+            Browse Everything
+          </button>
+          <span class="pj-btn-spacer"></span>
+          <button type="button" id="proj-cancel">Cancel</button>
+          <button class="yes" id="proj-create" value="create">
+            Create project
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <div id="attention" hidden></div>
+    <aside id="drawer" hidden></aside>
+    <!--BOOT-->
+    <script src="/web/icons.js"></script>
+    <script src="/web/model3d.js"></script>
+    <script src="/web/preview.js"></script>
+    <script src="/web/map.js"></script>
+    <script src="/web/needs.js"></script>
+    <script src="/web/app.js"></script>
+  </body>
 </html>

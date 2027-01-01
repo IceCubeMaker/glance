@@ -551,7 +551,7 @@ class AgentLoop(unittest.TestCase):
         from glance import providers, server
         from http.server import ThreadingHTTPServer
         from glance import agent as _agent
-        f = self.root / "notes.md"
+        f = self.root / "notes.txt"
         prov_script = [call("tasks", number=1, state="doing"),
                        call("plan", steps=[{"text": "write the notes", "state": "doing"}, {"text": "check them", "state": "todo"}]),
                        call("write", path=str(f), content="# notes\nhello\n"),

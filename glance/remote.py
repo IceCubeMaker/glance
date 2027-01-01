@@ -9,15 +9,9 @@ import time
 from glance import events, tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-
-
-def _reach_state():
-    try:
-        return _reach_state.lock, _reach_state.cache
-    except AttributeError:
-        _reach_state.lock = threading.Lock()
-        _reach_state.cache = {}
-        return _reach_state.lock, _reach_state.cache
+_REACH_LOCK = threading.Lock()
+_REACH_CACHE: dict[str, tuple[float, bool]] = {}
+_reach_cache = _REACH_CACHE
 
 
 class RemoteError(Exception):
@@ -33,8 +27,7 @@ def _ssh_dir():
     try:
         os.chmod(d, 0o700)
     except OSError as e:
-        msg = f"[remote] chmod failed: {e}"
-        print(msg, flush=True)
+        print(f"[remote] chmod failed: {e}", flush=True)
     return d
 
 
@@ -70,20 +63,18 @@ def run_python(host, program, timeout=8):
 def reachable(host, timeout=6):
     """Check if host is reachable over ssh, cached 60s per host."""
     now = time.monotonic()
-    lock, cache = _reach_state()
-    with lock:
-        cached = cache.get(host)
+    with _REACH_LOCK:
+        cached = _REACH_CACHE.get(host)
         if cached and (now - cached[0]) < 60:
             return cached[1]
     ok = False
     try:
-        cmd = ssh_base(host) + ["true"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(ssh_base(host) + ["true"], capture_output=True, text=True, timeout=timeout)
         ok = r.returncode == 0
     except Exception:
         ok = False
-    with lock:
-        cache[host] = (now, ok)
+    with _REACH_LOCK:
+        _REACH_CACHE[host] = (now, ok)
     return ok
 
 

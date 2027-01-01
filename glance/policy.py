@@ -1,11 +1,6 @@
-"""Config governance: hash-pinned files and tiered path permissions.
-
-Deterministic, executable checks (no LLM judgment).
-"""
 from __future__ import annotations
 
 import hashlib
-import json
 import pathlib
 from typing import Any
 
@@ -15,8 +10,11 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def sha256_file(path: str | pathlib.Path) -> str:
-    p = pathlib.Path(path)
-    return sha256_bytes(p.read_bytes())
+    return sha256_bytes(pathlib.Path(path).read_bytes())
+
+
+def _norm(path: str) -> str:
+    return path.replace("\\", "/")
 
 
 def build_lock(files: list[str | pathlib.Path], root: str | pathlib.Path | None = None) -> dict[str, Any]:
@@ -45,12 +43,9 @@ def verify_lock(lock: dict[str, Any], root: str | pathlib.Path | None = None) ->
     return problems
 
 
-# Tiered permissions: simple glob-free prefix rules for deterministic enforcement.
-# Example rules: {"allow": ["src/**"], "deny": ["tests/**", ".harness/**"]}
-
 def _match(rule: str, rel: str) -> bool:
-    r = rule.replace("\\", "/").rstrip("/")
-    p = rel.replace("\\", "/")
+    r = _norm(rule).rstrip("/")
+    p = _norm(rel)
     if r.endswith("/**"):
         base = r[:-3]
         return p == base or p.startswith(base + "/")
@@ -61,8 +56,7 @@ def _match(rule: str, rel: str) -> bool:
 
 
 def check_permission(rel_path: str, rules: dict[str, Any]) -> tuple[bool, str]:
-    """Return (allowed, reason). Deny wins."""
-    rel = rel_path.replace("\\", "/")
+    rel = _norm(rel_path)
     for rule in rules.get("deny", []) or []:
         if _match(rule, rel):
             return False, f"denied by rule {rule!r}"
@@ -76,15 +70,10 @@ def check_permission(rel_path: str, rules: dict[str, Any]) -> tuple[bool, str]:
 
 
 def check_import_layers(imports: list[dict[str, str]], rules: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Check imports against layer rules.
-
-    imports: [{"file": "src/a.py", "imports": "src.b"}]
-    rules: [{"from": "src/ui/**", "deny_import": "src/db/**", "what": "ui may not import db"}]
-    """
     problems = []
     for item in imports:
-        src = (item.get("file") or "").replace("\\", "/")
-        target = (item.get("imports") or "").replace("\\", "/")
+        src = _norm(item.get("file") or "")
+        target = _norm(item.get("imports") or "")
         for rule in rules:
             if _match(rule.get("from", ""), src) and _match(rule.get("deny_import", ""), target):
                 problems.append({"kind": "layer-violation", "file": src, "imports": target, "what": rule.get("what", "forbidden import")})

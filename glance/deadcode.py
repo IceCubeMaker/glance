@@ -1508,6 +1508,15 @@ def _html_check(root, files):
                 _add_problem(problems, rel, i, "ui-no-inline-style-prop", "style={{}}", "do not use inline style={{}} props; use classes/tokens", "ui")
             if re.search(r'\b(?:grid-cols|flex)-\[[^\]]+\]', raw):
                 _add_problem(problems, rel, i, "ui-no-arbitrary-layout", "grid/flex-[...]", "avoid arbitrary numbers in grid/flex utility values; use scale tokens", "ui")
+            # button with no obvious action
+            mbtn = re.search(r'<\s*button\b([^>]*)>', raw, re.IGNORECASE)
+            if mbtn:
+                attrs = mbtn.group(1) or ''
+                has_action = re.search(r"\b(onclick|on:click|@click|v-on:click|hx-|ng-click|\(click\)|onPress|onSubmit|formaction)\s*=", attrs, re.IGNORECASE)
+                is_submit = re.search(r"\btype\s*=\s*['\"]submit['\"]", attrs, re.IGNORECASE)
+                is_disabled = re.search(r"\bdisabled\b", attrs, re.IGNORECASE)
+                if not has_action and not is_submit and not is_disabled:
+                    _add_problem(problems, rel, i, "ui-button-no-action", "<button>", "button has no obvious handler/action (onclick/@click/onPress/type=submit etc.)", "ui")
             # size-* for square elements (Tailwind): w-N h-N same
             wm = re.search(r'\bw-(\d+)\b', raw)
             hm = re.search(r'\bh-(\d+)\b', raw)

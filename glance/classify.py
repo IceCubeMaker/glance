@@ -48,11 +48,14 @@ ONE_WAY = [
     (r"^git reset\s(.*\s)?--hard" + END, "discards work"),
     (r"^git clean" + END, "deletes untracked files"),
     (r"^git branch\s(.*\s)?(-D|--delete --force)" + END, "deletes a branch"),
+    (r"^git add\s+(-A|--all|\.)(\s|$)", "stages everything (use named files)"),
+    (r"^git commit\b.*\s-[a-zA-Z]*a", "commits all tracked changes (use named files)"),
     (r"^git checkout\s(.*\s)?(--|\.)" + END, "discards changes"),
     (r"^git restore(?!.*--staged)" + END, "discards changes"),
     (r"^git stash (drop|clear)" + END, "deletes stashed work"),
     (r"^nix-collect-garbage" + END + r"|^nix store gc" + END + r"|^nix-store --gc" + END, "deletes generations"),
-    (r"^(shutdown|poweroff|reboot|halt)" + END + r"|^systemctl (poweroff|reboot|suspend|hibernate|halt)" + END, "powers off"),
+    (r"^(shutdown|poweroff|reboot|halt)" + END + r"|^systemctl (poweroff|reboot|suspend|hibernate|halt|hybrid-sleep|kexec)" + END + r"|^loginctl (poweroff|reboot|halt|suspend|hibernate|hybrid-sleep)" + END + r"|^rtcwake" + END, "powers off"),
+    (r"^(pkill|killall|xkill)" + END + r"|^kill(\s|$)|^systemctl\b.*\b(kill|stop)" + END, "stops/kills a process"),
     (r"^(dd|mkfs\S*|wipefs|parted|fdisk|sgdisk)" + END, "writes a disk"),
     (r"^(docker|podman) (rm|rmi|volume rm|system prune|image prune|container prune)" + END, "deletes containers/images"),
     (r"^(mail|sendmail|mutt|matrix-commander)" + END, "sends a message"),
@@ -287,6 +290,17 @@ def one_way(cmd):
             if any(re.search(pat, v) for v in _variants(seg)):
                 return why
     return None
+
+
+def one_way_hits(cmd):
+    """Every (segment, reason) one-way match in command order; one reason per segment, first rule wins."""
+    hits = []
+    for seg in segments(cmd):
+        for pat, why in ONE_WAY:
+            if any(re.search(pat, v) for v in _variants(seg)):
+                hits.append((seg, why))
+                break
+    return hits
 
 
 def classify_tool(name, args=None, exists=None):

@@ -32,7 +32,9 @@ class Triggers(unittest.TestCase):
     def touch(self, p, text="x"):
         p.write_text(text)
         st = p.stat()
-        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))   # surely a new mtime
+        ns = max(st.st_mtime_ns, getattr(self, "_touch_ns", 0)) + 10_000_000_000
+        self._touch_ns = ns
+        os.utime(p, ns=(st.st_atime_ns, ns))   # surely a new, monotonic mtime
 
     def tick(self, sessions=None, now=None):
         self.T.tick(sessions or [self.s], self.start, now=now)

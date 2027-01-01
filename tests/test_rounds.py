@@ -332,8 +332,8 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(end["exit"], 0)
         self.assertEqual(s.meta["gates"], ["test -f ok.txt"])   # (the empty line was dropped)
         self.assertIn("the check for every task failed", self.model.seen[1][0])
-        self.assertNotIn("Attack the Premise", self.model.seen[1][0])
-        self.assertIn("Attack the Premise", self.model.seen[2][0])   # the second failure of the same check
+        self.assertNotIn("Attack the Premise: this is the", self.model.seen[1][0])
+        self.assertIn("Attack the Premise: this is the", self.model.seen[2][0])   # the second failure of the same check
         self.assertTrue(s.meta["gate_results"]["test -f ok.txt"]["ok"])
         self.assertNotIn("check_fails", s.meta["tasks"][0])
 

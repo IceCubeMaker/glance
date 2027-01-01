@@ -1,14 +1,3 @@
-"""Signals, like Godot's: everything on the map emits signals, and agents connect to them with a task.
-
-A file emits "changed" and "deleted"; a folder "changed" (anything in it), "file_added" and "file_removed"; a device
-or server (@/devices/…, @/servers/…) "online" and "offline". A connection is kept in the receiving agent's
-meta["triggers"]: [{id, path (the emitter), signal, text (the task), on, fired: [unix times], due}]; when its signal is
-emitted the agent gets the task. A watcher thread looks every TICK seconds (devices every DEVICE_TICK); a folder means
-the files in it, up to MAX_FILES, skipping .git and build folders. A change the agent made itself does not wake it; a
-change another agent made is remembered as the cause ("by"), so the map can draw it: that agent -> the file -> the
-agent it wakes. A connection fires at most once per COOLDOWN; one that fires more than BURST times in BURST_WINDOW
-switches itself off (two agents waking each other for ever). (Before signals, every trigger was "changed".)
-"""
 import os
 import pathlib
 import re
@@ -25,30 +14,24 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "
 SIGNALS = {"file": ("changed", "deleted"), "folder": ("changed", "file_added", "file_removed"), "device": ("online", "offline")}
 DEVICE_TICK = 15
 DEVICE_PATH = re.compile(r"^@/(devices/[a-z]+|servers)/[^/]+$")
-def _snaps():
-    """(session id, trigger id) -> {path: mtime_ns}, or {"online": bool} for a device."""
-    try:
-        return _snaps.data
-    except AttributeError:
-        _snaps.data = {}
-        return _snaps.data
+_SNAPS = {}
+_DEV_LAST = {}
+_snaps = _SNAPS
+_dev_last = _DEV_LAST
 
 
 def kind_of(path):
-    """What emits: "device" (@/devices/…, @/servers/…), "folder" or "file"."""
     if path.startswith("@"):
         return "device"
     return "folder" if os.path.isdir(path) else "file"
 
 
 def clean(items, old=(), grants=(), now=None):
-    """The agent's connections, checked: an emitter (a path it may read, or a device), one of its signals, a task;
-    ids, history and switch kept."""
     from glance import tools
     if not isinstance(items, list):
         raise ValueError("triggers must be a list")
     if len(items) > MAX:
-        raise ValueError("at most %d connections per agent" % MAX)
+        raise ValueError(f"at most {MAX} connections per agent")
     before = {t.get("id"): t for t in old or []}
     out = []
     for t in items:
@@ -57,34 +40,38 @@ def clean(items, old=(), grants=(), now=None):
         path, text = t.get("path"), t.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("a trigger needs what the agent should do")
-        path_is_str = isinstance(path, str)
-        if path_is_str and DEVICE_PATH.match(path):
+        if isinstance(path, str) and DEVICE_PATH.match(path):
             kind = "device"
-        elif path_is_str and path.startswith("/"):
+        elif isinstance(path, str) and path.startswith("/"):
             p = pathlib.Path(os.path.normpath(path))
             if tools.is_hidden(p):
-                raise ValueError("%s is protected" % p)
+                raise ValueError(f"{p} is protected")
             if not p.exists():
-                raise ValueError("%s does not exist" % p)
+                raise ValueError(f"{p} does not exist")
             norm = tools.normalize_grants(list(grants))
-            candidates = (p, p.resolve())
-            if not any(tools.grant_for(candidate, norm) for candidate in candidates):
-                raise ValueError("the agent cannot read %s: give it access on the map first" % p)
+            if not any(tools.grant_for(candidate, norm) for candidate in (p, p.resolve())):
+                raise ValueError(f"the agent cannot read {p}: give it access on the map first")
             path, kind = str(p), kind_of(str(p))
         else:
             raise ValueError("a trigger needs the full path of a file or folder, or a device")
         signal = t.get("signal") or SIGNALS[kind][0]
         if signal not in SIGNALS[kind]:
-            raise ValueError("a %s emits %s, not %s" % (kind, ", ".join(SIGNALS[kind]), signal))
+            raise ValueError(f"a {kind} emits {', '.join(SIGNALS[kind])}, not {signal}")
         prev = before.get(t.get("id")) or {}
-        out.append({"id": prev.get("id") or secrets.token_hex(3), "path": path, "signal": signal, "text": text.strip()[:2000],
-                    "on": t.get("on", True) is not False, "fired": list(prev.get("fired") or [])[-BURST:],
-                    "due": prev.get("due") if t.get("on", True) is not False else None})
+        on = t.get("on", True) is not False
+        out.append({
+            "id": prev.get("id") or secrets.token_hex(3),
+            "path": path,
+            "signal": signal,
+            "text": text.strip()[:2000],
+            "on": on,
+            "fired": list(prev.get("fired") or [])[-BURST:],
+            "due": prev.get("due") if on else None,
+        })
     return out
 
 
 def device_online(path, memo):
-    """Whether the device at @/devices/<kind>/<name> or @/servers/<name> is online now (None: not listed)."""
     from glance import world
     parent, name = path.rsplit("/", 1)
     if parent not in memo:
@@ -97,7 +84,6 @@ def device_online(path, memo):
 
 
 def scan(path):
-    """{file: mtime_ns} for a file, or for the files in a folder (and the folder itself: a deleted file shows)."""
     out = {}
     try:
         st = os.stat(path)
@@ -107,43 +93,39 @@ def scan(path):
     if not os.path.isdir(path):
         return out
     stack = [path]
-    full = len(out) >= MAX_FILES
-    while stack and not full:
+    while stack and len(out) < MAX_FILES:
         d = stack.pop()
         try:
             with os.scandir(d) as it:
                 for e in it:
-                    if full:
+                    if len(out) >= MAX_FILES:
                         break
                     try:
                         if e.is_dir(follow_symlinks=False):
-                            if e.name not in SKIP_DIRS:
-                                out[e.path] = e.stat(follow_symlinks=False).st_mtime_ns
-                                stack.append(e.path)
+                            if e.name in SKIP_DIRS:
+                                continue
+                            out[e.path] = e.stat(follow_symlinks=False).st_mtime_ns
+                            stack.append(e.path)
                         elif e.is_file(follow_symlinks=False):
                             out[e.path] = e.stat(follow_symlinks=False).st_mtime_ns
-                        full = len(out) >= MAX_FILES
-                    except OSError as err:
-                        _ = err  # skip entries that disappear or are unreadable
-        except OSError as err:
-            _ = err  # skip folders that disappear or are unreadable
+                    except OSError:
+                        pass
+        except OSError:
+            pass
     return out
 
 
 def changes(old, new):
-    """Files added, changed or removed (folders only when nothing inside them is named)."""
     files = sorted(p for p in set(old) | set(new) if old.get(p) != new.get(p))
     return [p for p in files if not any(q.startswith(p + "/") for q in files)]
 
 
 def writers(paths, sessions, now, within=120):
-    """{path: session id} of the agents that wrote these files lately (write events and moves/creations by commands)."""
     want, out = set(paths), {}
     for s in sessions:
         starts = {}
         for e in s.events[-400:]:
-            phase = e.get("phase")
-            eid = e.get("id")
+            phase, eid = e.get("phase"), e.get("id")
             if phase == "start" and e.get("kind") == "write":
                 starts[eid] = e
             elif phase == "end" and eid in starts and not e.get("exit") and now - e.get("ts", 0) <= within:
@@ -155,30 +137,19 @@ def writers(paths, sessions, now, within=120):
 
 
 def tick(sessions, start, now=None):
-    """Look at every trigger once. start(session, trigger, due) -> True when the agent began, False while it is busy."""
     now = now or time.time()
-    memo = {}   # device listings, read once per look
+    memo = {}
     for s in sessions:
         for t in list(s.meta.get("triggers") or []):
             try:
                 _one(s, t, sessions, start, now, memo)
-            except Exception as e:   # a broken trigger must not stop the others
-                s.emit("error", detail="trigger on %s failed: %s: %s" % (t.get("path"), type(e).__name__, e))
+            except Exception as e:
+                s.emit("error", detail=f"trigger on {t.get('path')} failed: {type(e).__name__}: {e}")
                 t["on"] = False
                 s.save_meta()
 
 
-def _dev_last():
-    """(session id, trigger id) -> when its device was last looked at."""
-    try:
-        return _dev_last.data
-    except AttributeError:
-        _dev_last.data = {}
-        return _dev_last.data
-
-
 def emitted(t, old, new):
-    """The paths behind the signal `t` listens to, between two looks at its emitter ([] = not emitted)."""
     sig = t.get("signal") or "changed"
     if sig == "changed":
         return changes(old, new)
@@ -194,33 +165,32 @@ def emitted(t, old, new):
 def _one(s, t, sessions, start, now, memo=None):
     key = (s.id, t["id"])
     if not t.get("on"):
-        _snaps().pop(key, None)
+        _SNAPS.pop(key, None)
         return
-    if t["path"].startswith("@"):   # a device: online / offline
-        if now - _dev_last().get(key, 0) >= DEVICE_TICK:
-            _dev_last()[key] = now
+    if t["path"].startswith("@"):
+        if now - _DEV_LAST.get(key, 0) >= DEVICE_TICK:
+            _DEV_LAST[key] = now
             state = device_online(t["path"], memo if memo is not None else {})
-            old = _snaps().get(key)
+            old = _SNAPS.get(key)
             if state is not None:
-                _snaps()[key] = {"online": state}
+                _SNAPS[key] = {"online": state}
                 if old is not None and old["online"] != state and t.get("signal") == ("online" if state else "offline"):
                     t["due"] = {"changed": [t["path"]], "by": None, "ts": now}
                     s.save_meta()
     else:
         new = scan(t["path"])
-        old = _snaps().get(key)
-        _snaps()[key] = new
-        if old is None:   # first look (or glance restarted): nothing to compare with yet
+        old = _SNAPS.get(key)
+        _SNAPS[key] = new
+        if old is None:
             return
         changed = emitted(t, old, new)
         if changed:
             who = writers(changed, sessions, now)
             others = [p for p in changed if who.get(p) != s.id]
-            if others:   # its own edits do not wake it
-                by = next((who[p] for p in others if p in who), None)
+            if others:
                 due = t.get("due") or {"changed": [], "by": None}
                 due["changed"] = sorted(set(due["changed"]) | set(others))[:20]
-                due["by"] = by or due.get("by")
+                due["by"] = next((who[p] for p in others if p in who), None) or due.get("by")
                 due["ts"] = now
                 t["due"] = due
                 s.save_meta()
@@ -232,8 +202,7 @@ def _one(s, t, sessions, start, now, memo=None):
     if len(fired) >= BURST:
         t["on"], t["due"] = False, None
         s.save_meta()
-        s.emit("error", detail="the trigger on %s fired %d times in %d minutes and was switched off (agents triggering each "
-                               "other?). Switch it on again on the map." % (t["path"], BURST, BURST_WINDOW // 60))
+        s.emit("error", detail=f"the trigger on {t['path']} fired {BURST} times in {BURST_WINDOW // 60} minutes and was switched off (agents triggering each other?). Switch it on again on the map.")
         return
     due = t["due"]
     if start(s, t, due):
@@ -252,6 +221,7 @@ def run_forever():
             try:
                 tick(agent.agent_sessions(), lambda s, t, due: agent.run_trigger(s.id, t, due))
             except Exception as e:
-                print("triggers: %s: %s" % (type(e).__name__, e), flush=True)
+                print(f"triggers: {type(e).__name__}: {e}", flush=True)
             time.sleep(TICK)
+
     threading.Thread(target=loop, daemon=True, name="glance-triggers").start()

@@ -11,10 +11,6 @@ import re
 from typing import Any
 
 
-def _problems() -> list[dict[str, Any]]:
-    return []
-
-
 def _add(problems: list[dict[str, Any]], file: str, line: int, kind: str, name: str, what: str) -> None:
     problems.append({"file": file, "line": line, "kind": kind, "name": name, "what": what, "tool": "test-quality"})
 
@@ -58,8 +54,6 @@ def analyze_js_test_text(path: str, text: str) -> list[dict[str, Any]]:
     for i, line in enumerate(text.splitlines(), 1):
         if re.search(r'\bexpect\s*\(\s*true\s*\)\s*\.toBe\s*\(\s*true\s*\)', line):
             _add(problems, path, i, "test-weak-assertion", "expect", "tautological assertion")
-        if re.search(r'\bsetTimeout\s*\(|\bsleep\s*\(', line) and re.search(r'\b(it|test)\b', text):
-            pass
     return problems
 
 

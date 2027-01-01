@@ -20,14 +20,7 @@ MAX_FILES, MAX_SIZE, MAX_EDGES = 3000, 512 * 1024, 4000
 EXTS = {".nix": "nix", ".lua": "lua", ".py": "py", ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js", ".ts": "js",
         ".tsx": "js", ".c": "c", ".h": "c", ".cc": "c", ".cpp": "c", ".hpp": "c", ".sh": "sh", ".bash": "sh",
         ".html": "html", ".htm": "html"}
-
-
-def _cache():
-    try:
-        return _cache.data
-    except AttributeError:
-        _cache.data = {}   # file -> (mtime_ns, [references as written])
-        return _cache.data
+_CACHE = {}
 
 NIX_PATH = re.compile(r"(?<![\w.$/-])(\.\.?/[\w./+-]+)")
 LUA_REQ = re.compile(r"""\brequire\s*\(?\s*["']([\w./-]+)["']""")
@@ -41,7 +34,6 @@ HTML_REF = re.compile(r"""\b(?:src|href)\s*=\s*["']([^"'#?:]+)["']""", re.I)
 
 
 def project_root(path):
-    """The nearest folder up from `path` (itself if a folder) holding a project marker; else its own folder."""
     d = path if os.path.isdir(path) else os.path.dirname(path)
     home = os.path.expanduser("~")
     cur = d
@@ -56,8 +48,7 @@ def project_root(path):
 
 def code_files(root):
     out, stack = [], [root]
-    room_left = MAX_FILES - len(out)
-    while stack and room_left > 0:
+    while stack and len(out) < MAX_FILES:
         d = stack.pop()
         try:
             with os.scandir(d) as it:
@@ -68,25 +59,21 @@ def code_files(root):
                                 stack.append(e.path)
                         elif e.is_file(follow_symlinks=False) and os.path.splitext(e.name)[1].lower() in EXTS:
                             out.append(e.path)
-                    except OSError as e:
-                        msg = f"[refs] walk entry error: {e}"
-                        print(msg, flush=True)
-        except OSError as e:
-            msg = f"[refs] walk dir error: {e}"
-            print(msg, flush=True)
-        room_left = MAX_FILES - len(out)
-    return out[:MAX_FILES]
+                            if len(out) >= MAX_FILES:
+                                return out
+                    except OSError as err:
+                        print(f"[refs] walk entry error: {err}", flush=True)
+        except OSError as err:
+            print(f"[refs] walk dir error: {err}", flush=True)
+    return out
 
 
 def raw_refs(path):
-    """The references a file makes, as written (cached by mtime)."""
     try:
         st = os.stat(path)
     except OSError:
-        empty = []
-        return empty
-    cache = _cache()
-    hit = cache.get(path)
+        return []
+    hit = _CACHE.get(path)
     if hit and hit[0] == st.st_mtime_ns:
         return hit[1]
     refs = []
@@ -106,7 +93,7 @@ def raw_refs(path):
         elif lang == "py":
             for mod, names in PY_FROM.findall(text):
                 refs.append(("py", mod))
-                if set(mod) == {"."}:   # from . import a, b: each a module next to it
+                if set(mod) == {"."}:
                     refs += [("py", mod + n.strip()) for n in names.strip("() ").split(",") if n.strip() and n.strip() != "*"]
             for mods in PY_IMPORT.findall(text):
                 refs += [("py", m.strip().split(" ")[0]) for m in mods.split(",") if m.strip()]
@@ -118,9 +105,9 @@ def raw_refs(path):
             refs = [("path", m) for m in SH_SRC.findall(text) if "$" not in m]
         elif lang == "html":
             refs = [("path", m) for m in HTML_REF.findall(text) if not m.startswith("//")]
-    if len(cache) > 20000:
-        cache.clear()
-    cache[path] = (st.st_mtime_ns, refs)
+    if len(_CACHE) > 20000:
+        _CACHE.clear()
+    _CACHE[path] = (st.st_mtime_ns, refs)
     return refs
 
 
@@ -129,7 +116,6 @@ def _file(p):
 
 
 def resolve(src, kind, ref, root):
-    """The real file a reference points to, or None."""
     here = os.path.dirname(src)
     if kind == "path":
         p = os.path.normpath(os.path.join(root if ref.startswith("/") else here, ref.lstrip("/") if ref.startswith("/") else ref))
@@ -170,7 +156,7 @@ def references(path):
     if not os.path.exists(path):
         raise tools.ToolError("%s does not exist" % path)
     root = project_root(path)
-    if root in ("/", os.path.expanduser("~")):   # not one project: too much to read, and the arrows would be noise
+    if root in ("/", os.path.expanduser("~")):
         return {"root": root, "edges": [], "more": 0, "note": "pick a project folder or a file in one"}
     edges, seen = [], set()
     for f in code_files(root):

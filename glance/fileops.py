@@ -13,6 +13,7 @@ import urllib.parse
 from glance import tools
 
 TRASH = pathlib.Path(os.path.expanduser("~/.local/share/Trash"))
+MAX_EDIT_BYTES = 5 * 1024 * 1024
 
 
 class OpError(Exception):
@@ -61,6 +62,66 @@ def create(parent, name, folder):
     return str(target)
 
 
+def read_text(path):
+    """Whole-file UTF-8 text for the editor (the canvas preview is capped at 64 KiB; this is not)."""
+    raw = pathlib.Path(os.path.abspath(os.path.expanduser(str(path))))
+    p = raw.resolve()
+    if not p.is_file():
+        raise OpError("not a file: %s" % raw)
+    if tools.is_hidden(p):
+        raise OpError("%s is protected (keys and secrets)" % p)
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise OpError("cannot stat %s: %s" % (p, e.strerror or e))
+    if size > MAX_EDIT_BYTES:
+        raise OpError("file too large to edit (%d bytes; limit %d)" % (size, MAX_EDIT_BYTES))
+    data = p.read_bytes()
+    if b"\x00" in data[:8192]:
+        raise OpError("%s looks like a binary file" % p)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise OpError("%s is not UTF-8 text" % p)
+
+
+def write(path, content, root=None):
+    """Atomically save editor text. `root` (the project folder) confines the target when given."""
+    if not isinstance(content, str):
+        raise OpError("content must be text")
+    raw = pathlib.Path(os.path.abspath(os.path.expanduser(str(path))))
+    p = raw.parent.resolve() / raw.name
+    _refuse(p, "edit")
+    if root:
+        rroot = pathlib.Path(os.path.abspath(os.path.expanduser(str(root)))).resolve()
+        if not tools._inside(p, rroot):
+            raise OpError("%s is outside the project folder %s" % (p, rroot))
+    data = content.encode("utf-8")
+    if len(data) > MAX_EDIT_BYTES:
+        raise OpError("content too large (%d bytes; limit %d)" % (len(data), MAX_EDIT_BYTES))
+    if not p.parent.is_dir():
+        raise OpError("parent folder does not exist: %s" % p.parent)
+    mode = None
+    if p.exists():
+        try:
+            mode = p.stat().st_mode
+        except OSError:
+            mode = None
+    tmp = p.with_name(p.name + ".glance-tmp")
+    try:
+        tmp.write_bytes(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, p)
+    except OSError as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise OpError("could not save %s: %s" % (p, e.strerror or e))
+    return str(p)
+
+
 def trash(path):
     """Move a file or folder to the trash; returns where it went."""
     raw = pathlib.Path(os.path.abspath(os.path.expanduser(str(path))))
@@ -68,7 +129,7 @@ def trash(path):
         raise OpError("%s does not exist" % raw)
     if tools.on_net_mount(raw):
         raise OpError("%s is on a network mount" % raw)
-    p = raw.parent.resolve() / raw.name   # a symlink itself goes to the trash, not what it points to
+    p = raw.parent.resolve() / raw.name
     _refuse(p, "delete")
     if os.path.ismount(p):
         raise OpError("%s is a mount point" % p)
@@ -77,11 +138,9 @@ def trash(path):
     info.mkdir(parents=True, exist_ok=True)
     base, n = p.name, 1
     dest = files / base
-    conflict = dest.exists() or dest.is_symlink() or (info / (dest.name + ".trashinfo")).exists()
-    while conflict:
+    while dest.exists() or dest.is_symlink() or (info / (dest.name + ".trashinfo")).exists():
         n += 1
         dest = files / ("%s.%d" % (base, n))
-        conflict = dest.exists() or dest.is_symlink() or (info / (dest.name + ".trashinfo")).exists()
     (info / (dest.name + ".trashinfo")).write_text(
         "[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (urllib.parse.quote(str(p)),
                                                      datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))

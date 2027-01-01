@@ -66,5 +66,53 @@ class FileOps(unittest.TestCase):
         self.assertFalse(link.is_symlink())
 
 
+    def test_write_and_read_roundtrip(self):
+        f = self.root / "code.py"
+        f.write_text("old")
+        os.chmod(f, 0o600)
+        path = fileops.write(str(f), "print('hello')\n")
+        self.assertEqual(path, str(f.resolve()))
+        self.assertEqual(fileops.read_text(path), "print('hello')\n")
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+
+    def test_write_creates_new_file(self):
+        path = fileops.write(str(self.root / "new.txt"), "abc")
+        self.assertEqual(pathlib.Path(path).read_text(), "abc")
+
+    def test_write_confined_to_root(self):
+        proj = self.root / "proj"
+        proj.mkdir()
+        inside = proj / "a.txt"
+        fileops.write(str(inside), "x", root=str(proj))
+        with self.assertRaises(fileops.OpError):
+            fileops.write(str(self.root / "outside.txt"), "x", root=str(proj))
+        with self.assertRaises(fileops.OpError):
+            fileops.write(str(proj / ".." / "escape.txt"), "x", root=str(proj))
+
+    def test_write_refuses_protected(self):
+        with self.assertRaises(fileops.OpError):
+            fileops.write(os.path.expanduser("~/.ssh/glance-test-key"), "x")
+
+    def test_read_rejects_binary_and_missing(self):
+        binf = self.root / "bin.dat"
+        binf.write_bytes(b"\x00\x01\x02binary")
+        with self.assertRaises(fileops.OpError):
+            fileops.read_text(str(binf))
+        with self.assertRaises(fileops.OpError):
+            fileops.read_text(str(self.root / "nope.txt"))
+
+    def test_size_cap(self):
+        old = fileops.MAX_EDIT_BYTES
+        fileops.MAX_EDIT_BYTES = 10
+        try:
+            with self.assertRaises(fileops.OpError):
+                fileops.write(str(self.root / "big.txt"), "x" * 11)
+            (self.root / "big2.txt").write_text("x" * 11)
+            with self.assertRaises(fileops.OpError):
+                fileops.read_text(str(self.root / "big2.txt"))
+        finally:
+            fileops.MAX_EDIT_BYTES = old
+
+
 if __name__ == "__main__":
     unittest.main()

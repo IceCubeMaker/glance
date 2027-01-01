@@ -20,12 +20,8 @@ HIDDEN_DIRS = ["~/.ssh", "~/.gnupg", "~/.password-store", "~/.aws", "~/.config/g
 HIDDEN_FILES = ["~/.netrc", "~/.git-credentials", "~/.claude.json"]
 
 
-def _hidden_paths():
-    return ([pathlib.Path(os.path.expanduser(d)) for d in HIDDEN_DIRS],
-            [pathlib.Path(os.path.expanduser(f)) for f in HIDDEN_FILES])
-
-
-_HIDDEN_DIRS, _HIDDEN_FILES = _hidden_paths()
+_HIDDEN_DIRS = [pathlib.Path(os.path.expanduser(d)) for d in HIDDEN_DIRS]
+_HIDDEN_FILES = [pathlib.Path(os.path.expanduser(f)) for f in HIDDEN_FILES]
 
 
 def _inside(path, parent):

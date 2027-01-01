@@ -11,6 +11,7 @@ import html
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,8 +27,18 @@ from glance.rounds import ALONE
 MAX_RESULT = 30_000        # characters of tool output sent back to the model
 MAX_EVENT_OUTPUT = 4_000   # characters of output kept in the event log
 
+_MD_SUFFIXES = {".md", ".markdown"}
+_MD_READ_REFUSAL = "Markdown files are the user's; agents do not read them"
+_MD_WRITE_REFUSAL = "Markdown files are the user's; agents do not write them"
+_SPECIAL_WRITE_NAMES = {
+    ".glance-keep": deadcode.keep_write_refusal,
+    ".glance-allow": deadcode.allow_write_refusal,
+}
+
+
 def _is_markdown(path):
-    return pathlib.Path(str(path)).suffix.lower() in {".md", ".markdown"}
+    return pathlib.Path(str(path)).suffix.lower() in _MD_SUFFIXES
+
 
 def _md_ok(ctx):
     try:
@@ -35,8 +46,16 @@ def _md_ok(ctx):
     except Exception:
         return False
 
-_MD_READ_REFUSAL = "Markdown files are the user's; agents do not read them"
-_MD_WRITE_REFUSAL = "Markdown files are the user's; agents do not write them"
+
+def _deny_markdown(ctx, path, write=False):
+    if _is_markdown(path) and not _md_ok(ctx):
+        raise ToolError(_MD_WRITE_REFUSAL if write else _MD_READ_REFUSAL)
+
+
+def _deny_special_write(path):
+    refusal = _SPECIAL_WRITE_NAMES.get(pathlib.Path(path).name)
+    if refusal:
+        raise ToolError(refusal())
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "result"}
 
@@ -224,8 +243,8 @@ class Ctx:
     def locked(self):
         return self.claims.locked() if self.claims else []
 
-    def access_text(self):
-        g = self.grants()
+    def access_text(self, grants=None):
+        g = self.grants() if grants is None else grants
         return ", ".join("%s (%s)" % (x["path"], "read+write" if x["mode"] == "rw" else "read-only") for x in g) or "nothing"
 
     def path(self, p, write=False):
@@ -236,12 +255,17 @@ class Ctx:
         verb = "write" if write else "read"
         if is_hidden(full):
             raise ToolError("refusing to %s a protected file: %s" % (verb, p))
-        grant = grant_for(full, self.grants(), write)
-        if grant is None and not (not write and any(_inside(full, d) for d in ALWAYS_RO)):
-            raise ToolError("no %s access to %s. You currently have access to: %s. Use request_access if you need more."
-                            % ("write" if write else "read", p, self.access_text()))
-        if write and (".git" in full.parts[len(pathlib.Path(grant["path"]).parts):] or in_gitdir(full, pathlib.Path(grant["path"]))):
-            raise ToolError("refusing to write %s: files inside .git (hooks, config) would run outside the sandbox" % p)
+        grants = self.grants()
+        grant = grant_for(full, grants, write)
+        if grant is None:
+            if write or not any(_inside(full, d) for d in ALWAYS_RO):
+                raise ToolError("no %s access to %s. You currently have access to: %s. Use request_access if you need more."
+                                % (verb, p, self.access_text(grants)))
+        if write:
+            grant_root = pathlib.Path(grant["path"])
+            rel_parts = full.parts[len(grant_root.parts):]
+            if ".git" in rel_parts or in_gitdir(full, grant_root):
+                raise ToolError("refusing to write %s: files inside .git (hooks, config) would run outside the sandbox" % p)
         return full
 
     def can_read(self, full):
@@ -250,8 +274,10 @@ class Ctx:
         full = pathlib.Path(full)
         if is_hidden(full):
             return False
-        return grant_for(full, self.grants()) is not None or (
-            not any(_inside(full, g["path"]) for g in self.grants()) and any(_inside(full, d) for d in ALWAYS_RO))
+        grants = self.grants()
+        if grant_for(full, grants) is not None:
+            return True
+        return not any(_inside(full, g["path"]) for g in grants) and any(_inside(full, d) for d in ALWAYS_RO)
 
     def rel(self, full):
         try:
@@ -288,6 +314,13 @@ def queued_text(n, main=True):
 
 def clip(text, n):
     return text if len(text) <= n else text[:n] + "\n… (%d more characters)" % (len(text) - n)
+
+
+def _need(a, key, msg=None):
+    v = a.get(key)
+    if not isinstance(v, str) or not v.strip():
+        raise ToolError(msg or "%s is required" % key)
+    return v
 
 
 def run(ctx, name, args):
@@ -366,19 +399,16 @@ def _paired(ctx, name, args, fn, detail=None):
 
 def _describe_one(ctx, path):
     p = pathlib.Path(path)
-    # markdown skipped
-    if p.suffix.lower() in {".md", ".markdown"}:
+    if _is_markdown(p):
         return None
     try:
         rp = p.resolve()
     except OSError:
         rp = p
-    if not ctx.can_read(rp):
-        return "%s: no access" % ctx.rel(rp)
-    if not p.is_file():
-        return "%s: no access" % ctx.rel(rp)
-    status, text, _ = deadcode.parse_file_header(p)
     rel = ctx.rel(rp)
+    if not ctx.can_read(rp) or not p.is_file():
+        return "%s: no access" % rel
+    status, text, _ = deadcode.parse_file_header(p)
     if status == "ok":
         return "%s: %s" % (rel, text)
     if status == "malformed":
@@ -388,18 +418,13 @@ def _describe_one(ctx, path):
 def t_describe(ctx, a):
     def go():
         paths = a.get("paths")
+        targets = [it for it in paths if isinstance(it, str) and it.strip()] if isinstance(paths, list) else []
         path = a.get("path")
-        targets = []
-        if isinstance(paths, list):
-            for it in paths:
-                if isinstance(it, str) and it.strip():
-                    targets.append(it)
-        elif isinstance(path, str) and path.strip():
-            targets.append(path)
+        if not targets and isinstance(path, str) and path.strip():
+            targets = [path]
         if not targets:
             raise ToolError("path or paths is required")
         out = []
-        more = 0
         for raw in targets:
             try:
                 p = ctx.path(raw)
@@ -407,18 +432,9 @@ def t_describe(ctx, a):
                 out.append("%s: no access" % raw)
                 continue
             if p.is_dir():
-                files = []
-                for fp in deadcode._iter_files(p):
-                    if fp.suffix.lower() in {".md", ".markdown"}:
-                        continue
-                    files.append(fp)
-                files = sorted(files, key=lambda x: str(x))
-                cap = 300
-                extra = 0
-                if len(files) > cap:
-                    extra = len(files) - cap
-                    files = files[:cap]
-                for fp in files:
+                files = sorted((fp for fp in deadcode._iter_files(p) if not _is_markdown(fp)), key=str)
+                extra = max(0, len(files) - 300)
+                for fp in files[:300]:
                     line = _describe_one(ctx, fp)
                     if line is not None:
                         out.append(line)
@@ -426,19 +442,14 @@ def t_describe(ctx, a):
                     out.append("... and %d more files" % extra)
             else:
                 line = _describe_one(ctx, p)
-                if line is None:
-                    # markdown skipped silently? but prompt says "describe skips Markdown"
-                    out.append("%s: (no description)" % raw)
-                else:
-                    out.append(line)
+                out.append(line if line is not None else "%s: (no description)" % raw)
         return "\n".join(out) if out else "(no files)", False, {"count": len(out)}
     return _paired(ctx, "describe", a, go)
 
 def t_read(ctx, a):
     def go():
         p = ctx.path(a.get("path"))
-        if _is_markdown(p) and not _md_ok(ctx):
-            raise ToolError(_MD_READ_REFUSAL)
+        _deny_markdown(ctx, p)
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
         data = p.read_bytes()
@@ -449,7 +460,6 @@ def t_read(ctx, a):
             off, lim = int(a.get("offset") or 1), int(a.get("limit") or 2000)
         except (TypeError, ValueError):
             raise ToolError("offset and limit must be numbers")
-        # models send offset 0 and limit -1 to mean "from the start" / "everything"
         off = max(off, 1)
         lim = 2000 if lim <= 0 else min(lim, 2000)
         chunk = lines[off - 1:off - 1 + lim]
@@ -552,16 +562,17 @@ def _diff(old, new, name):
     return "\n".join(lines[2:])[:MAX_EVENT_OUTPUT], adds, dels
 
 
+def _write_target(ctx, a):
+    p = ctx.path(a.get("path"), write=True)
+    _deny_markdown(ctx, p, write=True)
+    _deny_special_write(p)
+    ctx.permit(p, a.get("reason"))
+    return p
+
+
 def t_write(ctx, a):
     def go():
-        p = ctx.path(a.get("path"), write=True)
-        if _is_markdown(p) and not _md_ok(ctx):
-            raise ToolError(_MD_WRITE_REFUSAL)
-        if p.name == ".glance-keep":
-            raise ToolError(deadcode.keep_write_refusal())
-        if p.name == ".glance-allow":
-            raise ToolError(deadcode.allow_write_refusal())
-        ctx.permit(p, a.get("reason"))
+        p = _write_target(ctx, a)
         content = a.get("content")
         if not isinstance(content, str):
             raise ToolError("content must be a string")
@@ -581,14 +592,7 @@ def t_write(ctx, a):
 
 def t_edit(ctx, a):
     def go():
-        p = ctx.path(a.get("path"), write=True)
-        if _is_markdown(p) and not _md_ok(ctx):
-            raise ToolError(_MD_WRITE_REFUSAL)
-        if p.name == ".glance-keep":
-            raise ToolError(deadcode.keep_write_refusal())
-        if p.name == ".glance-allow":
-            raise ToolError(deadcode.allow_write_refusal())
-        ctx.permit(p, a.get("reason"))
+        p = _write_target(ctx, a)
         if not p.is_file():
             raise ToolError("no such file: %s" % a.get("path"))
         old_text, new_text = a.get("old"), a.get("new")
@@ -855,48 +859,52 @@ def sandbox_argv(root, grants=None, locked=()):
     if pasta:
         pre = [pasta, "--config-net", "--quiet", "-T", "none", "-U", "none", "--no-map-gw", "--"]
         ip = shutil.which("ip")
-        if ip:   # services listening on all interfaces stay unreachable through the host's own addresses
+        if ip:
             pre += ["sh", "-c", NET_SETUP.replace("ip ", ip + " "), "glance-net"] + host_addresses() + ["--"]
     argv = [bwrap, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
-    for d in ALWAYS_RO:
-        if os.path.islink(d):
-            argv += ["--symlink", os.readlink(d), d]
-        elif os.path.isdir(d):
-            argv += ["--ro-bind", d, d]
-    for r in RUN_KEEP:
-        if os.path.exists(r):
-            argv += ["--ro-bind", r, r]
+    for path in ALWAYS_RO:
+        if os.path.islink(path):
+            argv += ["--symlink", os.readlink(path), path]
+        elif os.path.isdir(path):
+            argv += ["--ro-bind", path, path]
+    for path in RUN_KEEP:
+        if os.path.exists(path):
+            argv += ["--ro-bind", path, path]
     argv += ["--tmpfs", str(home)]
     for rel in HOME_KEEP:
-        if (home / rel).exists():
-            argv += ["--ro-bind", str(home / rel), str(home / rel)]
+        kept = home / rel
+        if kept.exists():
+            argv += ["--ro-bind", str(kept), str(kept)]
     nix_profile = home / ".nix-profile"
     if nix_profile.is_symlink():
         argv += ["--symlink", os.readlink(nix_profile), str(nix_profile)]
     argv += ["--ro-bind", str(sandbox_gitconfig()), str(home / ".gitconfig"), "--tmpfs", str(home / ".cache")]
-    for g in grants:   # wider first, so a deeper grant's mode wins
-        if not os.path.exists(g["path"]):
+    for grant in grants:
+        path = grant["path"]
+        if not os.path.exists(path):
             continue
-        if g["mode"] == "none":   # cut out of a wider grant
-            argv += ["--tmpfs", g["path"]] if os.path.isdir(g["path"]) else ["--ro-bind", "/dev/null", g["path"]]
+        if grant["mode"] == "none":
+            argv += ["--tmpfs", path] if os.path.isdir(path) else ["--ro-bind", "/dev/null", path]
         else:
-            argv += ["--bind" if g["mode"] == "rw" else "--ro-bind", g["path"], g["path"]]
-    dirs, files = hidden_paths()
+            argv += ["--bind" if grant["mode"] == "rw" else "--ro-bind", path, path]
+    hidden_dirs, hidden_files = hidden_paths()
     visible = [g["path"] for g in grants if g["mode"] != "none"] + ALWAYS_RO
-    for d in dirs:
-        if d.is_dir() and any(_inside(d, v) for v in visible):
-            argv += ["--tmpfs", str(d)]
-    for f in files:
-        if f.is_file() and any(_inside(f, v) for v in visible):
-            argv += ["--ro-bind", "/dev/null", str(f)]
-    for f in locked:   # claimed by another working agent: editing it needs their permission (write/edit asks)
-        if os.path.isfile(f) and grant_for(pathlib.Path(f), grants, write=True):
-            argv += ["--ro-bind", f, f]
-    for g in grants:
-        if g["mode"] == "rw":
-            for rel in GIT_READONLY:
-                if os.path.exists(os.path.join(g["path"], rel)):
-                    argv += ["--ro-bind", os.path.join(g["path"], rel), os.path.join(g["path"], rel)]
+    for hidden in hidden_dirs:
+        if hidden.is_dir() and any(_inside(hidden, v) for v in visible):
+            argv += ["--tmpfs", str(hidden)]
+    for hidden in hidden_files:
+        if hidden.is_file() and any(_inside(hidden, v) for v in visible):
+            argv += ["--ro-bind", "/dev/null", str(hidden)]
+    for path in locked:
+        if os.path.isfile(path) and grant_for(pathlib.Path(path), grants, write=True):
+            argv += ["--ro-bind", path, path]
+    for grant in grants:
+        if grant["mode"] != "rw":
+            continue
+        for rel in GIT_READONLY:
+            full = os.path.join(grant["path"], rel)
+            if os.path.exists(full):
+                argv += ["--ro-bind", full, full]
     argv += ["--unshare-user", "--uid", str(os.getuid()), "--gid", str(os.getgid()),
              "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session", "--die-with-parent"]
     if not pasta:
@@ -1180,6 +1188,459 @@ def command_refusal(which):
             "try to get around it; do it another way, or ask the user." % ", ".join(which))
 
 
+KILL_WHY = "stops/kills a process"
+KILL_MARKER = "GLANCE_SESSION_ID"
+_KILL_SIGNALS = {
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1",
+    "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP",
+    "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH",
+    "IO", "POLL", "PWR", "SYS",
+}
+_KILL_DROP_FLAGS = {
+    "-c", "--count", "-l", "--list-name", "-a", "--list-full",
+    "-e", "--echo", "-q", "--quiet",
+}
+_KILLALL_PLAIN = {"-q", "--quiet", "-v", "--verbose", "-e", "--exact", "-w", "--wait"}
+_TEXT_PROGRAMS = {
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "head", "tail", "less",
+    "more", "wc", "cut", "tr", "basename", "dirname", "true", "false", "test", "[",
+    "sort", "uniq",
+}
+
+
+def _is_signal_arg(token):
+    if re.fullmatch(r"-\d+", token or ""):
+        return True
+    m = re.fullmatch(r"-(?:SIG)?([A-Z0-9]+)", token or "")
+    return bool(m and m.group(1) in _KILL_SIGNALS)
+
+
+def _proc_environ(pid):
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    env = {}
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            key, value = item.split(b"=", 1)
+            env[key.decode(errors="replace")] = value.decode(errors="replace")
+    return env
+
+
+def _pid_owned_by_session(pid, sid):
+    if not sid or pid <= 1 or pid == os.getpid():
+        return False
+    env = _proc_environ(pid)
+    return env is not None and env.get(KILL_MARKER) == sid
+
+
+def _segment_program(seg):
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        words = (seg or "").split()
+    return os.path.basename(words[0]) if words else ""
+
+
+def _raw_segments(command):
+    """Quote-aware split on ; & | and newlines, keeping each segment's quotes so shlex reparses spaced args."""
+    out, buf, quote, i = [], [], None, 0
+    s = command or ""
+    while i < len(s):
+        c = s[i]
+        if quote:
+            buf.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(s):
+                buf.append(s[i + 1]); i += 2; continue
+            if c == quote:
+                quote = None
+            i += 1; continue
+        if c in ("'", '"'):
+            quote = c; buf.append(c); i += 1; continue
+        if c == "&" and ((i > 0 and s[i - 1] == ">") or (i + 1 < len(s) and s[i + 1] == ">")):
+            buf.append(c); i += 1; continue
+        if c in ";&|\n":
+            seg = "".join(buf).strip()
+            if seg:
+                out.append(seg)
+            buf = []
+            if c in ";&|" and i + 1 < len(s) and s[i + 1] == c:
+                i += 2
+            else:
+                i += 1
+            continue
+        buf.append(c); i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+_WRAPPERS = {"sudo", "doas", "env", "command", "nice", "nohup", "timeout", "exec", "time"}
+_WRAPPER_VALUE_OPTS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "nice": {"-n", "--adjustment"},
+}
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _invocation(seg):
+    """(program, args) for one raw shell segment after peeling env assignments and wrappers; ("", []) if unparsable."""
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        return "", []
+    i = 0
+    while i < len(tokens):
+        base = os.path.basename(tokens[i])
+        if _ENV_ASSIGN.match(tokens[i]):
+            i += 1; continue
+        if base in _WRAPPERS:
+            wrapper = base; i += 1
+            if wrapper == "timeout":
+                while i < len(tokens) and tokens[i].startswith("-"):
+                    i += 2 if tokens[i] in ("-s", "--signal", "-k", "--kill-after") else 1
+                if i < len(tokens) and not tokens[i].startswith("-"):
+                    i += 1
+                continue
+            value_opts = _WRAPPER_VALUE_OPTS.get(wrapper, set())
+            while i < len(tokens) and tokens[i].startswith("-"):
+                opt = tokens[i]; i += 1
+                if opt in value_opts:
+                    i += 1
+            continue
+        return base, tokens[i + 1:]
+    return "", []
+
+
+def _literal_kill_pids(seg):
+    try:
+        args = shlex.split(seg)[1:]
+    except ValueError:
+        return None
+    pids = []
+    end_options = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--" and not end_options:
+            end_options = True
+            i += 1
+            continue
+        if not end_options and a.startswith("-") and a != "-":
+            if a in ("-s", "--signal", "-n"):
+                i += 2
+                continue
+            i += 1
+            continue
+        if a.isdigit():
+            pids.append(int(a))
+        elif end_options and re.fullmatch(r"-\d+", a):
+            return None
+        else:
+            return None
+        i += 1
+    return pids
+
+
+def _pgrep_pids(argv):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode not in (0, 1):
+        return None
+    if r.returncode == 1:
+        return []
+    pids = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"\s*(\d+)", line)
+        if m:
+            pids.append(int(m.group(1)))
+    return pids
+
+
+def _pkill_targets(seg):
+    argv = ["pgrep"]
+    try:
+        args = shlex.split(seg)[1:]
+    except ValueError:
+        return None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help", "-V", "--version"):
+            return None
+        if a == "--signal":
+            i += 2
+            continue
+        if a.startswith("--signal=") or _is_signal_arg(a):
+            i += 1
+            continue
+        if a in _KILL_DROP_FLAGS:
+            i += 1
+            continue
+        if a in ("-d", "--delimiter"):
+            i += 2
+            continue
+        argv.append(a)
+        i += 1
+    return _pgrep_pids(argv)
+
+
+def _killall_targets(seg):
+    names = []
+    try:
+        args = shlex.split(seg)[1:]
+    except ValueError:
+        return None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help", "-V", "--version"):
+            return None
+        if a == "--signal":
+            i += 2
+            continue
+        if a.startswith("--signal=") or _is_signal_arg(a):
+            i += 1
+            continue
+        if a in _KILLALL_PLAIN:
+            i += 1
+            continue
+        if a.startswith("-"):
+            return None
+        names.append(a)
+        i += 1
+    if not names:
+        return None
+    pids = []
+    for name in names:
+        found = _pgrep_pids(["pgrep", "-x", "--", name])
+        if found is None:
+            return None
+        pids.extend(found)
+    return pids
+
+
+def host_kill_authorized(cmd, sid):
+    """True only when every one-way action is process control whose resolved targets all carry this session's marker."""
+    if not sid:
+        return False
+    hits = classify.one_way_hits(cmd)
+    if not hits or any(why != KILL_WHY for _, why in hits):
+        return False
+    saw = False
+    for raw in _raw_segments(cmd):
+        prog, _args = _invocation(raw)
+        if prog in _TEXT_PROGRAMS:
+            continue
+        if not prog or prog in ("systemctl", "xkill"):
+            if re.search(r"\b(systemctl|xkill)\b", raw):
+                return False
+            continue
+        if prog == "kill":
+            pids = _literal_kill_pids(raw)
+        elif prog == "pkill":
+            pids = _pkill_targets(raw)
+        elif prog == "killall":
+            pids = _killall_targets(raw)
+        else:
+            if re.search(r"\b(kill|pkill|killall)\b", raw):
+                return False
+            continue
+        saw = True
+        if not pids:
+            return False
+        for pid in pids:
+            if not _pid_owned_by_session(pid, sid):
+                return False
+    return saw
+
+
+def bash_sandbox_active():
+    return os.environ.get("GLANCE_SANDBOX", "1") != "0" and bool(shutil.which("bwrap"))
+
+
+def kill_self_authorized(cmd, ctx):
+    """Process-control command that needs no human: the pid-namespace sandbox can only signal its own processes, and on
+    the host every target must carry the session marker. Service control is handled separately (service_stop_authorized)."""
+    sid = str(getattr(getattr(ctx, "session", None), "id", "") or "")
+    hits = classify.one_way_hits(cmd)
+    if not hits or any(why != KILL_WHY for _, why in hits):
+        return False
+    if any(_segment_program(seg) in ("systemctl", "xkill") for seg, _ in hits):
+        return False
+    if bash_sandbox_active():
+        return True
+    return host_kill_authorized(cmd, sid)
+
+
+_UNIT_ACTIONS_START = {"start", "restart", "reload-or-restart", "try-restart", "force-reload"}
+_UNIT_ACTIONS_STOP = {"stop", "kill"}
+_SYSTEMCTL_VALUE_OPTS = {
+    "-t", "--type", "--state", "--job-mode", "--root", "--host", "-M", "--machine",
+    "--signal", "--kill-whom", "--kill-mode", "-o", "--output", "--property", "-p",
+}
+_PROTECTED_UNIT_PATTERNS = (
+    "opencode*", "glance*", "systemd-*", "dbus*", "user@*", "ssh*", "tailscale*",
+    "NetworkManager*", "systemd-networkd*", "systemd-resolved*", "systemd-logind*",
+)
+
+
+def _unit_registry_root():
+    override = os.environ.get("GLANCE_KILL_REGISTRY")
+    if override:
+        return pathlib.Path(override)
+    return pathlib.Path(os.path.expanduser("~/.local/state/glance/session-owned/started"))
+
+
+def _safe_name(value):
+    return re.sub(r"[^A-Za-z0-9@._:-]", "_", value)
+
+
+def _self_unit_names():
+    names = set()
+    try:
+        cgroup = pathlib.Path("/proc/self/cgroup").read_text()
+    except OSError:
+        return names
+    for m in re.finditer(r"[A-Za-z0-9_.@-]+\.(?:service|scope|slice)", cgroup):
+        names.add(m.group(0))
+    return names
+
+
+def _unit_protected(unit, self_units):
+    if unit in self_units:
+        return True
+    import fnmatch
+    return any(fnmatch.fnmatchcase(unit, pat) for pat in _PROTECTED_UNIT_PATTERNS)
+
+
+def _normalize_unit(name):
+    name = name.strip()
+    if name and "." not in os.path.basename(name):
+        return name + ".service"
+    return name
+
+
+def _parse_systemctl(raw):
+    """(scope, action, units, safe) for one systemctl segment; safe=False on globs/--all we cannot attribute."""
+    prog, args = _invocation(raw)
+    if prog != "systemctl":
+        return None
+    scope = "user" if "--user" in args else "system"
+    if "--system" in args:
+        scope = "system"
+    action = None
+    units = []
+    safe = True
+    i = 0
+    after_action = False
+    while i < len(args):
+        a = args[i]
+        if not after_action and a in (_UNIT_ACTIONS_START | _UNIT_ACTIONS_STOP | {"enable", "disable"}):
+            action = a
+            after_action = True
+            i += 1
+            continue
+        if a in ("--user", "--system"):
+            i += 1
+            continue
+        if a == "--all":
+            safe = False
+            i += 1
+            continue
+        if a.startswith("-"):
+            if a in _SYSTEMCTL_VALUE_OPTS and "=" not in a and i + 1 < len(args):
+                i += 2
+            else:
+                i += 1
+            continue
+        if after_action:
+            if any(ch in a for ch in "*?["):
+                safe = False
+            units.append(_normalize_unit(a))
+        i += 1
+    if action == "enable" and "--now" in args:
+        action = "start"
+    elif action == "disable" and "--now" in args:
+        action = "stop"
+    elif action in ("enable", "disable"):
+        action = None
+    return scope, action, units, safe
+
+
+def _record_unit_start(sid, scope, unit):
+    if not sid or not unit:
+        return
+    path = _unit_registry_root() / _safe_name(sid) / scope / _safe_name(unit)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+    except OSError:
+        pass
+
+
+def _unit_started_by_session(sid, scope, unit):
+    return (_unit_registry_root() / _safe_name(sid) / scope / _safe_name(unit)).exists()
+
+
+def record_unit_starts(cmd, sid):
+    """Remember units this session explicitly starts/restarts, so a later stop can be attributed to it."""
+    if not sid:
+        return
+    for raw in _raw_segments(cmd):
+        prog, args = _invocation(raw)
+        if prog == "systemctl":
+            parsed = _parse_systemctl(raw)
+            if not parsed:
+                continue
+            scope, action, units, _safe = parsed
+            if action == "start":
+                for unit in units:
+                    _record_unit_start(sid, scope, unit)
+        elif prog == "systemd-run":
+            scope = "user" if "--user" in args else "system"
+            unit = None
+            for i, a in enumerate(args):
+                if a.startswith("--unit="):
+                    unit = a.split("=", 1)[1]
+                elif a in ("--unit", "-u") and i + 1 < len(args):
+                    unit = args[i + 1]
+            if unit:
+                _record_unit_start(sid, scope, _normalize_unit(unit))
+
+
+def service_stop_authorized(cmd, sid):
+    """True only when every systemctl stop/kill targets a non-protected unit this same session started/restarted."""
+    if not sid:
+        return False
+    self_units = _self_unit_names()
+    saw = False
+    for raw in _raw_segments(cmd):
+        if not re.search(r"\bsystemctl\b", raw):
+            continue
+        parsed = _parse_systemctl(raw)
+        if not parsed:
+            return False
+        scope, action, units, safe = parsed
+        if action not in _UNIT_ACTIONS_STOP:
+            continue
+        if not safe or not units:
+            return False
+        saw = True
+        for unit in units:
+            if _unit_protected(unit, self_units):
+                return False
+            if not _unit_started_by_session(sid, scope, unit):
+                return False
+    return saw
+
+
 def _project_root(ctx):
     # project root of its org seat (org.project_of) or else the session's working directory
     proj = None
@@ -1278,9 +1739,7 @@ def _bash_writes_markdown(cmd):
     return False
 
 def t_bash(ctx, a):
-    cmd = a.get("command")
-    if not isinstance(cmd, str) or not cmd.strip():
-        raise ToolError("command is required")
+    cmd = _need(a, "command")
     if not _md_ok(ctx) and _bash_writes_markdown(cmd):
         raise ToolError(_MD_WRITE_REFUSAL)
     # group rules (org)
@@ -1304,7 +1763,14 @@ def t_bash(ctx, a):
     if refusal:
         return refusal, True
     why = one_way(cmd)
+    sid = str(ctx.session.id)
+    owned_process = why == KILL_WHY and rule != "ask" and kill_self_authorized(cmd, ctx)
+    owned_service = why == KILL_WHY and rule != "ask" and service_stop_authorized(cmd, sid)
+    if owned_process or owned_service:
+        why = None
     approved = repo_ok = False
+    if owned_service:
+        approved = True   # systemctl needs the host user manager, so the proven stop runs outside the pid namespace
     if why and rule != "ask" and repo_covered(ctx.session.meta, cmd, ctx.root):   # a GitHub repo the user gave it
         why, approved, repo_ok = None, True, True
     if why or rule == "ask":
@@ -1313,6 +1779,9 @@ def t_bash(ctx, a):
         if answer.get("decision") != "approve":
             return "The user denied this command (%s). Do not try to get around it; ask or continue without it." % detail, True
         approved = bool(why)   # only a one-way command runs outside the sandbox once approved
+
+    if not bash_sandbox_active() or approved:
+        record_unit_starts(cmd, sid)
 
     def go():
         try:
@@ -1324,6 +1793,7 @@ def t_bash(ctx, a):
         locked = ctx.locked()
         argv = ["bash", "-c", cmd2] if approved else sandbox_argv(ctx.root, grants, locked) + ["bash", "-c", cmd2]
         env = dict(os.environ)
+        env[KILL_MARKER] = str(ctx.session.id)
         env["CFLAGS"] = (env.get("CFLAGS", "") + " -Werror=parentheses").strip()
         env["CXXFLAGS"] = (env.get("CXXFLAGS", "") + " -Werror=parentheses").strip()
         if repo_ok:
@@ -1538,18 +2008,13 @@ def t_give_task(ctx, a):
     """Another agent gets a task (only agents the user allowed this one to give tasks to)."""
     if ctx.brief is None or not hasattr(ctx.brief, "give_task"):
         raise ToolError("only the main agent can give tasks")
-    agent, task = a.get("agent"), a.get("task")
-    if not isinstance(agent, str) or not agent.strip():
-        raise ToolError("agent is required: its name, as listed in your [glance] notes")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
+    agent = _need(a, "agent", "agent is required: its name, as listed in your [glance] notes")
+    task = _need(a, "task")
     return ctx.brief.give_task(agent.strip(), task.strip()), False
 
 
 def t_ask_user(ctx, a):
-    q = a.get("question")
-    if not isinstance(q, str) or not q.strip():
-        raise ToolError("question is required")
+    q = _need(a, "question")
     opts = [o for o in (a.get("options") or []) if isinstance(o, str)][:6]
     answer = ask(ctx, "ask", {"icon": "wait-user", "detail": q, "data": {"options": opts} if opts else None})
     if not answer.get("answer"):
@@ -1558,15 +2023,13 @@ def t_ask_user(ctx, a):
 
 
 def t_request_access(ctx, a):
-    mode, reason = a.get("mode"), a.get("reason")
+    mode = a.get("mode")
     if mode not in ("ro", "rw"):
         raise ToolError("mode must be ro (read) or rw (read and write)")
-    if not isinstance(a.get("path"), str) or not a["path"].strip():
-        raise ToolError("path is required")
-    if not isinstance(reason, str) or not reason.strip():
-        raise ToolError("give the reason: the user sees it")
+    path = _need(a, "path")
+    reason = _need(a, "reason", "give the reason: the user sees it")
     # checked before asking: protected folders and network mounts are refused, the user sees the real path
-    g = check_grant(ctx.root / os.path.expanduser(a["path"]), mode)
+    g = check_grant(ctx.root / os.path.expanduser(path), mode)
     if grant_for(pathlib.Path(g["path"]), ctx.grants(), write=mode == "rw"):
         return "You already have this access to %s." % g["path"], False
     ans = ask(ctx, "gate", {"icon": "access", "target": g["path"], "detail": clip(reason.strip(), 1000),
@@ -1583,9 +2046,7 @@ def t_wait_for_user(ctx, a):
 
 
 def t_spawn_subagent(ctx, a):
-    task = a.get("task")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
+    task = _need(a, "task")
     if ctx.spawn is None:
         raise ToolError("subagents cannot start their own subagents")
     role = "review" if a.get("role") == "review" else "worker"
@@ -1595,31 +2056,17 @@ def t_spawn_subagent(ctx, a):
     model_note = ""
     identity = ""
     if template is not None:
-        if not isinstance(template, str) or not template.strip():
-            raise ToolError("template must be an agent title or session id")
-        tid = None
-        s = events.get(template)
-        if s is None:
+        template = _need(a, "template", "template must be an agent title or session id")
+        tid = template if events.get(template) else None
+        if tid is None:
             for m in events.list_sessions():
                 s = events.get(m.get("id"))
                 if s and (s.meta.get("title") or "") == template.strip():
                     tid = s.id
                     break
-        else:
-            tid = template
         if tid is None:
-            names = sorted(
-                filter(
-                    None,
-                    (
-                        (events.get(m.get("id")).meta.get("title") or m.get("id"))
-                        for m in events.list_sessions()
-                    ),
-                )
-            )
-            raise ToolError(
-                "unknown template %r; agents: %s" % (template, ", ".join(names))
-            )
+            names = sorted(filter(None, ((events.get(m.get("id")).meta.get("title") or m.get("id")) for m in events.list_sessions())))
+            raise ToolError("unknown template %r; agents: %s" % (template, ", ".join(names)))
         ts = events.get(tid)
         identity = ts.meta.get("identity") or ""
         try:
@@ -1680,9 +2127,7 @@ def _org(fn):
 
 
 def t_accept_task(ctx, a):
-    task = a.get("task")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
+    task = _need(a, "task")
     sid = ctx.session.id
     t = _org(lambda: org.accept_task(sid, task))
     try:
@@ -1699,9 +2144,7 @@ def t_accept_task(ctx, a):
 
 
 def t_release_task(ctx, a):
-    task = a.get("task")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
+    task = _need(a, "task")
     sid = ctx.session.id
     t = _org(lambda: org.release_task(sid, task))
     return "released task %s (%s): %s" % (
@@ -1712,9 +2155,7 @@ def t_release_task(ctx, a):
 
 
 def t_finish_task(ctx, a):
-    task = a.get("task")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
+    task = _need(a, "task")
     result = a.get("result", "")
     if not isinstance(result, str):
         raise ToolError("result must be text")
@@ -1847,15 +2288,12 @@ def t_finish_task(ctx, a):
 
 
 def t_message(ctx, a):
-    text = a.get("text")
+    text = _need(a, "text")
     to = a.get("to")
-    if not isinstance(text, str) or not text.strip():
-        raise ToolError("text is required")
     sid = ctx.session.id
     to_agent = None
     if to is not None:
-        if not isinstance(to, str) or not to.strip():
-            raise ToolError("to must be a desk mate's title or id")
+        to = _need(a, "to", "to must be a desk mate's title or id")
         to_agent = _desk_mate_id(sid, to)
         if to_agent is None:
             raise ToolError("no such desk mate: %s" % to)
@@ -1864,13 +2302,9 @@ def t_message(ctx, a):
 
 
 def t_create_task(ctx, a):
-    role = a.get("role")
-    title = a.get("title")
+    role = _need(a, "role")
+    title = _need(a, "title")
     text = a.get("text", "")
-    if not isinstance(role, str) or not role.strip():
-        raise ToolError("role is required")
-    if not isinstance(title, str) or not title.strip():
-        raise ToolError("title is required")
     if not isinstance(text, str):
         raise ToolError("text must be text")
     sid = ctx.session.id
@@ -1898,18 +2332,14 @@ def t_my_seat(ctx, a):
 
 
 def t_approve(ctx, a):
-    task = a.get("task")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
+    task = _need(a, "task")
     r = _org(lambda: org.approve_task(task, by=ctx.session.id))
     return "approved %s" % r.get("task", {}).get("id", task), False
 
 
 def t_reject(ctx, a):
-    task = a.get("task")
+    task = _need(a, "task")
     reasons = a.get("reasons")
-    if not isinstance(task, str) or not task.strip():
-        raise ToolError("task is required")
     if not isinstance(reasons, list):
         raise ToolError("reasons is required")
     r = _org(lambda: org.reject_task(task, reasons, by=ctx.session.id))
@@ -1917,24 +2347,16 @@ def t_reject(ctx, a):
 
 
 def t_request_change(ctx, a):
-    project = a.get("project")
-    text = a.get("text")
-    if not isinstance(project, str) or not project.strip():
-        raise ToolError("project is required")
-    if not isinstance(text, str) or not text.strip():
-        raise ToolError("text is required")
+    project = _need(a, "project")
+    text = _need(a, "text")
     r = _org(lambda: org.request_change(ctx.session.id, project, text))
     tid = (r.get("request_task") or {}).get("id", "")
     return "change requested in %s%s" % (project, (": " + tid) if tid else ""), False
 
 
 def t_suggest_description(ctx, a):
-    text = a.get("text")
-    why = a.get("why")
-    if not isinstance(text, str) or not text.strip():
-        raise ToolError("text is required")
-    if not isinstance(why, str) or not why.strip():
-        raise ToolError("why is required")
+    text = _need(a, "text")
+    why = _need(a, "why")
     project = org.project_of(ctx.session.id)
     if not project:
         raise ToolError("not seated in a project")
@@ -1943,9 +2365,7 @@ def t_suggest_description(ctx, a):
 
 
 def t_submit_draft(ctx, a):
-    text = a.get("text")
-    if not isinstance(text, str) or not text.strip():
-        raise ToolError("text is required")
+    text = _need(a, "text")
     project_id = ctx.session.meta.get("draft_project")
     if not project_id:
         raise ToolError("not a draft session")

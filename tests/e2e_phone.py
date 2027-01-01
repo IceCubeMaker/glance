@@ -33,6 +33,8 @@ def main():
         p.call("Page.navigate", url=BASE + "/")
         p.wait("!!(window.glanceMap && window.glanceMap.nodeOf('/') && window.glanceMap.nodeOf('/').children)", 30)
         p.js("document.getElementById('newdlg').open && document.getElementById('newdlg').close(), true")
+        p.wait("document.getElementById('projectdlg').open === true", 6)
+        p.js("document.getElementById('projectdlg').open && document.getElementById('proj-browse').click(), true")
         time.sleep(2)
         rect = lambda sel: p.js("(() => { const r = document.querySelector(%r).getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()" % sel)
         check("menu button shown", rect("#menu")[2] > 0)

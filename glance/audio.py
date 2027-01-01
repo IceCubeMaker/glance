@@ -22,7 +22,7 @@ def _samples(data: bytes, sw: int, nch: int) -> list[int]:
     fmt = {1: 'b', 2: 'h', 4: 'i'}.get(sw)
     if not fmt:
         return []
-    total = (len(data) // sw)
+    total = len(data) // sw
     return list(struct.unpack('<' + fmt * total, data[:total * sw]))
 
 

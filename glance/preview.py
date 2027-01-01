@@ -56,12 +56,10 @@ def _is_text_sample(data):
         data.decode("utf-8")
         return True
     except UnicodeDecodeError as e:
-        # allow a cut multibyte char only at the very end
         return e.start > 0 and e.end == len(data)
 
 
 def kind_of(path):
-    """Return the preview kind for path, by extension then by sniffing bytes."""
     ext = pathlib.Path(path).suffix.lower().lstrip(".")
     if ext in EXT_KIND:
         return EXT_KIND[ext]
@@ -76,10 +74,9 @@ def kind_of(path):
 
 
 def check(path):
-    """Raise ToolError if path must not be previewed."""
     p = pathlib.Path(os.path.abspath(path))
     mounts = tools.net_mounts()
-    if _under_mount(str(p), mounts):   # before realpath: resolving inside a stale sshfs mount hangs
+    if _under_mount(str(p), mounts):
         raise tools.ToolError("refusing to preview a network path: %s" % path)
     real = _real(path)
     rp = pathlib.Path(real)
@@ -101,7 +98,6 @@ def check(path):
 
 
 def text_preview(path, max_bytes=65536, max_lines=400):
-    """Return a bounded text preview of path."""
     real = check(path)
     size = os.path.getsize(real)
     with open(real, "rb") as f:
@@ -135,7 +131,6 @@ def _event_target(ev):
 
 
 def _parse_hunk_new_lines(diff):
-    # yields new-file line numbers for added lines
     line_no = None
     for line in diff.splitlines():
         m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
@@ -149,39 +144,27 @@ def _parse_hunk_new_lines(diff):
             line_no += 1
         elif line.startswith("-") and not line.startswith("---"):
             continue
-        if line.startswith(" ") or line == "":
+        elif line.startswith(" ") or line == "":
             line_no += 1
         elif line.startswith("\\"):
             continue
-        # unknown line in hunk; keep going cautiously
-        continue
 
 
 def marks(path, events_list):
-    """Return per-session changed line numbers for path from write events."""
     wanted = os.path.abspath(path)
     starts = {}
     for ev in events_list or []:
-        if ev.get("kind") != "write":
-            continue
-        phase = ev.get("phase")
-        sid = ev.get("session")
-        eid = ev.get("id")
-        if phase == "start" and sid and eid:
+        if ev.get("kind") == "write" and ev.get("phase") == "start" and ev.get("session") and ev.get("id"):
             target = _event_target(ev)
             if target:
-                starts[(sid, eid)] = target
+                starts[(ev["session"], ev["id"])] = target
     line_owner = {}
     for ev in events_list or []:
-        if ev.get("kind") != "write" or ev.get("phase") != "end":
+        if ev.get("kind") != "write" or ev.get("phase") != "end" or ev.get("exit") != 0:
             continue
         sid = ev.get("session")
-        eid = ev.get("id")
-        if ev.get("exit") != 0:
-            continue
         data = ev.get("data") or {}
-        # writes record their absolute path; older events only a target relative to the project root
-        target = os.path.abspath(data["path"]) if isinstance(data.get("path"), str) else starts.get((sid, eid))
+        target = os.path.abspath(data["path"]) if isinstance(data.get("path"), str) else starts.get((sid, ev.get("id")))
         if target != wanted:
             continue
         diff = data.get("diff")
@@ -196,16 +179,7 @@ def marks(path, events_list):
     by_session = {}
     for line, sid in line_owner.items():
         by_session.setdefault(sid, set()).add(line)
-    out = []
-    seen = set()
-    # preserve order of sessions as they last appeared in line ownership scan
-    ordered = []
-    for ev in events_list or []:
-        sid = ev.get("session")
-        if sid in by_session and sid not in seen:
-            # only include if it still owns any lines
-            pass
-    # build in deterministic order: sessions by first time they own a line in end-event order
+    ordered, seen = [], set()
     for ev in events_list or []:
         if ev.get("kind") != "write" or ev.get("phase") != "end":
             continue
@@ -213,11 +187,11 @@ def marks(path, events_list):
         if sid in by_session and sid not in seen:
             ordered.append(sid)
             seen.add(sid)
+    out = []
     for sid in ordered:
         lines = sorted(by_session.get(sid, ()))
         if lines:
             out.append({"session": sid, "lines": lines})
-    # include any sessions not seen in end-order but present
     for sid, lines in by_session.items():
         if sid not in seen and lines:
             out.append({"session": sid, "lines": sorted(lines)})
@@ -241,7 +215,7 @@ def _run(cmd, timeout=25):
     try:
         return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=timeout)
-    except FileNotFoundError as e:
+    except FileNotFoundError:
         raise tools.ToolError("preview tool missing: %s" % cmd[0])
     except subprocess.TimeoutExpired:
         raise tools.ToolError("preview command timed out: %s" % cmd[0])
@@ -260,8 +234,34 @@ def _tmp_out(thumbs, suffix=".png"):
 
 
 def _magick():
-    # prefer magick, fall back to convert for image; caller uses magick name
     return "magick"
+
+
+def _unlink(path):
+    try:
+        if path and os.path.exists(path):
+            os.unlink(path)
+    except Exception as err:
+        print(f"[preview] cleanup failed for {path}: {err}", flush=True)
+
+
+def _rmdir(path):
+    try:
+        for n in os.listdir(path):
+            os.unlink(os.path.join(path, n))
+        os.rmdir(path)
+    except Exception as err:
+        print(f"[preview] office temp cleanup failed: {err}", flush=True)
+
+
+def _pdf_to_png(pdf, out, max_px):
+    base = out[:-4]
+    proc = _run(["pdftoppm", "-png", "-f", "1", "-l", "1", "-scale-to", str(max_px), "-singlefile", pdf, base])
+    produced = base + ".png"
+    if proc.returncode != 0 or not os.path.exists(produced) or os.path.getsize(produced) == 0:
+        err = (proc.stderr or b"").decode(errors="replace").strip()
+        raise tools.ToolError("preview failed: %s" % (err or proc.returncode))
+    os.replace(produced, out)
 
 
 def _office_to_pdf(path, thumbs):
@@ -270,8 +270,7 @@ def _office_to_pdf(path, thumbs):
         try:
             env = os.environ.copy()
             env["HOME"] = tmpdir
-            cmd = ["soffice", "--headless", "--convert-to", "pdf", "--outdir", tmpdir, path]
-            proc = _run(cmd, timeout=60)
+            proc = _run(["soffice", "--headless", "--convert-to", "pdf", "--outdir", tmpdir, path], timeout=60)
             pdfs = [os.path.join(tmpdir, n) for n in os.listdir(tmpdir) if n.lower().endswith(".pdf")]
             if proc.returncode != 0 or not pdfs:
                 err = (proc.stderr or b"").decode(errors="replace").strip()
@@ -279,18 +278,11 @@ def _office_to_pdf(path, thumbs):
             pdfs.sort()
             return pdfs[0], tmpdir
         except Exception:
-            # cleanup tempdir on failure
-            try:
-                for n in os.listdir(tmpdir):
-                    os.unlink(os.path.join(tmpdir, n))
-                os.rmdir(tmpdir)
-            except Exception as err:
-                print(f"[preview] office temp cleanup failed: {err}", flush=True)
+            _rmdir(tmpdir)
             raise
 
 
 def thumbnail(path, max_px=800):
-    """Return path to a cached PNG thumbnail for path, or raise ToolError."""
     real = check(path)
     kind = kind_of(real)
     thumbs = _thumb_dir()
@@ -305,74 +297,40 @@ def thumbnail(path, max_px=800):
             if kind == "svg":
                 cmd += ["-background", "none"]
             cmd += [real + "[0]", "-thumbnail", "%dx%d>" % (max_px, max_px), "png:" + tmp]
-            proc = _run(cmd)
-            _check_ok(proc, tmp)
+            _check_ok(_run(cmd), tmp)
         elif kind == "pdf":
-            base = tmp[:-4]  # pdftoppm adds .png
-            # pdftoppm writes <base>.png when -singlefile
-            cmd = ["pdftoppm", "-png", "-f", "1", "-l", "1", "-scale-to", str(max_px),
-                   "-singlefile", real, base]
-            proc = _run(cmd)
-            # pdftoppm creates base + ".png"
-            produced = base + ".png"
-            if proc.returncode != 0 or not os.path.exists(produced) or os.path.getsize(produced) == 0:
-                err = (proc.stderr or b"").decode(errors="replace").strip()
-                raise tools.ToolError("preview failed: %s" % (err or proc.returncode))
-            os.replace(produced, tmp)
+            _pdf_to_png(real, tmp, max_px)
         elif kind == "video":
-            cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "3", "-i", real,
-                   "-frames:v", "1", "-vf", "scale='min(%d,iw)':-2" % max_px, "-y", tmp]
+            vf = "scale='min(%d,iw)':-2" % max_px
+            cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "3", "-i", real, "-frames:v", "1", "-vf", vf, "-y", tmp]
             proc = _run(cmd)
             if proc.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
-                cmd2 = ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "0", "-i", real,
-                        "-frames:v", "1", "-vf", "scale='min(%d,iw)':-2" % max_px, "-y", tmp]
-                proc = _run(cmd2)
+                fallback = cmd.copy()
+                fallback[5] = "0"
+                proc = _run(fallback)
             _check_ok(proc, tmp)
         elif kind == "audio":
-            cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", real,
-                   "-filter_complex", "showwavespic=s=%dx%d:colors=#d8c2bd" % (max_px, max(1, max_px // 4)),
-                   "-frames:v", "1", "-y", tmp]
-            proc = _run(cmd)
-            _check_ok(proc, tmp)
+            _check_ok(_run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", real,
+                            "-filter_complex", "showwavespic=s=%dx%d:colors=#d8c2bd" % (max_px, max(1, max_px // 4)),
+                            "-frames:v", "1", "-y", tmp]), tmp)
         elif kind == "font":
-            cmd = [_magick(), "-size", "%dx%d" % (max_px, max(1, max_px // 2)), "xc:none",
-                   "-font", real, "-fill", "#f1dfda", "-pointsize", str(max(8, max_px // 12)),
-                   "-gravity", "center", "-annotate", "0", "Aa Bb Cc 123", tmp]
-            proc = _run(cmd)
-            _check_ok(proc, tmp)
+            _check_ok(_run([_magick(), "-size", "%dx%d" % (max_px, max(1, max_px // 2)), "xc:none",
+                            "-font", real, "-fill", "#f1dfda", "-pointsize", str(max(8, max_px // 12)),
+                            "-gravity", "center", "-annotate", "0", "Aa Bb Cc 123", tmp]), tmp)
         elif kind == "office":
             pdf, tmpdir = _office_to_pdf(real, thumbs)
             try:
-                # reuse pdf route logic directly
-                base = tmp[:-4]
-                cmd = ["pdftoppm", "-png", "-f", "1", "-l", "1", "-scale-to", str(max_px),
-                       "-singlefile", pdf, base]
-                proc = _run(cmd)
-                produced = base + ".png"
-                if proc.returncode != 0 or not os.path.exists(produced) or os.path.getsize(produced) == 0:
-                    err = (proc.stderr or b"").decode(errors="replace").strip()
-                    raise tools.ToolError("preview failed: %s" % (err or proc.returncode))
-                os.replace(produced, tmp)
+                _pdf_to_png(pdf, tmp, max_px)
             finally:
-                try:
-                    for n in os.listdir(tmpdir):
-                        os.unlink(os.path.join(tmpdir, n))
-                    os.rmdir(tmpdir)
-                except Exception as err:
-                    print(f"[preview] office temp cleanup failed: {err}", flush=True)
+                _rmdir(tmpdir)
         else:
             raise tools.ToolError("cannot show this file")
         os.replace(tmp, str(out))
         return str(out)
     except Exception:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except Exception as err:
-            print(f"[preview] thumb temp cleanup failed: {err}", flush=True)
+        _unlink(tmp)
         raise
 
 
 def raw_ok(path):
-    """True when the browser can render the file bytes directly."""
     return kind_of(path) in ("image", "model")

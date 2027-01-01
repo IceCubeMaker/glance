@@ -63,8 +63,7 @@ def simulate(rgb: tuple[float, float, float], deficiency: str) -> tuple[float, f
     if not m:
         raise ValueError(f"unknown deficiency: {deficiency}")
     lin = [srgb_to_linear(v) for v in rgb]
-    out = [sum(m[i][j] * lin[j] for j in range(3)) for i in range(3)]
-    return tuple(linear_to_srgb(v) for v in out)
+    return tuple(linear_to_srgb(sum(m[i][j] * lin[j] for j in range(3))) for i in range(3))
 
 
 def redmean_distance(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:

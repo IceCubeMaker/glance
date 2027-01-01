@@ -49,11 +49,7 @@ def configured_window(provider: dict[str, Any] | None) -> int | None:
     p = provider or {}
     limit = p.get("limit")
     if isinstance(limit, dict):
-        vals = []
-        for k in ("context", "output"):
-            v = limit.get(k)
-            if isinstance(v, int) and v > 0:
-                vals.append(v)
+        vals = [limit[k] for k in ("context", "output") if isinstance(limit.get(k), int) and limit[k] > 0]
         if vals:
             return min(vals)
     for k in ("context_window", "num_ctx", "n_ctx", "max_context"):

@@ -22,17 +22,27 @@ Anthropic provider), `bubblewrap`, `socat` (Claude Code's sandbox) and `passt` f
 
 ## Phone
 
-Below 760 px wide the page switches to a phone layout: agents behind the ☰ menu, the map full width (drag, pinch,
-tap, double-tap), the agent panel below it. The server listens on 127.0.0.1 only; to reach it from a phone, put a
-proxy you trust in front (e.g. `tailscale serve --bg --https=8443 http://127.0.0.1:47740` for your tailnet only)
+Below 760 px wide the page switches to a phone layout: agents behind the ☰ menu, the map on top (drag, pinch,
+tap, double-tap), and the selected agent's panel in the bottom third — chat with your messages, its replies and
+inline approvals, or, when you tap a file, an editor for that file (Save writes it inside the project folder).
+The server listens on 127.0.0.1 only; to reach it from a phone, put a proxy you trust in front (e.g. `tailscale serve
+--bg --https=8443 http://127.0.0.1:47740` for your tailnet only)
 and name it in `GLANCE_HOSTS` (e.g. `GLANCE_HOSTS=myserver.tail1234.ts.net:8443`), since requests naming any other
 host are refused (DNS rebinding). Whoever reaches the page controls the agents: never expose it to the internet.
+
+Glance is project-first: pick a folder (empty is fine) to create a project before adding agents — agents start in
+that folder, and the map stays locked inside it (the **Project** toolbar button) while the whole-PC world map is the
+separate **Everything** view. The top-bar switcher shows the current project and switches between them; older
+sessions without a folder are archived (hidden, kept on disk) under the switcher's Archived toggle.
 
 ### On your phone
 
 Installability needs https (e.g. `tailscale serve --bg --https=8443 http://127.0.0.1:47740`) and `GLANCE_HOSTS` set to
-that hostname, as above. Open the page in the phone's browser, then browser menu → Install app / Add to Home screen:
+that hostname, as above. Open the page in the phone's browser (Chrome on Android, with Tailscale connected), wait
+for the map, then browser menu → Install app (⋮ → Install app / Add to Home screen → Install):
 glance gets its own icon and opens in its own window without the address bar. The status bar follows the theme colour.
+On first run with no projects yet, glance opens its folder picker — dismiss it with Browse Everything, or choose a
+folder to create your first project.
 
 ## Running
 

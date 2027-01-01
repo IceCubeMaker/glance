@@ -30,10 +30,6 @@ def _run(cmd, cwd, timeout=600):
         return f"[mutation] {e}", 1
 
 
-def _which(name):
-    return shutil.which(name)
-
-
 def _parse_mutmut_results(text: str) -> list[dict[str, Any]]:
     """Parse mutmut results output (v2/v3-ish). Returns surviving mutants."""
     surviving = []
@@ -110,18 +106,13 @@ def _enrich_mutmut_survivors(root: pathlib.Path, survivors: list[dict[str, Any]]
 
 
 def _mutmut_gate(root: pathlib.Path, test_cmds: list[dict[str, Any]], min_score: float, timeout: int) -> dict[str, Any]:
-    if not _which("mutmut"):
+    if not shutil.which("mutmut"):
         return {"ok": True, "skipped": ["mutmut not installed: mutation gate skipped"], "problems": [], "surviving": [], "score": None}
-    # Run tests first command context is assumed already green.
-    # mutmut 3 uses `mutmut run` and stores results; `mutmut results` lists survivors.
-    cmd = ["mutmut", "run"]
-    out, code = _run(cmd, cwd=str(root), timeout=timeout)
-    # collect survivors
+    out, _ = _run(["mutmut", "run"], cwd=str(root), timeout=timeout)
     res_out, _ = _run(["mutmut", "results"], cwd=str(root), timeout=120)
     survivors = _parse_mutmut_results(res_out)
     if survivors:
         survivors = _enrich_mutmut_survivors(root, survivors)
-    # try json summary if available
     j_out, j_code = _run(["mutmut", "export", "json"], cwd=str(root), timeout=120)
     if j_code == 0 and j_out.strip().startswith("{"):
         try:
@@ -132,26 +123,19 @@ def _mutmut_gate(root: pathlib.Path, test_cmds: list[dict[str, Any]], min_score:
             survived = [m for m in mutants if isinstance(m, dict) and str(m.get("status", "")).lower() == "survived"]
             if not survivors and survived:
                 survivors = _parse_json_mutants(json.dumps(survived))
-            score = _score(total, killed)
-            return _result(score, min_score, survivors, out + "\n" + res_out)
+            return _result(_score(total, killed), min_score, survivors, out + "\n" + res_out)
         except Exception as e:
-            msg = f"[mutation] mutmut export parse failed: {e}"
-            print(msg, flush=True)
-    # mutmut v3 summary: "N/M  🎉 K ... 🙁 S ..."
-    m = re.search(r"(\d+)/(\d+)\s+.*?🎉\s+(\d+).*?🙁\s+(\d+)", out + "\n" + res_out, re.S)
+            print(f"[mutation] mutmut export parse failed: {e}", flush=True)
+    combined = out + "\n" + res_out
     score = None
+    m = re.search(r"(\d+)/(\d+)\s+.*?🎉\s+(\d+).*?🙁\s+(\d+)", combined, re.S)
     if m:
-        total = int(m.group(2))
-        killed = int(m.group(3))
-        # treat timeout/suspicious as not survived; score based on killed/total
-        score = _score(total, killed)
-    # fallback: parse counts from output
+        score = _score(int(m.group(2)), int(m.group(3)))
     if score is None:
-        m = re.search(r"(\d+)/(\d+)\s+mutants killed", out + "\n" + res_out, re.I)
+        m = re.search(r"(\d+)/(\d+)\s+mutants killed", combined, re.I)
         if m:
-            killed, total = int(m.group(1)), int(m.group(2))
-            score = _score(total, killed)
-    return _result(score, min_score, survivors, out + "\n" + res_out)
+            score = _score(int(m.group(2)), int(m.group(1)))
+    return _result(score, min_score, survivors, combined)
 
 
 def _generic_gate(root: pathlib.Path, cfg: dict[str, Any], timeout: int) -> dict[str, Any]:
@@ -162,7 +146,7 @@ def _generic_gate(root: pathlib.Path, cfg: dict[str, Any], timeout: int) -> dict
     out, code = _run(["bash", "-lc", cmd], cwd=str(root), timeout=timeout)
     fmt = (cfg.get("format") or "").lower()
     survivors = _parse_json_mutants(out) if "json" in fmt or out.lstrip().startswith(("{", "[")) else _parse_mutmut_results(out)
-    if survivors and _which("mutmut"):
+    if survivors and shutil.which("mutmut"):
         survivors = _enrich_mutmut_survivors(root, survivors)
     score = None
     m = re.search(r"mutation score\s*[:=]\s*([0-9.]+)%?", out, re.I)
@@ -209,21 +193,20 @@ def mutation_gate(root: str | pathlib.Path, project: dict[str, Any] | None = Non
     test_cmds = project.get("tests") or []
     if cfg:
         return _generic_gate(root, cfg, timeout=int(cfg.get("timeout", timeout)))
-    # auto-detect: only for python projects with mutmut installed
     has_py = any(p.suffix == ".py" for p in root.rglob("*.py") if ".git" not in p.parts)
-    if has_py and _which("mutmut") and (root / "setup.cfg").exists() or (root / "pyproject.toml").exists():
-        # only auto-run when mutmut config exists, to avoid surprise long runs
+    if has_py and shutil.which("mutmut") and (root / "setup.cfg").exists() or (root / "pyproject.toml").exists():
         has_mutmut_cfg = False
         for name in ("pyproject.toml", "setup.cfg", "mutmut.ini"):
             p = root / name
-            if p.exists():
-                try:
-                    t = p.read_text(errors="ignore")
-                except OSError:
-                    t = ""
-                if "mutmut" in t.lower():
-                    has_mutmut_cfg = True
-                    break
+            if not p.exists():
+                continue
+            try:
+                t = p.read_text(errors="ignore")
+            except OSError:
+                t = ""
+            if "mutmut" in t.lower():
+                has_mutmut_cfg = True
+                break
         if has_mutmut_cfg:
             min_score = float(project.get("mutation_min_score", 0.8))
             return _mutmut_gate(root, test_cmds, min_score=min_score, timeout=timeout)

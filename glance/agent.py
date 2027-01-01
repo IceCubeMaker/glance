@@ -121,6 +121,34 @@ def min_note(t):
     return "  -- must be worked on for %d min before it can be done (%d min so far)" % (t["min_minutes"], done)
 
 
+def _clean_task(t, worked_before):
+    if not isinstance(t, dict):
+        return None
+    text = str(t.get("text", "")).strip()
+    if not text:
+        return None
+    item = {"text": text[:2000], "state": t.get("state") if t.get("state") in ("todo", "doing", "review", "accepted", "redo") else "todo"}
+    if t.get("feedback"):
+        item["feedback"] = str(t["feedback"])[:2000]
+    if t.get("auto"):
+        item["auto"] = True
+    for key, limit in (("schedule", 40), ("trigger", 40), ("from", 40)):
+        if isinstance(t.get(key), str):
+            item[key] = t[key][:limit]
+    mins = t.get("min_minutes")
+    if isinstance(mins, (int, float)) and not isinstance(mins, bool) and 0 < mins <= 24 * 60:
+        item["min_minutes"] = int(mins)
+        sent = float(t.get("worked") or 0) if isinstance(t.get("worked"), (int, float)) else 0.0
+        item["worked"] = max(sent, worked_before.get(item["text"], 0))
+    check = t.get("check")
+    if isinstance(check, str) and check.strip():
+        item["check"] = check.strip()[:500]
+        c = t.get("checked")
+        if isinstance(c, dict) and c.get("check") == item["check"]:
+            item["checked"] = {"ok": bool(c.get("ok")), "ts": c.get("ts"), "check": item["check"]}
+    return item
+
+
 MORE_WORK = ("Look for more to do within this task: edge cases, tests for untested paths, error handling and messages, "
              "docs, removing dead code, simplifying, performance, and a reviewer subagent trying to break it.")
 
@@ -208,13 +236,7 @@ class Agent:
             + body
         )
 
-    def compact_if_needed(self):
-        r = self.runner
-        limit = r.context_limit()
-        before = tokens(self.messages)
-        if before < limit * COMPACT_AT or len(self.messages) < 6:
-            return False
-        # keep the newest messages up to KEEP_TAIL of the context, starting at an assistant/user message
+    def _compact_cut(self, limit):
         cut, kept = len(self.messages), 0
         for i in range(len(self.messages) - 1, 1, -1):
             kept += tokens([self.messages[i]])
@@ -224,6 +246,15 @@ class Agent:
                 cut = i
         if cut >= len(self.messages) - 1 or cut <= 2:
             cut = max(2, next((i for i in range(len(self.messages) - 2, 1, -1) if self.messages[i]["role"] in ("assistant", "user")), 2))
+        return cut
+
+    def compact_if_needed(self):
+        r = self.runner
+        limit = r.context_limit()
+        before = tokens(self.messages)
+        if before < limit * COMPACT_AT or len(self.messages) < 6:
+            return False
+        cut = self._compact_cut(limit)
         middle = self.messages[1:cut]
         cid = r.session.new_id()
         r.session.emit("compact", "start", agent=self.id, id=cid, detail="summarising %d older messages" % len(middle))
@@ -236,7 +267,7 @@ class Agent:
             summary = "(the summary failed: %s; earlier messages were dropped)" % e
         note = {"role": "user", "content": "[glance] Your conversation was compacted. Summary of your earlier work:\n" + summary}
         tail = self.messages[cut:]
-        if tail and tail[0]["role"] == "user":   # no two user messages in a row
+        if tail and tail[0]["role"] == "user":
             tail[0] = dict(tail[0], content=note["content"] + "\n\n" + str(tail[0]["content"]))
             self.messages = [self.messages[0]] + tail
         else:
@@ -246,53 +277,145 @@ class Agent:
                        data={"before": before, "after": after, "summary": summary[:4000], "dropped": len(middle)})
         return True
 
-    def turn(self, user_text):
-        """One round: until the model answers without tools. Returns (final text, status), see rounds.Rounds."""
-        r = self.runner
-        if self.messages[-1]["role"] == "user":   # the last round failed before the model answered
+    def _visible_specs(self, r):
+        hidden = MAIN_ONLY if self.kind != "main" else NEEDS_USER if r.alone() else ()
+        if not r.session.meta.get("can_task"):
+            hidden = tuple(hidden) + ("give_task",)
+        sid = self.runner.session.id if self.kind == "main" else self.id
+        hidden = tuple(hidden) + org_hidden(sid)
+        return [s for s in tools.SPECS if s["name"] not in hidden]
+
+    def _append_note(self, text):
+        self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + text
+
+    def _refresh_step(self, r):
+        if self.kind != "main":
+            return
+        if getattr(self, "brief_seen", None) != r.brief_version:
+            self._append_note("\n\n[glance] The user changed your identity or tasks." + r.brief_text())
+            self.brief_seen = r.brief_version
+        if r.has_answers():
+            self._append_note("\n\n" + r.take_answers())
+        self._org_wipe(self.messages[-1]["content"])
+        self._org_inbox()
+
+    def _build_ctx(self, r):
+        return tools.Ctx(r.session, self.id, r.root, spawn=r.spawn if self.kind == "main" else None, claims=Claims(r, self.id),
+                         brief=r if self.kind == "main" else None,
+                         waiter=lambda kind, fields: r.gate(self.id, kind, fields), stopped=lambda: r.stopping,
+                         grants=lambda: r.session.meta["grants"] if "grants" in r.session.meta
+                         else [{"path": str(r.root), "mode": "rw"}])
+
+    def _prepare_turn(self, user_text, r):
+        if self.messages[-1]["role"] == "user":
             user_text = "%s\n\n%s" % (self.messages.pop()["content"], user_text)
         self.messages.append({"role": "user", "content": user_text})
         if self.kind == "main":
             self._org_wipe(user_text)
         r.root = r.workdir()
-        ctx = tools.Ctx(r.session, self.id, r.root, spawn=r.spawn if self.kind == "main" else None, claims=Claims(r, self.id),
-                        brief=r if self.kind == "main" else None,
-                        waiter=lambda kind, fields: r.gate(self.id, kind, fields), stopped=lambda: r.stopping,
-                        grants=lambda: r.session.meta["grants"] if "grants" in r.session.meta
-                        else [{"path": str(r.root), "mode": "rw"}])   # sessions from before grants existed
-        # tell the model what it may use (access may have changed since its last turn)
-        self.messages[-1]["content"] += "\n\n[glance] Working directory: %s. Your access right now: %s" % (r.root, ctx.access_text())
+        ctx = self._build_ctx(r)
+        self._append_note("\n\n[glance] Working directory: %s. Your access right now: %s" % (r.root, ctx.access_text()))
         if self.kind == "main":
-            self.messages[-1]["content"] += r.brief_text()
+            self._append_note(r.brief_text())
             self.brief_seen = r.brief_version
+        return ctx
+
+    def _repair_calls(self, reply, specs):
+        names = {s["name"] for s in specs}
+        rescued = 0
+        if not reply.tool_calls and reply.text:
+            found = repair.rescue_calls(reply.text, names, raw_names=True)
+            if found:
+                reply.tool_calls = [dict(c, id="call_" + os.urandom(4).hex()) for c in found]
+                reply.raw, rescued = None, len(found)
+        notes = {}
+        fixed = []
+        for call in reply.tool_calls or []:
+            call, said = repair.normalise(call, specs)
+            fixed.append(call)
+            if said:
+                notes[call["id"]] = said
+        reply.tool_calls = fixed
+        return rescued, notes
+
+    def _record_reply(self, r, reply, rescued, notes, wid):
+        info = {}
+        if reply.usage:
+            info["usage"] = reply.usage
+        if rescued:
+            info["rescued"] = rescued
+        if notes:
+            info["repaired"] = len(notes)
+        r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=0, data=info or None)
+        msg = {"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls}
+        if reply.raw is not None:
+            msg["raw"] = reply.raw
+        if getattr(reply, "raw_text", None):
+            msg["raw_text"] = reply.raw_text
+        self.messages.append(msg)
+        if reply.text and not rescued:
+            r.session.emit("say", agent=self.id, detail=reply.text)
+
+    def _run_tool_call(self, r, ctx, call, loops, notes):
+        if r.stopping:
+            text, err = "not run: stopped by the user", True
+        else:
+            try:
+                text, err = tools.run(ctx, call["name"], call["args"])
+            except Exception as e:
+                text, err = "harness error: %s: %s" % (type(e).__name__, e), True
+            text = repair.fit(text, r.context_limit())
+            if err:
+                se = repair.extract_error(text)
+                if se:
+                    text = repair.format_error(se) + "\n\n" + text
+                if loops.see_error(call["name"], text):
+                    text += "\n\n[glance] The same error signature repeated %d times. Stop retrying the same fix; change approach, inspect the real cause, or escalate." % loops.err_count
+            if loops.see(call["name"], call["args"], text):
+                if loops.count == repair.Loops.AT:
+                    r.session.emit("loop", agent=self.id, detail="the same %s call %d times in a row" % (call["name"], loops.count))
+                text += repair.Loops.note(loops.count)
+            if notes.get(call["id"]):
+                text = "[glance] %s.\n%s" % ("; ".join(notes[call["id"]]), text)
+        res = {"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": text}
+        if err:
+            res["is_error"] = True
+        self.messages.append(res)
+
+    def _provider_error(self, r, e, wid, retries, last_err_sig, same_err):
+        r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
+        daily = "per-day" in str(e) or "per day" in str(e) or (e.retry_after or 0) > 90
+        sig = (type(e).__name__, str(e)[:200], bool(e.retry), bool(daily))
+        same_err = same_err + 1 if sig == last_err_sig else 1
+        if e.retry and not daily and retries < 4 and same_err < 3 and not r.falls_on:
+            retries += 1
+            wait = min(e.retry_after or 5 * 2**retries, 90)
+            r.session.emit("error", agent=self.id, detail="%s (retrying in %d s)" % (e, wait))
+            end = time.time() + wait
+            while time.time() < end and not r.stopping:
+                time.sleep(0.5)
+            return True, retries, sig, same_err, None, None
+        r.session.emit("error", agent=self.id, detail=str(e))
+        status = ("wait", time.time() + (e.retry_after or 3600)) if daily else "error"
+        return False, retries, sig, same_err, str(e), status
+
+    def turn(self, user_text):
+        """One round: until the model answers without tools. Returns (final text, status), see rounds.Rounds."""
+        r = self.runner
+        ctx = self._prepare_turn(user_text, r)
         retries = 0
         last_err_sig = None
         same_err = 0
         loops = repair.Loops()
         for _ in range(MAX_STEPS[self.kind]):
-            hidden = MAIN_ONLY if self.kind != "main" else NEEDS_USER if r.alone() else ()
-            if not r.session.meta.get("can_task"):   # the user allowed it to give tasks to nobody
-                hidden = tuple(hidden) + ("give_task",)
-            sid = self.runner.session.id if self.kind == "main" else self.id
-            hidden = tuple(hidden) + org_hidden(sid)
-            specs = [s for s in tools.SPECS if s["name"] not in hidden]
+            specs = self._visible_specs(r)
             if r.stopping:
                 return "stopped by the user", "stopped"
             try:
                 self.compact_if_needed()
             except Stopped:
                 return "stopped by the user", "stopped"
-            # identity or tasks edited while it works: told before its next step (added to the newest message,
-            # which has not been sent yet, so the conversation stays well-formed)
-            if self.kind == "main" and getattr(self, "brief_seen", None) != r.brief_version:
-                self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + \
-                    "\n\n[glance] The user changed your identity or tasks." + r.brief_text()
-                self.brief_seen = r.brief_version
-            if self.kind == "main" and r.has_answers():   # answered while it worked: told before its next step
-                self.messages[-1]["content"] = str(self.messages[-1].get("content") or "") + "\n\n" + r.take_answers()
-            if self.kind == "main":
-                self._org_wipe(self.messages[-1]["content"])
-                self._org_inbox()
+            self._refresh_step(r)
             wid = r.session.new_id()
             r.session.emit("wait-model", "start", agent=self.id, id=wid)
             try:
@@ -302,93 +425,18 @@ class Agent:
                 r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
                 return "stopped by the user", "stopped"
             except providers.ProviderError as e:
-                r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=1)
-                # a daily quota or a long server-requested wait will not clear by retrying now
-                daily = (
-                    "per-day" in str(e)
-                    or "per day" in str(e)
-                    or (e.retry_after or 0) > 90
-                )
-                sig = (type(e).__name__, str(e)[:200], bool(e.retry), bool(daily))
-                if sig == last_err_sig:
-                    same_err += 1
-                else:
-                    same_err = 1
-                    last_err_sig = sig
-                if e.retry and not daily and retries < 4 and same_err < 3 and not r.falls_on:
-                    retries += 1
-                    wait = min(e.retry_after or 5 * 2**retries, 90)
-                    r.session.emit(
-                        "error",
-                        agent=self.id,
-                        detail="%s (retrying in %d s)" % (e, wait),
-                    )
-                    end = time.time() + wait
-                    while time.time() < end and not r.stopping:
-                        time.sleep(0.5)
+                retry, retries, last_err_sig, same_err, text, status = self._provider_error(
+                    r, e, wid, retries, last_err_sig, same_err)
+                if retry:
                     continue
-                r.session.emit("error", agent=self.id, detail=str(e))
-                return str(e), (
-                    "wait",
-                    time.time() + (e.retry_after or 3600),
-                ) if daily else "error"
+                return text, status
             retries = 0
-            # small models: tool calls written as text are rescued; names, argument names, JSON and types repaired
-            # (each repair is told to the model with the result and counted here, never passed off as a clean call)
-            names = {s["name"] for s in specs}
-            rescued = 0
-            if not reply.tool_calls and reply.text:
-                found = repair.rescue_calls(reply.text, names)
-                if found:
-                    reply.tool_calls = [dict(c, id="call_" + os.urandom(4).hex()) for c in found]
-                    reply.raw, rescued = None, len(found)   # (the native reply has no such calls: rebuilt from these)
-            notes = {}
-            fixed = []
-            for call in reply.tool_calls or []:
-                call, said = repair.normalise(call, specs)
-                fixed.append(call)
-                if said:
-                    notes[call["id"]] = said
-            reply.tool_calls = fixed
-            info = dict({"usage": reply.usage} if reply.usage else {}, **({"rescued": rescued} if rescued else {}),
-                        **({"repaired": len(notes)} if notes else {}))
-            r.session.emit("wait-model", "end", agent=self.id, id=wid, exit=0, data=info or None)
-            msg = {"role": "assistant", "content": reply.text, "tool_calls": reply.tool_calls}
-            if reply.raw is not None:
-                msg["raw"] = reply.raw
-            if getattr(reply, "raw_text", None):
-                msg["raw_text"] = reply.raw_text
-            self.messages.append(msg)
-            if reply.text and not rescued:   # (a rescued call is shown as the action it is, not as a message)
-                r.session.emit("say", agent=self.id, detail=reply.text)
+            rescued, notes = self._repair_calls(reply, specs)
+            self._record_reply(r, reply, rescued, notes, wid)
             if not reply.tool_calls:
                 return reply.text or "", "ok"
             for call in reply.tool_calls:
-                # every tool call gets a result (providers reject a history with an unanswered call)
-                if r.stopping:
-                    text, err = "not run: stopped by the user", True
-                else:
-                    try:
-                        text, err = tools.run(ctx, call["name"], call["args"])
-                    except Exception as e:
-                        text, err = "harness error: %s: %s" % (type(e).__name__, e), True
-                    text = repair.fit(text, r.context_limit())
-                    if err:
-                        se = repair.extract_error(text)
-                        if se:
-                            text = repair.format_error(se) + "\n\n" + text
-                        if loops.see_error(call["name"], text):
-                            text += "\n\n[glance] The same error signature repeated %d times. Stop retrying the same fix; change approach, inspect the real cause, or escalate." % loops.err_count
-                    if loops.see(call["name"], call["args"], text):   # (the bare result: notes differ between calls)
-                        if loops.count == repair.Loops.AT:
-                            r.session.emit("loop", agent=self.id, detail="the same %s call %d times in a row" % (call["name"], loops.count))
-                        text += repair.Loops.note(loops.count)
-                    if notes.get(call["id"]):
-                        text = "[glance] %s.\n%s" % ("; ".join(notes[call["id"]]), text)
-                res = {"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": text}
-                if err:
-                    res["is_error"] = True
-                self.messages.append(res)
+                self._run_tool_call(r, ctx, call, loops, notes)
         if self.kind != "main":
             r.session.emit("error", agent=self.id, detail="stopped after %d steps" % MAX_STEPS[self.kind])
         return "step limit reached", "limit"
@@ -588,39 +636,18 @@ class Runner(rounds.Rounds):
         if identity is not None:
             meta["identity"] = str(identity)[:20000]
         if tasks is not None:
-            clean = []
             worked_before = {t.get("text"): t.get("worked") or 0 for t in meta.get("tasks") or []}
+            clean = []
             for t in tasks[:200]:
-                if isinstance(t, dict) and str(t.get("text", "")).strip():
-                    item = {"text": str(t["text"]).strip()[:2000],
-                            "state": t.get("state") if t.get("state") in ("todo", "doing", "review", "accepted", "redo") else "todo"}
-                    if t.get("feedback"):
-                        item["feedback"] = str(t["feedback"])[:2000]
-                    if t.get("auto"):
-                        item["auto"] = True
-                    if isinstance(t.get("schedule"), str):
-                        item["schedule"] = t["schedule"][:40]
-                    if isinstance(t.get("trigger"), str):
-                        item["trigger"] = t["trigger"][:40]
-                    if isinstance(t.get("from"), str):   # given by another agent
-                        item["from"] = t["from"][:40]
-                    mins = t.get("min_minutes")
-                    if isinstance(mins, (int, float)) and not isinstance(mins, bool) and 0 < mins <= 24 * 60:   # must be worked on this long
-                        item["min_minutes"] = int(mins)
-                        sent = float(t.get("worked") or 0) if isinstance(t.get("worked"), (int, float)) else 0.0
-                        item["worked"] = max(sent, worked_before.get(item["text"], 0))   # (the page's copy may be older)
-                    if isinstance(t.get("check"), str) and t["check"].strip():   # a command that must pass for it to count as done
-                        item["check"] = t["check"].strip()[:500]
-                        c = t.get("checked")
-                        if isinstance(c, dict) and c.get("check") == item["check"]:   # its last result, while the check is the same
-                            item["checked"] = {"ok": bool(c.get("ok")), "ts": c.get("ts"), "check": item["check"]}
+                item = _clean_task(t, worked_before)
+                if item:
                     clean.append(item)
             meta["tasks"] = clean
         if title is not None and str(title).strip():
             meta["title"] = str(title).strip()[:70]
         self.brief_version += 1
         self._tasks_changed("user")
-        if no_questions:   # nobody answers from now on
+        if no_questions:
             self.close_requests(auto=True)
 
     def give_task(self, name, text):
@@ -647,20 +674,28 @@ class Runner(rounds.Rounds):
         return "task %d given to %s; it %s." % (number, r.session.meta.get("title") or r.session.id,
                                                  "starts on it now" if started else "is busy and gets to it after its current work")
 
-    def set_task(self, number, state):
+    def _tasks_payload(self, by, **extra):
+        data = {"identity": self.session.meta.get("identity", ""), "tasks": self.session.meta.get("tasks") or [], "by": by}
+        data.update(extra)
+        return data
+
+    def _task(self, number):
         tasks = self.session.meta.get("tasks") or []
         if not 1 <= number <= len(tasks):
             raise tools.ToolError("there is no task %d (you have %d)" % (number, len(tasks)))
         t = tasks[number - 1]
         if t.get("state") == "accepted":
             raise tools.ToolError("task %d was already accepted by the user" % number)
-        # crossing off means "please review": only the user accepts
+        return tasks, t
+
+    def set_task(self, number, state):
+        tasks, t = self._task(number)
         t["state"] = "review" if state == "done" else state
         self.session.save_meta()
-        self.session.emit("tasks", data={"identity": self.session.meta.get("identity", ""), "tasks": tasks, "by": "agent"})
+        self.session.emit("tasks", data=self._tasks_payload("agent"))
         if state == "doing" and not t.get("subtasks"):
             kind, steps = playbook(t.get("text", ""))
-            return ("task %d is now doing. Playbook (%s):\n%s\nCall plan with these as its subtasks (adapt them to the task)."
+            return ("task %d is now doing. Playbook (%s):\n%s\nWhen you start, call plan with this task's subtasks (adapt them to the task)."
                     % (number, kind, "\n".join("%d. %s" % (k + 1, s) for k, s in enumerate(steps))))
         return "task %d is now %s" % (number, "waiting for the user's review" if state == "done" else state)
 
@@ -668,14 +703,14 @@ class Runner(rounds.Rounds):
         """The plan of the task being done = its subtasks (shown under it in the page)."""
         tasks = self.session.meta.get("tasks") or []
         k = next((i for i, t in enumerate(tasks) if t.get("state") == "doing"), None)
-        if k is None:   # a plan while tasks are open: it belongs to the first open one, which is now being done
+        if k is None:
             k = next((i for i, t in enumerate(tasks) if t.get("state") in ("todo", "redo")), None)
             if k is None:
                 return ""
             tasks[k]["state"] = "doing"
         tasks[k]["subtasks"] = [{"text": s["text"], "state": s["state"]} for s in steps]
         self.session.save_meta()
-        self.session.emit("tasks", data={"identity": self.session.meta.get("identity", ""), "tasks": tasks, "by": "agent"})
+        self.session.emit("tasks", data=self._tasks_payload("agent"))
         return " as the subtasks of task %d" % (k + 1)
 
     def review(self, number, accept, feedback="", check=None):
@@ -691,14 +726,13 @@ class Runner(rounds.Rounds):
         else:
             t["state"] = "redo"
             t["feedback"] = (feedback or "").strip()[:2000] or "please redo it"
-            if isinstance(check, str) and check.strip():   # the user's own proof of the fix: it decides from now on
+            if isinstance(check, str) and check.strip():
                 t["check"] = check.strip()[:500]
                 t.pop("checked", None)
         self.brief_version += 1
         self.session.save_meta()
-        self.session.emit("tasks", data={"identity": self.session.meta.get("identity", ""), "tasks": tasks, "by": "user",
-                                         "review": {"number": number, "accepted": bool(accept), "feedback": t.get("feedback")}})
-        if not accept and not self.busy:   # send it back to work at once
+        self.session.emit("tasks", data=self._tasks_payload("user", review={"number": number, "accepted": bool(accept), "feedback": t.get("feedback")}))
+        if not accept and not self.busy:
             proof = ("\nThe user's check for it (it must pass before the task counts as done): %s" % t["check"]) if t.get("check") else ""
             self.say("Redo task %d (%s). Feedback from the user: %s%s\n\n[glance] Make this correction stick: first turn it "
                      "into a check that fails now (a test, a lint rule, a type, an assertion), then fix the cause until it "
@@ -981,6 +1015,27 @@ def set_grants(sid, grants):
         return _set_grants(sid, grants)
 
 
+def _live_session(sid):
+    s = events.get(sid)
+    if s is None or s.meta.get("closed"):
+        raise ValueError("this agent was deleted")
+    return s
+
+
+def _live_runner(sid):
+    r = runner_for(sid)
+    if r is None:
+        raise ValueError("this agent was deleted")
+    return r
+
+
+def _bump_brief(s, sid):
+    s.save_meta()
+    r = runners.get(sid)
+    if r is not None:
+        r.brief_version += 1
+
+
 def _set_grants(sid, grants):
     r = runner_for(sid)
     if r is None:
@@ -1009,27 +1064,20 @@ def _checked_grants(grants):
 
 def set_gates(sid, gates):
     """Checks every task of this agent must pass before it counts as done (lint, type check, tests): commands."""
-    s = events.get(sid)
-    if s is None or s.meta.get("closed"):
-        raise ValueError("this agent was deleted")
+    s = _live_session(sid)
     if not isinstance(gates, list) or not all(isinstance(g, str) for g in gates):
         raise ValueError("gates must be a list of commands")
     clean = [g.strip()[:500] for g in gates if g.strip()][:10]
     s.meta["gates"] = clean
     s.meta["gate_results"] = {k: v for k, v in (s.meta.get("gate_results") or {}).items() if k in clean}
-    s.save_meta()
-    r = runners.get(sid)
-    if r is not None:
-        r.brief_version += 1
+    _bump_brief(s, sid)
     return clean
 
 
 def set_repos(sid, repo, perms):
     """What the agent may do on one GitHub repo (owner/name) without asking: {push, force, prs, issues}; nothing true
     = no access. Applies to its next command."""
-    s = events.get(sid)
-    if s is None or s.meta.get("closed"):
-        raise ValueError("this agent was deleted")
+    s = _live_session(sid)
     if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ValueError("repo must be owner/name")
     if not isinstance(perms, dict) or any(k not in tools.REPO_PERMS or not isinstance(v, bool) for k, v in perms.items()):
@@ -1043,10 +1091,7 @@ def set_repos(sid, repo, perms):
     else:
         repos.pop(repo.lower(), None)
     s.meta["repos"] = repos
-    s.save_meta()
-    r = runners.get(sid)
-    if r is not None:
-        r.brief_version += 1   # told before its next step
+    _bump_brief(s, sid)
     return repos
 
 
@@ -1070,11 +1115,7 @@ def apply_seat(sid):
         root = project.get("root") if project else None
         if root:
             r.session.meta["root"] = root
-            perms = org.permissions_of(sid)
-            if "write" in perms:
-                grants = [{"path": root, "mode": "rw"}]
-            elif "read" in perms:
-                grants = [{"path": root, "mode": "ro"}]
+            grants = org.access_for(sid)
     set_grants(sid, grants)
     r.brief_version += 1
 
@@ -1157,9 +1198,7 @@ def org_brief(sid):
 
 def duplicate(sid):
     """A new idle agent copying root/provider/model/identity/title (+ " copy"), models and gates; no tasks, no history."""
-    s = events.get(sid)
-    if s is None or s.meta.get("closed"):
-        raise ValueError("this agent was deleted")
+    s = _live_session(sid)
     meta = s.meta
     title = (meta.get("title") or sid) + " copy"
     ns = start(
@@ -1261,9 +1300,7 @@ def watch_org():
 
 def set_can_task(sid, to):
     """Which agents this one may give tasks to (the user decides): a list of agent ids."""
-    s = events.get(sid)
-    if s is None or s.meta.get("closed"):
-        raise ValueError("this agent was deleted")
+    s = _live_session(sid)
     if not isinstance(to, list) or not all(isinstance(x, str) for x in to):
         raise ValueError("to must be a list of agent ids")
     clean = []
@@ -1275,19 +1312,14 @@ def set_can_task(sid, to):
         if x not in clean:
             clean.append(x)
     s.meta["can_task"] = clean
-    s.save_meta()
-    r = runners.get(sid)
-    if r is not None:
-        r.brief_version += 1   # told before its next step
+    _bump_brief(s, sid)
     return clean
 
 
 def set_deadline(sid, minutes, add=False):
     """Let the agent work only so long: it is stopped `minutes` from now (add=True: that much more than its current
     limit). 0 = no limit. The limit belongs to one stint of work: it is gone once the agent stops."""
-    r = runner_for(sid)
-    if r is None:
-        raise ValueError("this agent was deleted")
+    r = _live_runner(sid)
     if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 <= minutes <= 24 * 60:
         raise ValueError("minutes must be a number from 0 to 1440")
     with r.lock:
@@ -1367,9 +1399,7 @@ def watch_deadlines():
 
 def set_group(sid, group):
     """Which group the agent is listed under in the agents bar ("" = none)."""
-    s = events.get(sid)
-    if s is None or s.meta.get("closed"):
-        raise ValueError("this agent was deleted")
+    s = _live_session(sid)
     if not isinstance(group, str):
         raise ValueError("group must be text")
     group = " ".join(group.split())[:40]
@@ -1382,9 +1412,7 @@ def set_group(sid, group):
 
 
 def set_brief(sid, identity=None, tasks=None, title=None, no_questions=None):
-    r = runner_for(sid)
-    if r is None:
-        raise ValueError("this agent was deleted")
+    r = _live_runner(sid)
     if tasks is not None and not isinstance(tasks, list):
         raise ValueError("tasks must be a list")
     if no_questions is not None and not isinstance(no_questions, bool):
@@ -1394,9 +1422,7 @@ def set_brief(sid, identity=None, tasks=None, title=None, no_questions=None):
 
 
 def set_schedules(sid, items):
-    r = runner_for(sid)
-    if r is None:
-        raise ValueError("this agent was deleted")
+    r = _live_runner(sid)
     with r.lock:
         r.session.meta["schedules"] = schedule.clean(items, r.session.meta.get("schedules") or [])
         r.session.save_meta()
@@ -1406,9 +1432,7 @@ def set_schedules(sid, items):
 def set_commands(sid, program=None, mode=None, default=None):
     """Which programs the agent may run (set on the map like file access): one program's mode ("allow" / "ask" /
     "deny"; "inherit" = back to the default), and/or the default for programs not set. Applies to its next command."""
-    r = runner_for(sid)
-    if r is None:
-        raise ValueError("this agent was deleted")
+    r = _live_runner(sid)
     if default is not None and default not in tools.COMMAND_MODES:
         raise ValueError("default must be one of allow, ask, deny")
     if program is not None:
@@ -1430,6 +1454,14 @@ def set_commands(sid, program=None, mode=None, default=None):
         return {"default": rules.get("default", "allow"), "programs": dict(rules["programs"])}
 
 
+def _queue_task(r, kind, match, task):
+    tasks = [t for t in r.session.meta.get("tasks") or [] if t.get(kind) != match]
+    r.session.meta["tasks"] = tasks + [task]
+    r.brief_version += 1
+    r._tasks_changed(kind)
+    return len(tasks) + 1
+
+
 def run_schedule(sid, sch):
     """Start a scheduled run: its task is open again and the agent gets to work. False while it is busy."""
     r = runner_for(sid)
@@ -1437,19 +1469,14 @@ def run_schedule(sid, sch):
         raise ValueError("its provider is unknown")
     if r.busy:
         return False
-    tasks = [t for t in r.session.meta.get("tasks") or [] if t.get("schedule") != sch["id"]]
-    r.session.meta["tasks"] = tasks + [{"text": sch["text"], "state": "todo", "schedule": sch["id"]}]
-    r.brief_version += 1
-    r._tasks_changed("schedule")
-    return r.begin("[glance] Scheduled run, %s. Task %d:\n%s" % (time.strftime("%Y-%m-%d %H:%M"), len(tasks) + 1, sch["text"])) is True
+    n = _queue_task(r, "schedule", sch["id"], {"text": sch["text"], "state": "todo", "schedule": sch["id"]})
+    return r.begin("[glance] Scheduled run, %s. Task %d:\n%s" % (time.strftime("%Y-%m-%d %H:%M"), n, sch["text"])) is True
 
 
 def set_triggers(sid, items):
     """The agent's file triggers (triggers.py), replaced as a whole."""
     from glance import triggers
-    r = runner_for(sid)
-    if r is None:
-        raise ValueError("this agent was deleted")
+    r = _live_runner(sid)
     with r.lock:
         r.session.meta["triggers"] = triggers.clean(items, r.session.meta.get("triggers") or [], r.session.meta.get("grants") or [])
         r.session.save_meta()
@@ -1464,20 +1491,15 @@ def run_trigger(sid, trig, due):
         raise ValueError("its provider is unknown")
     if r.busy:
         return False
-    tasks = [t for t in r.session.meta.get("tasks") or [] if t.get("trigger") != trig["id"]]
-    r.session.meta["tasks"] = tasks + [{"text": trig["text"], "state": "todo", "trigger": trig["id"]}]
-    r.brief_version += 1
-    r._tasks_changed("trigger")
+    n = _queue_task(r, "trigger", trig["id"], {"text": trig["text"], "state": "todo", "trigger": trig["id"]})
     changed = "\n".join("- " + p for p in due.get("changed") or []) or "- " + trig["path"]
     signal = trig.get("signal") or "changed"
     return r.begin("[glance] Signal: %s emitted \"%s\"%s. Behind it:\n%s\nTask %d:\n%s" % (
-        trig["path"], signal, " (caused by another agent)" if due.get("by") else "", changed, len(tasks) + 1, trig["text"])) is True
+        trig["path"], signal, " (caused by another agent)" if due.get("by") else "", changed, n, trig["text"])) is True
 
 
 def review(sid, number, accept, feedback="", check=None):
-    r = runner_for(sid)
-    if r is None:
-        raise ValueError("this agent was deleted")
+    r = _live_runner(sid)
     try:
         number = int(number)
     except (TypeError, ValueError):

@@ -1,22 +1,3 @@
-"""Event log: the one contract between the agent engine and the views.
-
-Every session is a directory under $GLANCE_STATE/sessions/<id>/ with meta.json and
-events.jsonl (one JSON object per line). Events are only ever appended.
-
-Event fields:
-  seq      1, 2, 3 ... per session
-  ts       unix seconds (float)
-  session  session id
-  agent    "main" or a subagent id
-  kind     see KINDS
-  phase    "start" | "end" for paired events (tools, waits, asks, gates), absent otherwise
-  id       pairs a start with its end
-  icon     sprite name (usually == kind; "write-new" for created files)
-  target   file path or command
-  detail   free text (question, model message, reason ...)
-  exit     exit code on tool "end" events
-  data     kind-specific extras (diff, adds/dels, passed/failed, steps, output ...)
-"""
 import json
 import os
 import pathlib
@@ -26,16 +7,30 @@ import time
 
 TOOL_KINDS = ("explore", "write", "run", "rebuild", "download", "test", "review", "commit", "delegate")
 KINDS = TOOL_KINDS + ("start", "say", "think", "plan", "wait-model", "ask", "gate", "error", "loop", "done", "access", "claim", "compact", "tasks", "continue", "trigger", "give")
+_LOCK = threading.Lock()
+_sessions = {}
+_SESSIONS = _sessions
 
 
 def state_dir():
     return pathlib.Path(os.environ.get("GLANCE_STATE") or os.path.expanduser("~/.local/state/glance"))
 
 
+def _sessions_dir():
+    return state_dir() / "sessions"
+
+
+SESSIONS = _sessions_dir()
+
+
+def _session_dir(sid):
+    return _sessions_dir() / sid
+
+
 class Session:
     def __init__(self, sid, meta=None):
         self.id = sid
-        self.dir = state_dir() / "sessions" / sid
+        self.dir = _session_dir(sid)
         self.cond = threading.Condition()
         self.events = []
         self._next_id = 0
@@ -47,35 +42,39 @@ class Session:
         else:
             self.meta = json.loads(mpath.read_text()) if mpath.exists() else {"id": sid}
         epath = self.dir / "events.jsonl"
-        if epath.exists():
-            for line in epath.read_text().splitlines():
-                if line.strip():
-                    try:
-                        self.events.append(_clean(json.loads(line)))
-                    except ValueError as e:
-                        msg = f"[events] bad event line: {e}"
-                        print(msg, flush=True)
+        if not epath.exists():
+            return
+        for line in epath.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                self.events.append(_clean(json.loads(line)))
+            except ValueError as e:
+                print(f"[events] bad event line: {e}", flush=True)
+
+    def _meta_path(self):
+        return self.dir / "meta.json"
 
     def save_meta(self):
         with self.cond:
-            tmp = self.dir / "meta.json.tmp"
+            mpath = self._meta_path()
+            tmp = mpath.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(self.meta, indent=1))
-            tmp.replace(self.dir / "meta.json")
+            tmp.replace(mpath)
 
     def new_id(self):
         with self.cond:
             self._next_id += 1
-            return "%s-%d" % (secrets.token_hex(2), self._next_id)
+            return f"{secrets.token_hex(2)}-{self._next_id}"
 
     def emit(self, kind, phase=None, agent="main", **fields):
         if kind not in KINDS:
-            raise ValueError("unknown event kind: %s" % kind)
+            raise ValueError(f"unknown event kind: {kind}")
         with self.cond:
-            ev = {"seq": len(self.events) + 1, "ts": round(time.time(), 3), "session": self.id,
-                  "agent": agent, "kind": kind}
+            ev = {"seq": len(self.events) + 1, "ts": round(time.time(), 3), "session": self.id, "agent": agent, "kind": kind}
             if phase:
                 ev["phase"] = phase
-            ev.update({k: v for k, v in fields.items() if v is not None})
+            ev.update((k, v) for k, v in fields.items() if v is not None)
             ev.setdefault("icon", kind)
             _clean(ev)
             with open(self.dir / "events.jsonl", "a") as f:
@@ -85,67 +84,55 @@ class Session:
             return ev
 
     def since(self, seq, timeout=15.0):
-        """Events with seq > `seq`; blocks up to `timeout` seconds if there are none yet."""
         with self.cond:
             if len(self.events) <= seq:
                 self.cond.wait(timeout)
             return self.events[seq:]
 
     def open_events(self):
-        """Paired events that started but have not ended yet."""
         ended = {e.get("id") for e in self.events if e.get("phase") == "end"}
         return [e for e in self.events if e.get("phase") == "start" and e.get("id") not in ended]
 
 
-def _session_state():
-    try:
-        return _session_state.lock, _session_state.sessions
-    except AttributeError:
-        _session_state.lock = threading.Lock()
-        _session_state.sessions = {}
-        return _session_state.lock, _session_state.sessions
-
-
-def create(meta, sid=None):
-    sid = sid or time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
-    lock, sessions = _session_state()
-    with lock:
-        s = Session(sid, meta)
-        sessions[sid] = s
-        return s
-
-
 def _clean(ev):
-    """A target is always text: a weak model can pass anything as a tool argument (seen: the schema itself,
-    {"type": "string"}, as a path), and every view reads targets as strings."""
     t = ev.get("target")
     if t is not None and not isinstance(t, str):
         ev["target"] = json.dumps(t)
     return ev
 
 
+def create(meta, sid=None):
+    sid = sid or time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+    with _LOCK:
+        s = Session(sid, meta)
+        _sessions[sid] = s
+        return s
+
+
 def get(sid):
     if not sid or "/" in sid or sid.startswith("."):
         return None
-    lock, sessions = _session_state()
-    with lock:
-        if sid not in sessions:
-            if not (state_dir() / "sessions" / sid / "meta.json").exists():
+    with _LOCK:
+        s = _sessions.get(sid)
+        if s is None:
+            if not (_session_dir(sid) / "meta.json").exists():
                 return None
-            sessions[sid] = Session(sid)
-        return sessions[sid]
+            s = Session(sid)
+            _sessions[sid] = s
+        return s
 
 
 def list_sessions():
     base = state_dir() / "sessions"
+    if not base.is_dir():
+        return []
     out = []
-    if base.is_dir():
-        for d in base.iterdir():
-            m = d / "meta.json"
-            if m.exists():
-                try:
-                    out.append(json.loads(m.read_text()))
-                except ValueError as e:
-                    msg = f"[events] bad meta.json in {d}: {e}"
-                    print(msg, flush=True)
+    for d in base.iterdir():
+        m = d / "meta.json"
+        if not m.exists():
+            continue
+        try:
+            out.append(json.loads(m.read_text()))
+        except ValueError as e:
+            print(f"[events] bad meta.json in {d}: {e}", flush=True)
     return sorted(out, key=lambda m: m.get("created", 0), reverse=True)

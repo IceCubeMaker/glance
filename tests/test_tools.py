@@ -517,6 +517,152 @@ class Tools(unittest.TestCase):
         self.assertEqual(tools.test_counts("test result: ok. 7 passed; 0 failed; 0 ignored"), (7, 0))
         self.assertIsNone(tools.test_counts("hello"))
 
+    def test_kill_own_child_inside_sandbox_needs_no_approval(self):
+        text, err = tools.run(self.ctx, "bash", {
+            "command": "sleep 30 & P=$!; kill $P; echo KILL_DONE"
+        })
+        self.assertFalse(err, text)
+        self.assertIn("KILL_DONE", text)
+
+    def test_kill_only_command_in_sandbox_is_contained(self):
+        self.assertTrue(tools.bash_sandbox_active())
+        self.assertTrue(tools.kill_self_authorized("kill 123", self.ctx))
+        self.assertFalse(tools.kill_self_authorized("kill 123 && rm -rf x", self.ctx))
+        self.assertFalse(tools.kill_self_authorized("systemctl stop x", self.ctx))
+
+    def test_host_kill_authorization_uses_session_marker(self):
+        import subprocess
+        import time
+        sid = self.s.id
+        marked_env = dict(os.environ)
+        marked_env[tools.KILL_MARKER] = sid
+        plain_env = {k: v for k, v in os.environ.items() if k != tools.KILL_MARKER}
+        owned = subprocess.Popen(["/usr/bin/sleep", "62"], env=marked_env)
+        foreign = subprocess.Popen(["/usr/bin/sleep", "63"], env=plain_env)
+        try:
+            time.sleep(0.2)
+            self.assertTrue(tools.host_kill_authorized("kill %d" % owned.pid, sid))
+            self.assertTrue(tools.host_kill_authorized('kill %d; echo "kill exit=$?"' % owned.pid, sid))
+            self.assertFalse(tools.host_kill_authorized("kill %d" % foreign.pid, sid))
+            self.assertFalse(tools.host_kill_authorized("kill 1", sid))
+            self.assertFalse(tools.host_kill_authorized("kill $PID", sid))
+            self.assertFalse(tools.host_kill_authorized("systemctl stop x", sid))
+            self.assertFalse(tools.host_kill_authorized("kill %d && rm -rf x" % owned.pid, sid))
+        finally:
+            owned.kill()
+            foreign.kill()
+            owned.wait()
+            foreign.wait()
+
+    def test_host_pkill_authorization_uses_marker(self):
+        import subprocess
+        import time
+        sid = self.s.id
+        env = dict(os.environ)
+        env[tools.KILL_MARKER] = sid
+        proc = subprocess.Popen(["/usr/bin/sleep", "42477"], env=env)
+        try:
+            time.sleep(0.2)
+            self.assertTrue(
+                tools.host_kill_authorized('pkill -f "sleep 42477"', sid)
+            )
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_kill_foreign_host_process_still_asks_and_lives(self):
+        import subprocess
+        import time
+        plain_env = {k: v for k, v in os.environ.items() if k != tools.KILL_MARKER}
+        proc = subprocess.Popen(["/usr/bin/sleep", "64"], env=plain_env)
+        old = os.environ.get("GLANCE_SANDBOX")
+        os.environ["GLANCE_SANDBOX"] = "0"
+        try:
+            time.sleep(0.2)
+            text, err = tools.run(self.ctx, "bash", {"command": "kill %d" % proc.pid})
+            self.assertTrue(err)
+            self.assertIn("denied", text.lower())
+            self.assertIsNone(proc.poll())
+        finally:
+            if old is None:
+                os.environ.pop("GLANCE_SANDBOX", None)
+            else:
+                os.environ["GLANCE_SANDBOX"] = old
+            proc.kill()
+            proc.wait()
+
+    def test_one_way_hits_separates_kill_from_other_doors(self):
+        from glance.classify import one_way_hits
+        hits = one_way_hits("kill 1 && rm -rf x")
+        reasons = [why for _, why in hits]
+        self.assertIn(tools.KILL_WHY, reasons)
+        self.assertTrue(any(why != tools.KILL_WHY for why in reasons))
+        self.assertEqual(one_way_hits("echo hi"), [])
+
+    def _temp_registry(self):
+        import tempfile
+        root = tempfile.mkdtemp(prefix="kg-reg-")
+        old = os.environ.get("GLANCE_KILL_REGISTRY")
+        os.environ["GLANCE_KILL_REGISTRY"] = root
+        self.addCleanup(lambda: (
+            os.environ.__setitem__("GLANCE_KILL_REGISTRY", old) if old
+            else os.environ.pop("GLANCE_KILL_REGISTRY", None)
+        ))
+        import shutil
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        return root
+
+    def test_unit_start_registry_roundtrip(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user start kg-demo.service", sid)
+        self.assertTrue(tools.service_stop_authorized("systemctl --user stop kg-demo", sid))
+        self.assertFalse(tools.service_stop_authorized("systemctl --user stop kg-other", sid))
+        self.assertFalse(tools.service_stop_authorized("systemctl stop kg-demo.service", sid))
+
+    def test_unit_restart_alone_does_not_grant_stop_authorization(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user restart kg-worker", sid)
+        self.assertFalse(tools.service_stop_authorized("systemctl --user kill kg-worker.service", sid))
+        tools.record_unit_starts("systemctl --user start kg-worker", sid)
+        self.assertTrue(tools.service_stop_authorized("systemctl --user kill kg-worker.service", sid))
+
+    def test_enable_now_records_and_disable_now_is_gated(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user enable --now kg-auto", sid)
+        self.assertTrue(tools.service_stop_authorized("systemctl --user stop kg-auto", sid))
+        self.assertFalse(tools.service_stop_authorized("systemctl --user disable --now kg-stranger", sid))
+
+    def test_enable_without_now_grants_nothing(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user enable kg-boot", sid)
+        self.assertFalse(tools.service_stop_authorized("systemctl --user stop kg-boot", sid))
+
+    def test_protected_unit_denied_even_if_started(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user restart opencode-service", sid)
+        self.assertFalse(tools.service_stop_authorized("systemctl --user stop opencode-service", sid))
+
+    def test_unit_glob_stop_not_authorized(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user start kg-a kg-b", sid)
+        self.assertFalse(tools.service_stop_authorized("systemctl --user stop 'kg-*'", sid))
+
+    def test_service_stop_gate_runs_without_approval(self):
+        self._temp_registry()
+        sid = self.s.id
+        tools.record_unit_starts("systemctl --user start kg-gate-demo", sid)
+        text, err = tools.run(self.ctx, "bash", {
+            "command": "systemctl --user stop kg-gate-demo.service"
+        })
+        self.assertNotIn("The user denied this command", text)
+        self.assertTrue(err or "kg-gate-demo" in text or "bus" in text.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

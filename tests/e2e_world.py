@@ -42,6 +42,8 @@ def main():
         p.call("Page.addScriptToEvaluateOnNewDocument",
                source="window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));")
         p.call("Page.navigate", url=BASE + "/")
+        p.wait("document.getElementById('projectdlg').open === true", 6)
+        p.js("document.getElementById('projectdlg').open && document.getElementById('proj-browse').click(), true")
         check("the map opens on This PC with what is around it (no world box)",
               p.wait("(() => { const r = window.glanceMap && window.glanceMap.rectOf('/'); const c = document.getElementById('map');"
                      " return !!(r && r[2] > 0.4 * c.clientWidth && r[0] > 0); })()", 15))

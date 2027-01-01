@@ -73,6 +73,47 @@ def _validate_permissions(perms: tuple[str, ...] | list[str]) -> tuple[str, ...]
     return perms
 
 
+def _get(store: str, item_id: str, what: str) -> dict[str, Any]:
+    item = _org[store].get(item_id)
+    if not item:
+        raise OrgError(f"no such {what}: {item_id}")
+    return item
+
+
+def _validate_task_title(title: str) -> str:
+    title = title.strip()
+    if not title or len(title) > 200:
+        raise OrgError("title must be 1..200 characters")
+    return title
+
+
+def _validate_task_text(text: str) -> str:
+    if len(text) > 8000:
+        raise OrgError("text must be at most 8000 characters")
+    return text
+
+
+def _validate_req_text(text: str) -> str:
+    text = text.strip()
+    if not text or len(text) > 2000:
+        raise OrgError("requirement text must be 1..2000 characters")
+    return text
+
+
+def _validate_req_source(source: str) -> str:
+    source = source.strip()
+    if len(source) > 2000:
+        raise OrgError("requirement source must be at most 2000 characters")
+    return source
+
+
+def _validate_text_field(text: str, what: str, max_len: int = 4000) -> str:
+    text = text.strip()
+    if not text or len(text) > max_len:
+        raise OrgError(f"{what} must be 1..{max_len} characters")
+    return text
+
+
 def _validate_tests(tests: list[dict[str, str]]) -> list[dict[str, str]]:
     if len(tests) > 20:
         raise OrgError("at most 20 tests allowed")
@@ -174,6 +215,13 @@ def _project_requirements(project: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return reqs
 
 
+def _get_req(project: dict[str, Any], rid: str) -> dict[str, Any]:
+    req = _project_requirements(project).get(rid)
+    if not req:
+        raise OrgError(f"no such requirement: {rid}")
+    return req
+
+
 def _next_req_id(project: dict[str, Any]) -> str:
     n = int(project.get("req_seq", 0)) + 1
     project["req_seq"] = n
@@ -192,7 +240,6 @@ def _deps_done(project_tasks: list[dict[str, Any]], deps: list[str]) -> bool:
 def _has_dep_cycle(
     tasks_by_id: dict[str, dict[str, Any]], task_id: str, deps: list[str]
 ) -> bool:
-    # would adding edges task_id -> deps create a cycle? cycle if any dep can reach task_id.
     seen: set[str] = set()
     stack = list(deps)
     while stack:
@@ -206,6 +253,19 @@ def _has_dep_cycle(
         if t:
             stack.extend(t.get("depends", []) or [])
     return False
+
+
+def _normalize_deps(project_id: str, deps: list[str] | tuple[str, ...]) -> list[str]:
+    seen: list[str] = []
+    for dep in deps:
+        dep_task = _org["tasks"].get(dep)
+        if not dep_task:
+            raise OrgError(f"no such task dependency: {dep}")
+        if dep_task["project"] != project_id:
+            raise OrgError("task dependency must be in the same project")
+        if dep not in seen:
+            seen.append(dep)
+    return seen
 
 
 def _guard_role_for_project(project_id: str) -> dict[str, Any] | None:
@@ -397,9 +457,7 @@ def update_role(
 ) -> dict[str, Any]:
     with LOCK:
         load()
-        role = _org["roles"].get(role_id)
-        if not role:
-            raise OrgError(f"no such role: {role_id}")
+        role = _get("roles", role_id, "role")
         # Check if role is in use
         for seat in _org["seats"].values():
             if seat["role"] == role_id:
@@ -426,9 +484,7 @@ def update_role(
 def delete_role(role_id: str) -> None:
     with LOCK:
         load()
-        role = _org["roles"].get(role_id)
-        if not role:
-            raise OrgError(f"no such role: {role_id}")
+        role = _get("roles", role_id, "role")
         # Check if role is in use
         for seat in _org["seats"].values():
             if seat["role"] == role_id:
@@ -489,6 +545,10 @@ def create_project(
             check = " && ".join(cmds)
     with LOCK:
         load()
+        if template == "goals":
+            raise OrgError("unknown project template: goals (use 'pipeline')")
+        if template is not None and template != "pipeline":
+            raise OrgError(f"unknown project template: {template}")
         pid = _new_id("p")
         project = {
             "id": pid,
@@ -496,7 +556,7 @@ def create_project(
             "description": description,
             "root": root,
             "check": check,
-            "tests": validated_tests,  # legacy/mirror
+            "tests": validated_tests,
             "last_test": None,
             "dead_code_gate": bool(dead_code_gate),
             "max_function_lines": max_function_lines,
@@ -514,13 +574,6 @@ def create_project(
         _org["projects"][pid] = project
         if template == "pipeline":
             _apply_pipeline_template(pid)
-        elif template == "goals":
-            # legacy name removed per spec; keep helpful error
-            del _org["projects"][pid]
-            raise OrgError("unknown project template: goals (use 'pipeline')")
-        elif template is not None:
-            del _org["projects"][pid]
-            raise OrgError(f"unknown project template: {template}")
         save()
         return project
 
@@ -540,9 +593,7 @@ def update_project(
 ) -> dict[str, Any]:
     with LOCK:
         load()
-        project = _org["projects"].get(pid)
-        if not project:
-            raise OrgError(f"no such project: {pid}")
+        project = _get("projects", pid, "project")
         _normalize_project(project)
         if name is not None:
             project["name"] = _validate_name(name)
@@ -583,9 +634,7 @@ def update_project(
 def delete_project(pid: str) -> None:
     with LOCK:
         load()
-        project = _org["projects"].get(pid)
-        if not project:
-            raise OrgError(f"no such project: {pid}")
+        project = _get("projects", pid, "project")
         # Check if any seat in this project is occupied
         for seat in _org["seats"].values():
             if seat["agent"] is not None:
@@ -757,9 +806,7 @@ def set_description(project_id: str, text: str) -> dict[str, Any]:
     text = _validate_description(text)
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         _apply_description_text(project, text)
         save()
         return project
@@ -770,16 +817,11 @@ def suggest_description(
 ) -> dict[str, Any]:
     """An agent suggests (never applies) a description change; the user decides."""
     text = _validate_description(text)
-    why = (why or "").strip()
-    if not why or len(why) > 4000:
-        raise OrgError("why must be 1..4000 characters")
+    why = _validate_text_field(why or "", "why")
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
-        if agent_id not in _org["agents"]:
-            raise OrgError(f"no such agent: {agent_id}")
+        project = _get("projects", project_id, "project")
+        _get("agents", agent_id, "agent")
         seq = int(_org.get("_sug_seq", 0)) + 1
         _org["_sug_seq"] = seq
         sug = {
@@ -803,9 +845,7 @@ def decide_suggestion(project_id: str, sid: str, accept: bool) -> dict[str, Any]
     """
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         sug = None
         for item in project.setdefault("suggestions", []):
             if item["id"] == sid:
@@ -830,9 +870,7 @@ def spec_diff(project_id: str, since_v: int) -> str:
 
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         spec = _project_spec(project)
         versions = spec["versions"]
         old_text = ""
@@ -875,17 +913,11 @@ def add_requirement(
     source: str = "",
     check: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    text = text.strip()
-    if not text or len(text) > 2000:
-        raise OrgError("requirement text must be 1..2000 characters")
-    source = source.strip()
-    if len(source) > 2000:
-        raise OrgError("requirement source must be at most 2000 characters")
+    text = _validate_req_text(text)
+    source = _validate_req_source(source)
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         reqs = _project_requirements(project)
         rid = _next_req_id(project)
         spec = _project_spec(project)
@@ -916,27 +948,15 @@ def update_requirement(
 ) -> dict[str, Any]:
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
-        reqs = _project_requirements(project)
-        req = reqs.get(rid)
-        if not req:
-            raise OrgError(f"no such requirement: {rid}")
+        project = _get("projects", project_id, "project")
+        req = _get_req(project, rid)
         if text is not None:
-            text = text.strip()
-            if not text or len(text) > 2000:
-                raise OrgError("requirement text must be 1..2000 characters")
+            text = _validate_req_text(text)
             if text != req.get("text"):
                 req["text"] = text
-                # changed requirement re-enters the test-first round: its old check
-                # is no longer an active regression gate until the new build is done
                 req["check_active"] = False
         if source is not None:
-            source = source.strip()
-            if len(source) > 2000:
-                raise OrgError("requirement source must be at most 2000 characters")
-            req["source"] = source
+            req["source"] = _validate_req_source(source)
         if check is not ...:
             req["check"] = _validate_check(check, f"check-{rid}")
         save()
@@ -946,13 +966,8 @@ def update_requirement(
 def retire_requirement(project_id: str, rid: str) -> dict[str, Any]:
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
-        reqs = _project_requirements(project)
-        req = reqs.get(rid)
-        if not req:
-            raise OrgError(f"no such requirement: {rid}")
+        project = _get("projects", project_id, "project")
+        req = _get_req(project, rid)
         req["state"] = "retired"
         save()
         return req
@@ -965,18 +980,13 @@ def ask(
     about: str | None = None,
     unblock_task: str | None = None,
 ) -> dict[str, Any]:
-    text = text.strip()
-    if not text or len(text) > 4000:
-        raise OrgError("question text must be 1..4000 characters")
+    text = _validate_text_field(text, "question text")
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
-        if agent_id not in _org["agents"]:
-            raise OrgError(f"no such agent: {agent_id}")
-        if about is not None and about not in _project_requirements(project):
-            raise OrgError(f"no such requirement: {about}")
+        project = _get("projects", project_id, "project")
+        _get("agents", agent_id, "agent")
+        if about is not None:
+            _get_req(project, about)
         if unblock_task is not None:
             linked = _org["tasks"].get(unblock_task)
             if not linked or linked["project"] != project_id:
@@ -1002,14 +1012,10 @@ def ask(
 
 
 def answer(project_id: str, qid: str, text: str) -> dict[str, Any]:
-    text = text.strip()
-    if not text or len(text) > 4000:
-        raise OrgError("answer text must be 1..4000 characters")
+    text = _validate_text_field(text, "answer text")
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         q = None
         for item in _org.get("questions", []):
             if item["id"] == qid and item["project"] == project_id:
@@ -1092,9 +1098,7 @@ def create_desk(project_id: str, name: str, *, group: str | None = None) -> dict
     group = _validate_group(group, what="desk group")
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         did = _new_id("d")
         desk = {"id": did, "name": name, "project": project_id, "group": group}
         _org["desks"][did] = desk
@@ -1106,9 +1110,7 @@ def rename_desk(desk_id: str, name: str) -> dict[str, Any]:
     name = _validate_name(name)
     with LOCK:
         load()
-        desk = _org["desks"].get(desk_id)
-        if not desk:
-            raise OrgError(f"no such desk: {desk_id}")
+        desk = _get("desks", desk_id, "desk")
         desk["name"] = name
         save()
         return desk
@@ -1117,9 +1119,7 @@ def rename_desk(desk_id: str, name: str) -> dict[str, Any]:
 def update_desk(desk_id: str, *, name: str | None = None, group: str | None = None) -> dict[str, Any]:
     with LOCK:
         load()
-        desk = _org["desks"].get(desk_id)
-        if not desk:
-            raise OrgError(f"no such desk: {desk_id}")
+        desk = _get("desks", desk_id, "desk")
         # only while no seat/agent uses them
         for seat in _org["seats"].values():
             if seat["desk"] == desk_id:
@@ -1138,9 +1138,7 @@ def update_desk(desk_id: str, *, name: str | None = None, group: str | None = No
 def delete_desk(desk_id: str) -> None:
     with LOCK:
         load()
-        desk = _org["desks"].get(desk_id)
-        if not desk:
-            raise OrgError(f"no such desk: {desk_id}")
+        desk = _get("desks", desk_id, "desk")
         # Check if any seat is occupied
         for seat in _org["seats"].values():
             if seat["desk"] == desk_id and seat["agent"] is not None:
@@ -1159,12 +1157,8 @@ def delete_desk(desk_id: str) -> None:
 def create_seat(desk_id: str, role_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        desk = _org["desks"].get(desk_id)
-        if not desk:
-            raise OrgError(f"no such desk: {desk_id}")
-        role = _org["roles"].get(role_id)
-        if not role:
-            raise OrgError(f"no such role: {role_id}")
+        desk = _get("desks", desk_id, "desk")
+        role = _get("roles", role_id, "role")
         desk_group = desk.get("group")
         role_group = role.get("group")
         if not desk_group:
@@ -1183,9 +1177,7 @@ def create_seat(desk_id: str, role_id: str) -> dict[str, Any]:
 def delete_seat(seat_id: str) -> None:
     with LOCK:
         load()
-        seat = _org["seats"].get(seat_id)
-        if not seat:
-            raise OrgError(f"no such seat: {seat_id}")
+        seat = _get("seats", seat_id, "seat")
         if seat["agent"] is not None:
             raise OrgError("seat is occupied")
         del _org["seats"][seat_id]
@@ -1209,9 +1201,7 @@ def add_agent(
         group = None
         # Validate roles exist and share one group
         for rid in roles:
-            role = _org["roles"].get(rid)
-            if not role:
-                raise OrgError(f"no such role: {rid}")
+            role = _get("roles", rid, "role")
             rg = role.get("group")
             if not rg:
                 raise OrgError("role has no group; set it with update_role")
@@ -1253,9 +1243,7 @@ def remove_agent(agent_id: str) -> None:
 def set_keep_memory(agent_id: str, keep: bool) -> dict[str, Any]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
+        agent = _get("agents", agent_id, "agent")
         agent["keep_memory"] = bool(keep)
         save()
         return agent
@@ -1264,9 +1252,7 @@ def set_keep_memory(agent_id: str, keep: bool) -> dict[str, Any]:
 def set_duty(agent_id: str, value: bool) -> dict[str, Any]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
+        agent = _get("agents", agent_id, "agent")
         agent["duty"] = bool(value)
         save()
         return agent
@@ -1281,12 +1267,8 @@ def agents_on_duty() -> list[str]:
 def grant_role(agent_id: str, role_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
-        role = _org["roles"].get(role_id)
-        if not role:
-            raise OrgError(f"no such role: {role_id}")
+        agent = _get("agents", agent_id, "agent")
+        role = _get("roles", role_id, "role")
         role_group = role.get("group")
         if not role_group:
             raise OrgError("role has no group; set it with update_role")
@@ -1304,9 +1286,7 @@ def grant_role(agent_id: str, role_id: str) -> dict[str, Any]:
 def revoke_role(agent_id: str, role_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
+        agent = _get("agents", agent_id, "agent")
         if role_id in agent["roles"]:
             agent["roles"].remove(role_id)
         # If seated in a seat of this role, stand up
@@ -1331,12 +1311,8 @@ def _release_accepted_tasks(agent_id: str) -> None:
 
 
 def _sit_locked(agent_id: str, seat_id: str) -> dict[str, Any]:
-    agent = _org["agents"].get(agent_id)
-    if not agent:
-        raise OrgError(f"no such agent: {agent_id}")
-    seat = _org["seats"].get(seat_id)
-    if not seat:
-        raise OrgError(f"no such seat: {seat_id}")
+    agent = _get("agents", agent_id, "agent")
+    seat = _get("seats", seat_id, "seat")
     role = _org["roles"].get(seat["role"])
     desk = _org["desks"].get(seat["desk"])
     if not role or not role.get("group"):
@@ -1382,9 +1358,7 @@ def sit(agent_id: str, seat_id: str) -> dict[str, Any]:
 def stand(agent_id: str) -> None:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
+        agent = _get("agents", agent_id, "agent")
         if not agent["seat"]:
             return
         seat = _org["seats"].get(agent["seat"])
@@ -1451,11 +1425,8 @@ def create_task(
     state: str = "open",
     proposed: bool = False,
 ) -> dict[str, Any]:
-    title = title.strip()
-    if not title or len(title) > 200:
-        raise OrgError("title must be 1..200 characters")
-    if len(text) > 8000:
-        raise OrgError("text must be at most 8000 characters")
+    title = _validate_task_title(title)
+    text = _validate_task_text(text)
     kind = _validate_kind(kind)
     if proposed:
         state = "proposed"
@@ -1464,15 +1435,11 @@ def create_task(
     deps = list(depends)
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         _normalize_project(project)
         if not (project.get("root") or "").strip():
             raise OrgError("project root not set")
-        role = _org["roles"].get(role_id)
-        if not role:
-            raise OrgError(f"no such role: {role_id}")
+        role = _get("roles", role_id, "role")
         if by is not None:
             agent = _org["agents"].get(by)
             if agent:
@@ -1481,16 +1448,9 @@ def create_task(
                     by_role = _org["roles"].get(seat["role"])
                     if by_role and "assign" not in (by_role.get("permissions") or []):
                         raise OrgError("agent does not have assign permission")
-        if requirement is not None and requirement not in _project_requirements(project):
-            raise OrgError(f"no such requirement: {requirement}")
-        seen_deps: list[str] = []
-        for dep in deps:
-            if dep not in _org["tasks"]:
-                raise OrgError(f"no such task dependency: {dep}")
-            if _org["tasks"][dep]["project"] != project_id:
-                raise OrgError("task dependency must be in the same project")
-            if dep not in seen_deps:
-                seen_deps.append(dep)
+        if requirement is not None:
+            _get_req(project, requirement)
+        seen_deps = _normalize_deps(project_id, deps)
         tid = _new_id("t")
         task = {
             "id": tid,
@@ -1537,27 +1497,13 @@ def update_task(
 ) -> dict[str, Any]:
     with LOCK:
         load()
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
+        task = _get("tasks", task_id, "task")
         if title is not None:
-            title = title.strip()
-            if not title or len(title) > 200:
-                raise OrgError("title must be 1..200 characters")
-            task["title"] = title
+            task["title"] = _validate_task_title(title)
         if text is not None:
-            if len(text) > 8000:
-                raise OrgError("text must be at most 8000 characters")
-            task["text"] = text
+            task["text"] = _validate_task_text(text)
         if depends is not None:
-            seen_deps: list[str] = []
-            for dep in depends:
-                if dep not in _org["tasks"]:
-                    raise OrgError(f"no such task dependency: {dep}")
-                if _org["tasks"][dep]["project"] != task["project"]:
-                    raise OrgError("task dependency must be in the same project")
-                if dep not in seen_deps:
-                    seen_deps.append(dep)
+            seen_deps = _normalize_deps(task["project"], depends)
             if _has_dep_cycle(_org["tasks"], task_id, seen_deps):
                 raise OrgError("task dependencies would create a cycle")
             task["depends"] = seen_deps
@@ -1576,9 +1522,7 @@ def update_task(
 def delete_task(task_id: str) -> None:
     with LOCK:
         load()
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
+        task = _get("tasks", task_id, "task")
         if task["state"] == "accepted":
             raise OrgError("cannot delete an accepted task")
         del _org["tasks"][task_id]
@@ -1610,12 +1554,8 @@ def tasks_of(agent_id: str) -> list[dict[str, Any]]:
 def accept_task(agent_id: str, task_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
+        agent = _get("agents", agent_id, "agent")
+        task = _get("tasks", task_id, "task")
         if task["state"] != "open":
             if task["state"] == "accepted":
                 raise OrgError(f"task already accepted by {task['agent']}")
@@ -1655,9 +1595,7 @@ def accept_task(agent_id: str, task_id: str) -> dict[str, Any]:
 def release_task(agent_id: str, task_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
+        task = _get("tasks", task_id, "task")
         if task["state"] != "accepted" or task["agent"] != agent_id:
             raise OrgError("task not accepted by this agent")
         task["state"] = "open"
@@ -1692,9 +1630,7 @@ def run_tests(project: dict[str, Any]) -> list[dict[str, Any]]:
 def run_project_tests(project_id: str) -> list[dict[str, Any]]:
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
     results = run_tests(project)
     with LOCK:
         load()
@@ -1729,14 +1665,10 @@ def finish_task(
     """
     with LOCK:
         load()
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
+        task = _get("tasks", task_id, "task")
         if task["state"] != "accepted" or task["agent"] != agent_id:
             raise OrgError("task not accepted by this agent")
-        project = _org["projects"].get(task["project"])
-        if not project:
-            raise OrgError(f"no such project: {task['project']}")
+        project = _get("projects", task["project"], "project")
         _normalize_project(project)
         project_copy = deepcopy(project)
         task_copy = deepcopy(task)
@@ -1880,12 +1812,8 @@ def approve_task(task_id: str, *, by: str | None = None) -> dict[str, Any]:
     """
     with LOCK:
         load()
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
-        project = _org["projects"].get(task["project"])
-        if not project:
-            raise OrgError(f"no such project: {task['project']}")
+        task = _get("tasks", task_id, "task")
+        project = _get("projects", task["project"], "project")
         _normalize_project(project)
         # approving an approve-task
         if task.get("kind") == "approve":
@@ -1936,12 +1864,8 @@ def reject_task(task_id: str, reasons: list[dict[str, str]] | tuple[dict[str, st
     reasons = _validate_reasons(reasons)
     with LOCK:
         load()
-        task = _org["tasks"].get(task_id)
-        if not task:
-            raise OrgError(f"no such task: {task_id}")
-        project = _org["projects"].get(task["project"])
-        if not project:
-            raise OrgError(f"no such project: {task['project']}")
+        task = _get("tasks", task_id, "task")
+        project = _get("projects", task["project"], "project")
         _normalize_project(project)
         target = task
         approve_rec = None
@@ -2046,9 +1970,7 @@ def review_verdict(
         raise OrgError("findings must be at most 8000 characters")
     with LOCK:
         load()
-        review = _org["tasks"].get(review_task_id)
-        if not review:
-            raise OrgError(f"no such task: {review_task_id}")
+        review = _get("tasks", review_task_id, "task")
         # compat: new approve tasks use kind=approve
         if review.get("kind") == "approve":
             if review["state"] != "accepted" or review["agent"] != agent_id:
@@ -2165,13 +2087,9 @@ def plan_requirement(project_id: str, rid: str) -> dict[str, Any]:
     """
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         _normalize_project(project)
-        req = _project_requirements(project).get(rid)
-        if not req:
-            raise OrgError(f"no such requirement: {rid}")
+        req = _get_req(project, rid)
         spec_role = _task_role_for_group(project_id, "spec") or _role_seated_in_project(project_id)
         code_role = _task_role_for_group(project_id, "code") or _role_seated_in_project(project_id)
         if not spec_role or not code_role:
@@ -2309,9 +2227,7 @@ def layer_of(project_id: str, path: str) -> str:
     """Return 'laws'|'tests'|'docs'|'code' for path in project. Deepest path wins."""
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         _normalize_project(project)
         root = (project.get("root") or "").strip()
         if not root:
@@ -2471,14 +2387,10 @@ def request_change(from_agent_id: str | None, target_project_id: str, text: str)
         load()
         by = from_agent_id or "user"
         if from_agent_id and from_agent_id != "user":
-            agent = _org["agents"].get(from_agent_id)
-            if not agent:
-                raise OrgError(f"no such agent: {from_agent_id}")
+            agent = _get("agents", from_agent_id, "agent")
             if agent.get("group") == "planning":
                 raise OrgError("planning agents cannot request changes")
-        project = _org["projects"].get(target_project_id)
-        if not project:
-            raise OrgError(f"no such project: {target_project_id}")
+        project = _get("projects", target_project_id, "project")
         _normalize_project(project)
         align_role = _task_role_for_group(target_project_id, "alignment") or _role_seated_in_project(target_project_id)
         if not align_role:
@@ -2502,9 +2414,7 @@ def add_draft(project_id: str, text: str) -> dict[str, Any]:
     text = _validate_description(text)
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         _normalize_project(project)
         did = _new_id("draft")
         draft = {"id": did, "text": text, "ts": _now(), "status": "draft"}
@@ -2516,9 +2426,7 @@ def add_draft(project_id: str, text: str) -> dict[str, Any]:
 def save_draft_as_description(project_id: str, draft_id: str) -> dict[str, Any]:
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         _normalize_project(project)
         draft = (project.get("drafts") or {}).get(draft_id)
         if not draft:
@@ -2577,9 +2485,7 @@ def context_for(agent_id: str) -> dict[str, Any]:
     """
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
+        agent = _get("agents", agent_id, "agent")
         seat = _org["seats"].get(agent.get("seat", ""))
         if not seat:
             return {
@@ -2640,9 +2546,7 @@ def user_reject_check(project_id: str, task_id: str, why: str) -> dict[str, Any]
         raise OrgError("why must be 1..4000 characters")
     with LOCK:
         load()
-        project = _org["projects"].get(project_id)
-        if not project:
-            raise OrgError(f"no such project: {project_id}")
+        project = _get("projects", project_id, "project")
         task = _org["tasks"].get(task_id)
         if not task or task["project"] != project_id:
             raise OrgError(f"no such task in project: {task_id}")
@@ -2712,17 +2616,13 @@ def send_message(from_id: str, text: str, to: str | None = None) -> dict[str, An
         raise OrgError("message text must be 1..4000 characters")
     with LOCK:
         load()
-        agent = _org["agents"].get(from_id)
-        if not agent:
-            raise OrgError(f"no such agent: {from_id}")
+        agent = _get("agents", from_id, "agent")
         seat = _org["seats"].get(agent.get("seat", ""))
         if not seat:
             raise OrgError("sender is not seated")
         desk_id = seat["desk"]
         if to is not None:
-            to_agent = _org["agents"].get(to)
-            if not to_agent:
-                raise OrgError(f"no such agent: {to}")
+            to_agent = _get("agents", to, "agent")
             to_seat = _org["seats"].get(to_agent.get("seat", ""))
             if not to_seat or to_seat["desk"] != desk_id:
                 raise OrgError("recipient is not at the same desk")
@@ -2746,9 +2646,7 @@ def send_message(from_id: str, text: str, to: str | None = None) -> dict[str, An
 def inbox(agent_id: str, mark_read: bool = True) -> list[dict[str, Any]]:
     with LOCK:
         load()
-        agent = _org["agents"].get(agent_id)
-        if not agent:
-            raise OrgError(f"no such agent: {agent_id}")
+        agent = _get("agents", agent_id, "agent")
         seat = _org["seats"].get(agent.get("seat", ""))
         if not seat:
             return []
@@ -2775,9 +2673,7 @@ def inbox(agent_id: str, mark_read: bool = True) -> list[dict[str, Any]]:
 
 
 def _next_seat_locked(agent_id: str) -> str | None:
-    agent = _org["agents"].get(agent_id)
-    if not agent:
-        raise OrgError(f"no such agent: {agent_id}")
+    agent = _get("agents", agent_id, "agent")
     # If agent has an accepted task, no switch
     for task in _org["tasks"].values():
         if task["agent"] == agent_id and task["state"] == "accepted":

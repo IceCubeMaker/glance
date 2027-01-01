@@ -69,9 +69,8 @@ def repair_json(raw):
                 inner = repair_json(obj)
                 if inner is not None:
                     return inner
-        except ValueError as e:
-            parse_error = str(e)
-            _ = parse_error
+        except ValueError:
+            pass
         obj = first_json_object(cand)
         if obj is not None:
             return obj
@@ -102,7 +101,7 @@ def tool_name(name, names):
     return alias if alias in names else None
 
 
-def rescue_calls(text, names):
+def rescue_calls(text, names, raw_names=False):
     """Tool calls a model wrote into its message instead of calling them: [{"name", "args"}] (ids are added by the
     caller), [] when the text holds none. Only objects naming a real tool count."""
     if not text or "{" not in text:
@@ -114,23 +113,24 @@ def rescue_calls(text, names):
     for chunk in chunks:
         obj = repair_json(chunk)
         for item in (obj.get("tool_calls") if isinstance(obj, dict) and isinstance(obj.get("tool_calls"), list) else [obj]):
-            call = _as_call(item, names)
+            call = _as_call(item, names, raw_name=raw_names)
             if call:
                 out.append(call)
     return out
 
 
-def _as_call(obj, names):
+def _as_call(obj, names, raw_name=False):
     if not isinstance(obj, dict):
         return None
     if isinstance(obj.get("function"), dict):   # {"type": "function", "function": {"name", "arguments"}}
         obj = obj["function"]
-    name = tool_name(obj.get("name") or obj.get("tool") or obj.get("tool_name") or obj.get("action"), names)
+    given = obj.get("name") or obj.get("tool") or obj.get("tool_name") or obj.get("action")
+    name = tool_name(given, names)
     if not name:
         return None
     args = next((obj[k] for k in ("arguments", "args", "parameters", "input", "params", "action_input") if k in obj), {})
     args = repair_json(args) if not isinstance(args, dict) else args
-    return {"name": name, "args": args if isinstance(args, dict) else {"_invalid_json": str(args)}}
+    return {"name": given if raw_name else name, "args": args if isinstance(args, dict) else {"_invalid_json": str(args)}}
 
 
 def normalise(call, specs):

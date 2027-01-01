@@ -84,28 +84,19 @@ def law_changes(old_text: str, new_text: str) -> dict[str, list[str]]:
 
     Return dict(added=[...], removed=[...], changed=[...]) where each entry
     is a list of law description strings (the full block text)."""
-    old_blocks = _split_laws(old_text)
-    new_blocks = _split_laws(new_text)
-
-    old_by_name = {name: block for name, block in old_blocks}
-    new_by_name = {name: block for name, block in new_blocks}
-
+    old_by_name = {name: block for name, block in _split_laws(old_text)}
+    new_by_name = {name: block for name, block in _split_laws(new_text)}
     added = []
     removed = []
     changed = []
-
-    # Laws in new but not in old → added
-    for name in new_by_name:
+    for name, block in new_by_name.items():
         if name not in old_by_name:
-            added.append(new_by_name[name])
-        elif new_by_name[name] != old_by_name[name]:
-            changed.append(new_by_name[name])
-
-    # Laws in old but not in new → removed
-    for name in old_by_name:
+            added.append(block)
+        elif block != old_by_name[name]:
+            changed.append(block)
+    for name, block in old_by_name.items():
         if name not in new_by_name:
-            removed.append(old_by_name[name])
-
+            removed.append(block)
     return {"added": added, "removed": removed, "changed": changed}
 
 
@@ -144,13 +135,10 @@ def _split_laws(text: str) -> list[tuple[str, str]]:
 
 
 def author_ok(output: str, code: int) -> bool:
-    # output = stdout and stderr together: bend reports on stderr
     """True if code == 0, or bend only reports open TODOs (no 'Location:' of a real error)."""
     if code == 0:
         return True
-    if re.search(r"Error: \d+ TODOs? found", output) and "Location:" not in output:
-        return True
-    return False
+    return bool(re.search(r"Error: \d+ TODOs? found", output) and "Location:" not in output)
 
 
 def proofs_ok(output: str, code: int) -> bool:

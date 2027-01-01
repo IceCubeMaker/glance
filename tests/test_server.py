@@ -53,6 +53,92 @@ class Server(unittest.TestCase):
         s.emit("start")
         return s
 
+    def test_file_read_and_write_api(self):
+        import urllib.parse
+
+        q = urllib.parse.quote
+        proj = pathlib.Path(self.tmp.name) / "proj"
+        proj.mkdir(exist_ok=True)
+        f = proj / "note.txt"
+        f.write_text("one\ntwo\n")
+        st, body = self.req("GET", "/api/file?path=" + q(str(f)) + "&root=" + q(str(proj)))
+        self.assertEqual(st, 200, body[:200])
+        self.assertEqual(json.loads(body)["content"], "one\ntwo\n")
+        big = proj / "big.txt"
+        big.write_text("x" * 100000)
+        st, body = self.req("GET", "/api/file?path=" + q(str(big)))
+        self.assertEqual(st, 200, body[:200])
+        self.assertEqual(len(json.loads(body)["content"]), 100000)
+        outside_root = pathlib.Path(self.tmp.name) / "sessions"
+        st, _ = self.req("GET", "/api/file?path=" + q(str(f)) + "&root=" + q(str(outside_root)))
+        self.assertEqual(st, 403)
+        st, body = self.req(
+            "POST", "/api/fsop",
+            {"op": "write", "path": str(f), "root": str(proj), "content": "changed\n"},
+        )
+        self.assertEqual(st, 200, body[:200])
+        self.assertEqual(f.read_text(), "changed\n")
+        escape = pathlib.Path(self.tmp.name) / "escape.txt"
+        st, _ = self.req(
+            "POST", "/api/fsop",
+            {"op": "write", "path": str(escape), "root": str(proj), "content": "x"},
+        )
+        self.assertEqual(st, 409)
+        binf = proj / "b.dat"
+        binf.write_bytes(b"\x00\x00")
+        st, _ = self.req("GET", "/api/file?path=" + q(str(binf)))
+        self.assertEqual(st, 409)
+
+    def test_say_emits_user_event(self):
+        from glance import agent
+
+        sid = self.session().id
+
+        class FakeRunner:
+            busy = False
+
+            def say(self, text, free=False):
+                return True
+
+            def stop(self):
+                pass
+
+        agent.runners[sid] = FakeRunner()
+        try:
+            st, body = self.req("POST", "/api/say", {"session": sid, "text": "do the thing"})
+            self.assertEqual(st, 200, body[:200])
+            users = [
+                e for e in self.events.get(sid).events
+                if e.get("kind") == "say" and e.get("agent") == "user"
+            ]
+            self.assertEqual(len(users), 1)
+            self.assertEqual(users[0]["detail"], "do the thing")
+        finally:
+            agent.runners.pop(sid, None)
+
+    def test_say_busy_rejected_without_user_event(self):
+        from glance import agent
+
+        sid = self.session().id
+
+        class BusyRunner:
+            busy = True
+
+            def say(self, text, free=False):
+                return "the agent is still working"
+
+            def stop(self):
+                pass
+
+        agent.runners[sid] = BusyRunner()
+        before = len(self.events.get(sid).events)
+        try:
+            st, _ = self.req("POST", "/api/say", {"session": sid, "text": "wait"})
+            self.assertEqual(st, 409)
+            self.assertEqual(len(self.events.get(sid).events), before)
+        finally:
+            agent.runners.pop(sid, None)
+
     def test_static_assets_served(self):
         """Core web assets referenced by index.html must be served (not 404)."""
         for path in ("/web/map.js", "/web/style.css", "/web/app.js", "/web/icons.js"):
@@ -755,7 +841,12 @@ class Server(unittest.TestCase):
 
         code, page = self.req("GET", "/")
         self.assertEqual(code, 200)
-        self.assertIn(b'<link rel="manifest" href="/web/manifest.webmanifest">', page)
+        self.assertTrue(
+            b'<link rel="manifest" href="/web/manifest.webmanifest">' in page
+            or b'<link rel="manifest" href="/web/manifest.webmanifest" />' in page
+            or b'<link rel="manifest" href="/web/manifest.webmanifest"/>' in page,
+            "manifest link missing",
+        )
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         c.request("GET", "/web/manifest.webmanifest", headers={"X-Glance": "1"})
         r = c.getresponse()

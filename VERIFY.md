@@ -87,6 +87,29 @@ browsers in `capped-run.sh` (a local RAM-cap helper: `systemd-run --user --scope
     past the map's left edge stay in view, map drag/double-click/select-all paint no sidebar or top-bar text, the Identity
     box shows its whole text. Agent footsteps for grants-only sessions: `python3 -m unittest tests.test_server -k relative`.
 
+13a. Battery temperature (franz2 host): the SoC/Chassis thermal zones (thermal_zone6 ~47–48°C; zones 7/9 up to ~56°C)
+are driven by the headless Chromium browsers of the text-clipping regression suite (item 13b, plus all-e2e), since
+there is no battery thermometer (BAT0 → hwmon1, no temp) and the user's UI reads a chassis zone as "battery".
+Verified: running `tests/e2e_text_clip.sh` with and without the user cgroup cap (`MemoryMax=2200M`, item 13b)
+produces the same result in both cases (desktop 1366x900 passes; mobile 390x844 reports pre-existing off-center
+icon findings and exits 1) — the failures are independent of the cap, so `ALL PASS` is not achievable in this
+snapshot either way; with the cap in place the browser memory is bounded. The load-thermal correlation holds as
+before: while the suites run (loadavg ~5.0) zones 7/9 reach ~56°C, when no chromium runs they drop to ~54°C.
+dmesg and /proc/kmsg are unreadable in this session (Operation not permitted), so no thermal trips were
+observed in the available logs.
+
+13b. Interaction text clipping (starts its own model-free replay server): `tests/e2e_text_clip.sh` — runs the shared
+    opencode `ui-text-guard` at 1366×900 through New-agent/long-title/long-identity/task steps and at 390×844 through the
+    mobile drawer, then fails on hard-clipped text or horizontal page overflow. On franz2 wrap the browser run in the user
+    memory cgroup:
+
+        systemd-run --user --scope -q -p MemoryMax=2200M -- tests/e2e_text_clip.sh
+
+    It prints `ALL PASS` and the JSON/screenshot evidence directory. For a manually started server use
+    `~/.config/opencode/tools/ui-text-guard --require --url http://127.0.0.1:PORT/ --auto --steps '<changed flows>'`.
+    Ellipsis/line-clamp are warnings; a deliberate truncation must retain a title/tooltip/detail path or be marked
+    `data-text-clip-ok`.
+
 14. Agent icon, numbered footsteps, thought bubble (starts no model): replay server
     `python3 -m glance.server --port PORT --replay fixtures/think.jsonl --instant`, then
     `python3 tests/e2e_thought.py http://127.0.0.1:PORT OUT` — screenshots thought-steps.png, thought-near.png, thought-far.png.
@@ -124,6 +147,21 @@ six times. The live test prints INFO instead of checking subtasks when the model
     checks `Page.getAppManifest` parses with no errors, `Page.getInstallabilityErrors` is empty (INFO if the browser
     lacks that command), theme-color equals the theme's bg, and no page errors. `test_web_app_manifest` in
     tests/test_server.py checks the manifest's content type and that every icon has its declared pixel size.
+
+15b. Projects, scoped map, phone chat dock and file editor (390x844): `python3 tests/e2e_projects.py URL OUT` against a
+    scratch server with a FRESH `GLANCE_STATE` (reused state accumulates duplicate projects/agents and changes boot
+    behaviour) and the fake `testbox` provider from tests/all-e2e.sh. Covers: New with no project opens the folder
+    picker, typing a path + Enter selects it, Create stores the project and the switcher names it, the agent dialog
+    shows the folder and the new session carries it as root, the map is scoped to the folder (zooming out, zoomTo('/etc')
+    and folder listings stay inside; Everything restores the world), the bottom-third chat dock (user bubble after send,
+    input disabled while busy, inline gate Approve posts /api/answer), the file editor (whole-file load incl. >64 KiB via
+    /api/file, edit + Save writes to disk, dirty Back asks first, binary shows an error), the archived root-less filter,
+    and no page errors. On a machine without `chromium` on PATH or with the nix channel gone (this Debian/franz2 box),
+    run it through a shim dir containing a `chromium` symlink (e.g. Playwright's Chrome for Testing) and a venv with
+    websocket-client: `PATH=/tmp/opencode/shim:$PATH /tmp/opencode/glance-e2e-venv/bin/python tests/e2e_projects.py URL OUT`
+    (the scratch-server wrapper used while developing lives outside the repo; mirror tests/all-e2e.sh's serve() if you
+    need it). Unit coverage: test_fileops (read/write, root confinement, protected refusal, size cap), test_server
+    (/api/file, fsop write, user say event, busy rejection without an event).
 
 16. Requests, "never ask me" and schedules (phone, then desktop; starts its own server with a stand-in for claude, costs
     nothing): `python3 tests/e2e_needs.py OUT [PYTHON]`, PYTHON = the interpreter from the glance wrapper. Unit:
