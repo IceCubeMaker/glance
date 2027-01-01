@@ -2737,15 +2737,16 @@ function modelEditor(box, models, providers, onChange) {
   const render = () => {
     const rowHtml = (r, i) => {
       const p = provByName.get(r.provider);
-      const listed = p ? p.models : [];
-      const other = !(r.model && listed.includes(r.model));
+      const list = (p && Array.isArray(p.models)) ? p.models : [];
       return `<div class="mrow" data-i="${i}">
-        <select class="mprov">${provHtml(r.provider)}</select>
-        <select class="mmodel">${optHtml(listed)}<option value="${OTHER}"${other ? " selected" : ""}>Other…</option></select>
-        ${other ? `<input class="mother" placeholder="exact model id">` : ""}
-        <button type="button" class="mini" data-mv="up"${i === 0 ? " disabled" : ""}>↑</button>
-        <button type="button" class="mini" data-mv="down"${i === rows.length - 1 ? " disabled" : ""}>↓</button>
-        <button type="button" class="mini" data-mv="del"${rows.length === 1 ? " disabled" : ""}>✕</button>
+        <div class="mfield"><span class="mlab">Provider</span><select class="mprov">${provHtml(r.provider)}</select></div>
+        <div class="mfield"><span class="mlab">Model</span><select class="mmodel">${optHtml(list, r.model)}</select></div>
+        <div class="macts">
+          <button type="button" class="mini mrefresh" data-refresh title="Reload model list">Reload models</button>
+          ${rows.length > 1 ? `<button type="button" class="mini" data-mv="up" title="Higher priority">↑</button>
+          <button type="button" class="mini" data-mv="down" title="Lower priority">↓</button>
+          <button type="button" class="mini" data-mv="del" title="Remove fallback">Remove</button>` : ""}
+        </div>
       </div>`;
     };
     box.innerHTML =
@@ -3328,6 +3329,49 @@ function absPath(t) {
     ? t
     : root.replace(/\/$/, "") + "/" + t.replace(/^\.\//, "");
 }
+async function loadEditorFile(path) {
+  const st = document.getElementById('editor-status');
+  const ta = document.getElementById('editor-text');
+  const inp = document.getElementById('editor-path');
+  if (!path) return;
+  if (inp) inp.value = path;
+  if (st) st.textContent = 'Loading…';
+  try {
+    const r = await fetch('/api/file?path=' + encodeURIComponent(path));
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'failed to load');
+    if (ta) ta.value = d.text || '';
+    if (st) st.textContent = `Opened ${d.path}`;
+  } catch (e) {
+    if (st) st.textContent = `Error: ${e.message || e}`;
+  }
+}
+
+async function saveEditorFile() {
+  const st = document.getElementById('editor-status');
+  const ta = document.getElementById('editor-text');
+  const inp = document.getElementById('editor-path');
+  const path = inp ? inp.value.trim() : '';
+  if (!path) { if (st) st.textContent = 'Missing file path.'; return; }
+  if (st) st.textContent = 'Saving…';
+  try {
+    const r = await post('/api/file', {path, text: ta ? ta.value : ''});
+    if (!r.ok) throw new Error((r.data && r.data.error) || 'failed to save');
+    if (st) st.textContent = `Saved ${r.data.path || path}`;
+  } catch (e) {
+    if (st) st.textContent = `Error: ${e.message || e}`;
+  }
+}
+
+function setupEditor() {
+  const openBtn = document.getElementById('editor-open');
+  const saveBtn = document.getElementById('editor-save');
+  const inp = document.getElementById('editor-path');
+  if (openBtn) openBtn.onclick = () => loadEditorFile(inp ? inp.value.trim() : '');
+  if (saveBtn) saveBtn.onclick = () => saveEditorFile();
+  if (inp) inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); loadEditorFile(inp.value.trim()); } };
+}
+
 function openFile(path) {
   const evs = S.events.filter(
     (e) =>
@@ -3626,7 +3670,35 @@ function escAttr(s) {
   return esc(s).replace(/"/g, "&quot;");
 }
 
+function renderSidebarOrg() {
+  const box = document.getElementById('sidebar-org-body');
+  if (!box) return;
+  const projects = (org && org.projects) ? org.projects : {};
+  const desks = (org && org.desks) ? org.desks : {};
+  const seats = (org && org.seats) ? org.seats : {};
+  const roles = (org && org.roles) ? org.roles : {};
+  const agents = (org && org.agents) ? org.agents : {};
+  const pids = Object.keys(projects);
+  if (!pids.length) { box.innerHTML = '<p class="muted">No projects yet.</p>'; return; }
+  box.innerHTML = pids.map(pid => {
+    const p = projects[pid];
+    const pdesks = (p.desks || []).map(id => desks[id]).filter(Boolean);
+    const desksHtml = pdesks.length ? pdesks.map(d => {
+      const dseats = Object.values(seats).filter(s => s.desk === d.id);
+      const seatsHtml = dseats.length ? dseats.map(s => {
+        const role = roles[s.role];
+        const agent = s.agent ? (agents[s.agent] || (window.orgAgents||{})[s.agent] || {}) : null;
+        const aname = agent ? (agent.title || agent.name || s.agent) : 'empty';
+        return `<div class="sorg-seat"><span class="role">${esc(role ? role.name : 'seat')}</span><span class="agent">${esc(aname)}</span></div>`;
+      }).join('') : '<div class="sorg-empty">No seats</div>';
+      return `<div class="sorg-desk"><div class="name">${esc(d.name || 'Desk')}</div>${seatsHtml}</div>`;
+    }).join('') : '<div class="sorg-desk"><div class="sorg-empty">No desks</div></div>';
+    return `<div class="sorg-project"><div class="name">${esc(p.name || 'Project')}</div>${desksHtml}</div>`;
+  }).join('');
+}
+
 function renderOrg() {
+  renderSidebarOrg();
   renderOrgProjects();
   renderOrgRoles();
   renderOrgAgents();
@@ -4212,5 +4284,54 @@ function setupOrg() {
   }
 }
 
+function setupRightTabs() {
+  const wrap = document.querySelector('#plan-wrap');
+  if (!wrap) return;
+  wrap.addEventListener('click', (e) => {
+    const btn = e.target.closest('.rptab');
+    if (!btn) return;
+    const tab = btn.dataset.rtab;
+    wrap.querySelectorAll('.rptab').forEach(b => b.classList.toggle('on', b === btn));
+    wrap.querySelectorAll('.rtab-pane[id^="rtab-"]').forEach(p => { p.hidden = p.id !== `rtab-${tab}`; });
+    if (tab === 'output') renderOutput();
+  });
+}
+
+function renderOutput() {
+  const box = document.getElementById('agent-output');
+  if (!box) return;
+  const evs = (typeof S !== 'undefined' && Array.isArray(S.events)) ? S.events : [];
+  const items = [];
+  for (const ev of evs) {
+    if (!ev || ev.phase === 'end') continue;
+    if (ev.kind === 'say') {
+      const text = (ev.data && (ev.data.text || ev.data.message)) || ev.detail || '';
+      if (text) items.push({cls:'say', label:'Agent', text:String(text)});
+    } else if (ev.kind === 'user') {
+      const text = (ev.data && (ev.data.text || ev.data.message)) || ev.detail || '';
+      if (text) items.push({cls:'user', label:'You', text:String(text)});
+    } else if (COMMAND_KINDS.has(ev.kind)) {
+      const label = NAMES[ev.kind] || ev.kind;
+      const detail = ev.detail || (ev.data && (ev.data.cmd || ev.data.command || ev.data.path || ev.data.title)) || '';
+      items.push({cls:'tool', label, text: detail ? String(detail) : label});
+    } else if (ev.kind === 'error') {
+      const text = ev.detail || (ev.data && ev.data.message) || 'error';
+      items.push({cls:'tool', label:'Error', text:String(text)});
+    }
+  }
+  const last = items.slice(-120);
+  if (!last.length) {
+    box.innerHTML = '<p class="muted">No output yet for this agent.</p>';
+    return;
+  }
+  box.innerHTML = last.map(m => `<div class="msg ${m.cls}"><span class="meta">${esc(m.label)}</span>${esc(m.text)}</div>`).join('');
+  const pane = document.getElementById('rtab-output');
+  if (pane && !pane.hidden) pane.scrollTop = pane.scrollHeight;
+}
+
+const _renderOutputHooked = true;
+function render() { _renderInner(); try { renderOutput(); } catch (e) { console.error(e); } }
+setupRightTabs();
+setupEditor();
 setupOrg();
 boot();

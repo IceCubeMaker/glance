@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if command -v systemd-run >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  exec systemd-run --user --scope -q -p MemoryMax=2200M -p MemorySwapMax=2200M -- tests/e2e_text_clip.sh
+fi
+exec tests/e2e_text_clip.sh

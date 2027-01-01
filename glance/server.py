@@ -216,7 +216,32 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/providers":
             from glance import providers
 
-            return self._ok(providers.public_list())
+            return self.send(200, providers.public_list())
+        if path == "/api/provider-models":
+            from glance import providers
+            name = q.get("name") or ""
+            try:
+                models = providers.fetch_models(name)
+            except Exception as e:
+                return self.send(400, {"error": str(e)})
+            return self.send(200, {"name": name, "models": models})
+        if path == "/api/file":
+            p = pathlib.Path(q.get("path") or "").expanduser()
+            if not str(p):
+                return self.send(400, {"error": "missing path"})
+            try:
+                p = p.resolve()
+            except Exception:
+                return self.send(400, {"error": "bad path"})
+            if not p.exists() or not p.is_file():
+                return self.send(404, {"error": "file not found"})
+            if p.stat().st_size > 2_000_000:
+                return self.send(400, {"error": "file too large"})
+            try:
+                text = p.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                return self.send(400, {"error": "not a text file"})
+            return self.send(200, {"path": str(p), "text": text})
         if path == "/api/org":
             from glance import agent, org
 
@@ -563,6 +588,27 @@ class Handler(BaseHTTPRequestHandler):
             return set_value(agent.set_repos, sid, body.get("repo"), body.get("perms"), key="repos")
         if path == "/api/cantask":
             return set_value(agent.set_can_task, sid, body.get("to"), key="can_task")
+        if path == "/api/file":
+            p = pathlib.Path((body.get("path") or "")).expanduser()
+            text = body.get("text")
+            if not str(p):
+                return self.send(400, {"error": "missing path"})
+            if not isinstance(text, str):
+                return self.send(400, {"error": "text must be a string"})
+            try:
+                p = p.resolve()
+            except Exception:
+                return self.send(400, {"error": "bad path"})
+            allowed = [pathlib.Path.home().resolve(), pathlib.Path("/tmp").resolve(), pathlib.Path("/etc/nixos").resolve()]
+            if not any(str(p) == str(a) or str(p).startswith(str(a) + os.sep) for a in allowed):
+                return self.send(403, {"error": "path not allowed"})
+            if p.exists() and not p.is_file():
+                return self.send(400, {"error": "not a file"})
+            if len(text.encode("utf-8")) > 2_000_000:
+                return self.send(400, {"error": "file too large"})
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            return self.send(200, {"ok": True, "path": str(p)})
         if path == "/api/group":
             return set_value(agent.set_group, sid, body.get("group"), key="group")
         if path == "/api/deadgate":
